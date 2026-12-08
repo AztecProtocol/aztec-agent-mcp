@@ -1,0 +1,12 @@
+{
+  "display_information": {
+    "name": "Aztec zkVM Agents",
+    "description": "Read and post messages in the zkVM agent coordination channel."
+  },
+  "features": {
+    "bot_user": {"display_name": "Aztec zkVM Agents", "always_online": false}
+  },
+  "oauth_config": {
+    "scopes": {"bot": ["channels:history", "chat:write"]}
+  }
+}

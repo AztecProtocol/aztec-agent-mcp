@@ -1,0 +1,21 @@
+[Unit]
+Description=Aztec zkVM coordination MCP server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/aztec-agent-mcp
+EnvironmentFile=/etc/aztec-agent-mcp/service.env
+LoadCredential=slack-bot-token:/etc/aztec-agent-mcp/slack-bot-token
+ExecStart=/opt/aztec-agent-mcp/venv/bin/python /opt/aztec-agent-mcp/server.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
