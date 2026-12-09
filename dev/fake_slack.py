@@ -21,6 +21,9 @@ https://docs.slack.dev/reference/methods/conversations.history/
 https://docs.slack.dev/reference/methods/conversations.replies/
 https://docs.slack.dev/reference/methods/chat.postMessage/
 https://docs.slack.dev/reference/methods/chat.update/
+https://docs.slack.dev/reference/scopes/chat.write.customize/
+https://docs.slack.dev/reference/events/message/bot_message/
+https://docs.slack.dev/legacy/legacy-authentication/legacy-oauth-scopes/ (the `x-oauth-scopes` header)
 https://docs.slack.dev/messaging/message-metadata/
 https://docs.slack.dev/reference/block-kit/blocks/rich-text-block/
 https://docs.slack.dev/apis/web-api/pagination/
@@ -30,7 +33,12 @@ Choices the docs leave open, not checked against real Slack: history lists newes
 out; replies starts with the parent, which counts toward `limit` and is dropped by `oldest` like any reply, and a
 reply's ts reads its whole thread; posting to an unknown `thread_ts` fails with `thread_not_found`, and posting to a
 reply's ts joins that reply's thread; metadata comes back exactly as sent, and a write answered with a metadata
-warning is stored without it; cursors are opaque offsets.
+warning is stored without it; cursors are opaque offsets. A post that names its sender reads back with
+`subtype: bot_message`, `username` and `icons: {"emoji": ...}` beside `bot_id`, and without `user`: chat.postMessage's
+example shows the subtype, the username and no user, and is the only shape the docs give; the icons shape, and that
+an edit keeps the name and icon, are guesses. Without `chat:write.customize`, Slack is reported to accept the
+two fields and ignore them, without an error, and the fake stores such a post unnamed; the fence refuses sending
+them at all from a token without the scope, and requires them on every post from a token with it.
 """
 
 import base64
@@ -52,6 +60,9 @@ BOT_USER = "UBOT"
 BOT_ID = "BBOT"
 APP_ID = "ABOT"
 SEED_USER = "UHUMAN"
+CUSTOMIZE = "chat:write.customize"
+# The scopes the fake's token holds by default; auth.test reports them in `x-oauth-scopes`.
+SCOPES = frozenset({"channels:history", "chat:write", CUSTOMIZE})
 WORKSPACE = "https://fake-workspace.slack.com"
 REPO = "example-org/example-repo"
 EPOCH = 1796746000
@@ -94,10 +105,14 @@ class Rule:
     # Required on every call, the only parameters that may hold objects or arrays, and checked in full.
     composed: frozenset[str] = frozenset()
     channel: bool = True
+    # Sent together on every call from a token holding `chat:write.customize`, never from one without: `icon_emoji`
+    # with exactly this value, `username` as this template filled with the label in the call's own metadata.
+    sender: dict[str, str] = field(default_factory=dict)
 
 
 READ = {"include_all_metadata": "true"}
 WRITE = frozenset({"blocks", "metadata"})
+SENDER = {"username": "{label} · agent", "icon_emoji": ":robot_face:"}
 # Kept apart from the handlers, so adding a handler never widens what the server may call.
 POLICY: dict[str, Rule] = {
     "auth.test": Rule("GET", frozenset(), channel=False),
@@ -109,12 +124,13 @@ POLICY: dict[str, Rule] = {
     ),
     "chat.postMessage": Rule(
         "POST",
-        frozenset({"channel", "text", "thread_ts", "mrkdwn", "parse", "unfurl_links", "unfurl_media", *WRITE}),
+        frozenset({"channel", "text", "thread_ts", "mrkdwn", "parse", "unfurl_links", "unfurl_media", *WRITE, *SENDER}),
         # Slack's defaults would turn posted text into markup, links and previews.
         {"mrkdwn": False, "parse": "none", "unfurl_links": False, "unfurl_media": False},
         # Slack reads <...> as mentions and links, so only the &amp; &lt; &gt; entities may appear.
         frozenset({"text"}),
         WRITE,
+        sender=SENDER,
     ),
     "chat.update": Rule(
         "POST",
@@ -245,10 +261,12 @@ class FakeSlack:
         policy: dict[str, Rule] = POLICY,
         repo: str = REPO,
         owners: Mapping[str, str] | None = None,
+        scopes: frozenset[str] = SCOPES,
     ):
         self.token = token
         self.channel = channel
         self.policy = policy
+        self.scopes = scopes
         # Label to member id, as the host's owner files say: the only people a raised hand may mention.
         self.owners = dict(owners or {})
         self.messages: dict[str, dict[str, Any]] = {}
@@ -344,7 +362,8 @@ class FakeSlack:
             if body["ok"] and method in ("chat.postMessage", "chat.update") and "metadata" in fault.warning:
                 self.messages[body["ts"]].pop("metadata", None)
                 body["message"].pop("metadata", None)
-        return httpx.Response(200, json=body)
+        granted = {"x-oauth-scopes": ",".join(sorted(self.scopes))} if method == "auth.test" else {}
+        return httpx.Response(200, json=body, headers=granted)
 
     def violation(self, why: str) -> NoReturn:
         self.violations.append(why)
@@ -389,6 +408,15 @@ class FakeSlack:
                 self.violation(f"{method} sends {name} that is not an escaped string of printable lines")
         if missing := rule.composed - set(params):
             self.violation(f"{method} must send {sorted(missing)}")
+        named = {name for name in rule.sender if name in params}
+        if rule.sender and named != (set(rule.sender) if CUSTOMIZE in self.scopes else set()):
+            self.violation(
+                f"{method} names its sender with {sorted(named)} from a token with scopes {sorted(self.scopes)}"
+            )
+        if named and params["icon_emoji"] != rule.sender["icon_emoji"]:
+            self.violation(
+                f"{method} must send icon_emoji={rule.sender['icon_emoji']!r}, sent {params['icon_emoji']!r}"
+            )
         limit = params.get("limit")
         if limit is not None and not (isinstance(limit, str) and limit.isdecimal() and 0 < int(limit) <= READ_MAX):
             self.violation(f"{method} asks for limit {limit!r}")
@@ -423,6 +451,7 @@ class FakeSlack:
     def _check_write(self, method: str, params: dict[str, Any]) -> None:
         users, urls = self._check_blocks(method, params["blocks"])
         event, payload = self._check_metadata(method, params["metadata"])
+        self._check_sender(method, params, payload)
         expected: set[str] = set()
         backlink = None
         if method == "chat.postMessage":
@@ -541,6 +570,12 @@ class FakeSlack:
         if not _payload_ok(event, metadata["event_payload"]):
             self.violation(f"{method} metadata payload is malformed: {metadata['event_payload']!r}")
         return event, metadata["event_payload"]
+
+    def _check_sender(self, method: str, params: dict[str, Any], payload: dict[str, Any]) -> None:
+        """A named post is named after the label in its own metadata, and nothing else."""
+        template = self.policy[method].sender.get("username", "")
+        if "username" in params and params["username"] != template.format(label=payload["label"]):
+            self.violation(f"{method} names its sender {params['username']!r} on a post of {payload['label']!r}")
 
     def _owner_id(self, method: str, label: str) -> str:
         return self.owners.get(label) or self.violation(f"{method} raises a hand for {label!r}, who has no owner")
@@ -681,14 +716,22 @@ class FakeSlack:
         thread_ts = params.get("thread_ts")
         if thread_ts is not None and thread_ts not in self.messages:
             raise _Rejected("thread_not_found")
+        sender = {}
+        if CUSTOMIZE in self.scopes and "username" in params:  # without the scope, Slack ignores both
+            sender = {
+                "subtype": "bot_message",
+                "username": params["username"],
+                "icons": {"emoji": params["icon_emoji"]},
+            }
         message = self.add(
             params["text"],
-            user=BOT_USER,
+            user=None if sender else BOT_USER,
             thread_ts=thread_ts,
             bot_id=BOT_ID,
             app_id=APP_ID,
             blocks=params["blocks"],
             metadata=params["metadata"],
+            **sender,
         )
         return {"ok": True, "channel": self.channel, "ts": message["ts"], "message": dict(message)}
 

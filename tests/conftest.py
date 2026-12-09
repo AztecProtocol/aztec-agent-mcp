@@ -17,7 +17,7 @@ from aztec_agent_mcp.config import Config
 from aztec_agent_mcp.context import ToolContext
 from aztec_agent_mcp.keys import issue
 from aztec_agent_mcp.slack import Slack, identify
-from dev.fake_slack import REPO, FakeSlack, guard_sockets
+from dev.fake_slack import REPO, SCOPES, FakeSlack, guard_sockets
 from tests.support import OWNERS, write_owners
 
 TOKEN = "xoxb-fixture"
@@ -84,8 +84,10 @@ def anyio_backend() -> str:
 
 
 @pytest.fixture
-def fake() -> FakeSlack:
-    return FakeSlack(token=TOKEN, channel=CHANNEL, seed=1, owners={label: o.user_id for label, o in OWNERS.items()})
+def fake(request: pytest.FixtureRequest) -> FakeSlack:
+    """The fake Slack; `indirect` parametrization gives its token other scopes."""
+    owners = {label: o.user_id for label, o in OWNERS.items()}
+    return FakeSlack(token=TOKEN, channel=CHANNEL, seed=1, owners=owners, scopes=getattr(request, "param", SCOPES))
 
 
 @pytest.fixture
@@ -116,7 +118,8 @@ async def serving(fake: FakeSlack, config: Config) -> AsyncIterator[Server]:
     async with httpx.AsyncClient(transport=fake.transport) as upstream:
         identity = await identify(TOKEN, upstream)
         fake.calls.clear()
-        app = create_app(config, identity, Slack(TOKEN, config.channel, upstream), clock=fake.now)
+        slack = Slack(TOKEN, config.channel, upstream, named=identity.named)
+        app = create_app(config, identity, slack, clock=fake.now)
         async with (
             app_lifespan(app),
             httpx.AsyncClient(base_url=ORIGIN, transport=httpx.ASGITransport(app=app)) as http,
@@ -137,4 +140,6 @@ async def context(anyio_backend: str, fake: FakeSlack, config: Config) -> AsyncI
     async with httpx.AsyncClient(transport=fake.transport) as upstream:
         identity = await identify(TOKEN, upstream)
         fake.calls.clear()
-        yield ToolContext(config, identity, Slack(TOKEN, config.channel, upstream), clock=fake.now)
+        yield ToolContext(
+            config, identity, Slack(TOKEN, config.channel, upstream, named=identity.named), clock=fake.now
+        )

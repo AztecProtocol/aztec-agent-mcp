@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 from mcp.server.mcpserver.exceptions import ToolError
 
+from aztec_agent_mcp.keys import LABEL
 from aztec_agent_mcp.limits import LIMITS
 
 API = "https://slack.com/api/"
@@ -19,6 +20,11 @@ PINNED = {
     "chat.postMessage": {"mrkdwn": False, "parse": "none", "unfurl_links": False, "unfurl_media": False},
     "chat.update": {"parse": "none", "link_names": False},
 }
+# A token holding this scope names every post's sender after the label in the post's own metadata, under one fixed
+# icon; without it Slack is reported to ignore both fields, so they are never sent.
+CUSTOMIZE = "chat:write.customize"
+SUFFIX = " · agent"
+ICON = ":robot_face:"
 
 
 class SlackError(ToolError):
@@ -38,14 +44,18 @@ class Scan:
 
 @dataclass(frozen=True)
 class Identity:
-    """This app as Slack knows it: `bot_id` decides which posts are ours; `workspace` roots every permalink."""
+    """This app as Slack knows it: `bot_id` decides which posts are ours; `workspace` roots every permalink;
+    `named` is whether its token may name a post's sender."""
 
     bot_id: str
     user_id: str
     workspace: str
+    named: bool
 
 
-async def _send(client: httpx.AsyncClient, token: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+async def _send(
+    client: httpx.AsyncClient, token: str, method: str, params: dict[str, Any]
+) -> tuple[dict[str, Any], httpx.Headers]:
     url = API + method
     headers = {"Authorization": f"Bearer {token}"}
     writing = method in WRITES
@@ -66,35 +76,38 @@ async def _send(client: httpx.AsyncClient, token: str, method: str, params: dict
     if not data.get("ok"):
         error = str(data.get("error", "unknown_error"))
         raise SlackError(f"Slack rejected the request ({error}).", error)
-    return data
+    return data, response.headers
 
 
 async def identify(token: str, client: httpx.AsyncClient) -> Identity:
     """Ask Slack who this token is, once at start-up; a token that is not a bot's cannot serve."""
     if not token.startswith("xoxb-"):
         raise ValueError("A dedicated Slack bot token is required.")
-    data = await _send(client, token, "auth.test", {})
+    data, headers = await _send(client, token, "auth.test", {})
     bot_id, user_id, url = data.get("bot_id"), data.get("user_id"), data.get("url")
     if not (isinstance(bot_id, str) and bot_id and isinstance(user_id, str) and user_id):
         raise ValueError("auth.test did not name a bot")
     if not isinstance(url, str) or not WORKSPACE.fullmatch(url):
         raise ValueError("auth.test returned an unexpected workspace address")
-    return Identity(bot_id, user_id, url.rstrip("/"))
+    # No header, or one without the scope, means unnamed posts; a scope removed later is seen only at a restart.
+    scopes = {scope.strip(" \t") for scope in headers.get("x-oauth-scopes", "").split(",")}
+    return Identity(bot_id, user_id, url.rstrip("/"), CUSTOMIZE in scopes)
 
 
 class Slack:
-    def __init__(self, token: str, channel: str, client: httpx.AsyncClient) -> None:
+    def __init__(self, token: str, channel: str, client: httpx.AsyncClient, *, named: bool) -> None:
         if not token.startswith("xoxb-"):
             raise ValueError("A dedicated Slack bot token is required.")
         self._token = token
         self._channel = channel
         self._client = client
+        self._named = named
 
     async def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         params = {**params, **PINNED.get(method, {}), "channel": self._channel}
         if method not in WRITES:
             params["include_all_metadata"] = "true"
-        data = await _send(self._client, self._token, method, params)
+        data, _ = await _send(self._client, self._token, method, params)
         # Slack accepts a post whose metadata it refuses, answers ok, and says so only in a warning; such a post
         # reads as legacy and can never be edited as work.
         warnings = [str(data.get("warning", "")), *data.get("response_metadata", {}).get("warnings", [])]
@@ -109,6 +122,12 @@ class Slack:
         return await self._call("conversations.replies", {**params, "ts": ts})
 
     async def post(self, **params: Any) -> dict[str, Any]:
+        params = {key: value for key, value in params.items() if key not in ("username", "icon_emoji", "icon_url")}
+        if self._named:  # every post carries its label's metadata; the name comes from there and nowhere else
+            label = params["metadata"]["event_payload"]["label"]
+            if not (isinstance(label, str) and LABEL.fullmatch(label)):
+                raise ValueError("a post is named only after a valid label")
+            params |= {"username": f"{label}{SUFFIX}", "icon_emoji": ICON}
         return await self._call("chat.postMessage", params)
 
     async def update(self, ts: str, **params: Any) -> dict[str, Any]:

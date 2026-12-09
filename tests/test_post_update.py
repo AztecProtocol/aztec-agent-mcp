@@ -51,6 +51,8 @@ async def test_text_stays_literal_and_refs_become_the_links_the_server_builds(se
         "parse": "none",
         "unfurl_links": False,
         "unfurl_media": False,
+        "username": "alice · agent",
+        "icon_emoji": ":robot_face:",
         "blocks": [
             {
                 "type": "rich_text",

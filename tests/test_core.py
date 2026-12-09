@@ -24,7 +24,7 @@ from aztec_agent_mcp.fields import Branch, Number, Title
 from aztec_agent_mcp.keys import issue
 from aztec_agent_mcp.owners import owner
 from aztec_agent_mcp.slack import Slack, identify
-from dev.fake_slack import FakeSlack
+from dev.fake_slack import FakeSlack, guard_sockets
 from tests.conftest import CHANNEL, ORIGIN, TOKEN
 from tests.support import NOT_ONE_LINE, OWNERS, write_owners
 
@@ -253,7 +253,8 @@ async def test_the_service_answers_on_the_socket_systemd_passes(
     key = issue(config.keys_dir, "alice")
     write_owners(config.owners_dir, OWNERS)
     async with httpx.AsyncClient(transport=fake.transport) as upstream:
-        app = create_app(config, await identify(TOKEN, upstream), Slack(TOKEN, CHANNEL, upstream))
+        identity = await identify(TOKEN, upstream)
+        app = create_app(config, identity, Slack(TOKEN, CHANNEL, upstream, named=identity.named))
         server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
         # The socket already listens, so a connection made before the server starts waits in its backlog.
         serving = asyncio.ensure_future(server.serve(sockets=[sock]))
@@ -270,3 +271,66 @@ async def test_the_service_answers_on_the_socket_systemd_passes(
         finally:
             server.should_exit = True
             await serving
+
+
+WORKSPACE_URL = "https://example.slack.com/"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("header", "named"),
+    [
+        ("channels:history,chat:write,chat:write.customize", True),
+        ("chat:write.customize, chat:write", True),
+        ("channels:history,chat:write", False),
+        ("chat:write.customized,chat:write.customize.extra,xchat:write.customize", False),
+        ("chat:write chat:write.customize", False),
+        ("chat:write,\tchat:write.customize\t", True),
+        (("channels:history", "chat:write,chat:write.customize"), True),
+        ("chat:write,\u00a0chat:write.customize".encode("latin-1"), False),
+        ("chat:write,\u2003chat:write.customize".encode(), False),
+        ("", False),
+        (None, False),
+    ],
+)
+async def test_names_are_on_only_when_the_token_lists_the_scope_exactly(
+    anyio_backend: str, header: str | bytes | tuple[str, ...] | None, named: bool
+) -> None:
+    values = [] if header is None else [header] if isinstance(header, str | bytes) else list(header)
+    fields = [(b"x-oauth-scopes", value if isinstance(value, bytes) else value.encode()) for value in values]
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        body = {"ok": True, "bot_id": "BTEST", "user_id": "UTEST", "url": WORKSPACE_URL}
+        return httpx.Response(200, json=body, headers=fields)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as upstream:
+        assert (await identify(TOKEN, upstream)).named is named
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("label", ["Alice", "alice · admin", "", 7])
+async def test_a_post_is_named_only_after_a_valid_label(anyio_backend: str, label: Any) -> None:
+    fake = FakeSlack(token=TOKEN, channel=CHANNEL, seed=1)
+    metadata = {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": label}}
+    with guard_sockets(fake):
+        async with httpx.AsyncClient(transport=fake.transport) as upstream:
+            with pytest.raises(ValueError, match="valid label"):
+                await Slack(TOKEN, CHANNEL, upstream, named=True).post(text="x", blocks=[], metadata=metadata)
+    assert fake.calls == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("named", [True, False])
+async def test_a_post_is_named_after_its_metadata_and_never_by_its_caller(anyio_backend: str, named: bool) -> None:
+    sent: list[dict[str, Any]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True, "ts": "1.000001"})
+
+    caller = {"username": "bob · agent", "icon_emoji": ":smiling_imp:", "icon_url": "https://evil.example/x.png"}
+    metadata = {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": "alice"}}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as upstream:
+        await Slack(TOKEN, CHANNEL, upstream, named=named).post(text="x", blocks=[], metadata=metadata, **caller)
+    name = {"username": "alice · agent", "icon_emoji": ":robot_face:"} if named else {}
+    assert {key: value for key, value in sent[0].items() if key in caller} == name
