@@ -34,7 +34,6 @@ from aztec_agent_mcp.keys import LABEL
 from aztec_agent_mcp.owners import NAME_MAX, USER_ID
 
 ROOT, CACHE = Path(__file__).resolve().parent.parent, Path.home() / ".cache" / "aztec-agent-mcp-deployctl"
-ENVS = ("production", "staging")
 URLS = {e: f"https://agents-mcp{s}.aztec.foundation/mcp" for e, s in (("production", ""), ("staging", "-staging"))}
 PREFIX = {"production": "/aztec-agent-mcp", "staging": "/aztec-agent-mcp-staging"}
 KIT = ("kit_extract.py", "relctl.py", "sync_keys.py", "verify.py")
@@ -44,7 +43,6 @@ MAIN = "refs/remotes/origin/main"
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 # The project's own dependencies only: no dependency group, dev or any other, reaches the host.
 EXPORT = ("--locked", "--offline", "--no-default-groups", "--no-emit-project", "--format", "requirements-txt")
-OK = frozenset({"deployed", "unchanged", "ok"})
 STATE = dict(kit=re.compile("[0-9a-f]{64}"), kit_commit=re.compile("[0-9a-f]{40}"), commit=re.compile("[0-9a-f]{40}"))
 # Each value lands in the script's first line, so none may hold a space or a line break.
 LOCAL = {"account": r"[0-9]{12}", "region": r"[a-z]{2}(-[a-z]+)+-[0-9]", "instance": r"i-[0-9a-f]{8,17}"}
@@ -59,11 +57,13 @@ TARGET |= dict(platform_release="6.8.0", platform_version="1", python_full_versi
 # Host output never carries a Slack token or an agent key; this is a second line of defence.
 SECRET_SHAPES = re.compile(r"xox[a-z]-[A-Za-z0-9-]+|\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
 LOCK = ["exec 9>/run/aztec-agent-mcp-host.lock", """flock -n 9 || { echo 'RESULT {"result":"busy"}'; exit 75; }"""]
+# Facts only, never file or unit text, which can carry values nobody reviewed; no failure hides the rest.
 STATUS = [
-    "systemctl --version | head -n 2; getent passwd caddy || echo no caddy user; getent group caddy || echo no group",
-    "grep '^nameserver' /etc/resolv.conf || echo no nameserver; df -h /; free -m; caddy version || true",
-    "systemctl list-units --all --no-pager --no-legend 'aztec-agent-mcp*' caddy.service || true",
-    "systemctl cat --no-pager 'aztec-agent-mcp*' caddy.service || true; sha256sum /etc/caddy/Caddyfile || true",
+    "id caddy || true; ss -Hltn || true; sha256sum /etc/caddy/Caddyfile || true",
+    """awk '$1=="nameserver"{print "nameserver",$2}' /etc/resolv.conf || echo 'resolver: unavailable'""",
+    "systemctl show -p Id -p LoadState -p ActiveState -p SubState -p FragmentPath -p DropInPaths UNITS || true",
+    """set -- /etc/caddy/aztec-agent-mcp*.caddy; if [ -e "$1" ] || [ -L "$1" ]; then""",
+    "  echo 'matching Caddy entry: present'; else echo 'matching Caddy entry: absent'; fi",
 ]
 
 
@@ -96,7 +96,7 @@ def load_local(path: Path) -> dict[str, Any]:
             raise Refused(f"{path.name}: {key} is missing or malformed; see this module's docstring")
     repo = cfg.setdefault("repo", {})
     for env, value in repo.items() if isinstance(repo, dict) else [("", "")]:
-        if env not in ENVS or not isinstance(value, str) or len(value) > 100 or not REPO.fullmatch(value):
+        if env not in PREFIX or not isinstance(value, str) or len(value) > 100 or not REPO.fullmatch(value):
             raise Refused(f"{path.name}: [repo] maps production or staging to owner/name")
     return cfg
 
@@ -166,27 +166,27 @@ def host_state(cfg: dict[str, Any], env: str, fresh: Any = None) -> dict[str, st
     return state
 
 
-def lines(*parts: str) -> str:
-    return "\n".join(parts) + "\n"
-
-
 def relctl(where: str, action: str, env: str, *args: str) -> str:
     return " ".join([f"/usr/bin/python3 -I {OPT}/{where}/relctl.py", action, "--env", env, *args])
 
 
-def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[str, str]:
-    """The script for one host action, and the notes reviewers read beside it."""
+def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], str]:
+    """The lines of the script for one host action, and the notes reviewers read beside it."""
     env = args.env
     head = ["#!/bin/sh", f"# target {cfg['account']} {cfg['region']} {cfg['instance']} {env}", "set -eu"]
     if args.action == "status":
-        status = [f"if [ -e {OPT}/{env}.kit/relctl.py ]; then", "  " + relctl(f"{env}.kit", "status", env), "else"]
-        return lines(*head, *STATUS, *status, """  echo 'RESULT {"result":"ok","kit":null}'""", "fi"), ""
+        u = PREFIX[env][1:]
+        units = f"{u}.service {u}-keys.service {u}-keys.timer" + f" {u}.socket" * (env == "staging") + " caddy.service"
+        ask = [f"if [ -e {OPT}/{env}.kit/relctl.py ]; then", "  " + relctl(f"{env}.kit", "status", env), "else"]
+        ask += [f"  if [ -d {OPT}/kits ]; then echo 'kit directory: present'; else echo 'kit directory: absent'; fi"]
+        ask += ["""  echo 'RESULT {"result":"ok","kit":null}'""", "fi"]
+        return [*head, *(line.replace("UNITS", units) for line in STATUS), *ask], ""
     state = host_state(cfg, env)
     expect = ["--lock-fd", "9", "--expect-kit", state["kit"] or "none"]
     if args.action in ("deploy", "teardown") and state["kit"] is None:
         raise Refused(f"{env} has no kit yet: run setup --env {env} first")
     if args.action == "teardown":
-        return lines(*head, "umask 077", *LOCK, "umask 022", relctl("staging.kit", "teardown", env, *expect)), ""
+        return [*head, "umask 077", *LOCK, "umask 022", relctl("staging.kit", "teardown", env, *expect)], ""
     commit, files, kit = build(args.commit)
     if len(encoded := base64.b64encode(payload := pack(files)).decode()) > MAX_BASE64:
         raise Refused(f"the payload is {len(encoded)} base64 characters, over the {MAX_BASE64} cap")
@@ -200,7 +200,7 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[str, str]:
         notes = "commits since the running one:\n" + run("git", "log", "--oneline", *since).decode()
         notes += f"kit drift: {env} runs {state['kit']}, this commit carries {kit}\n" if kit != state["kit"] else ""
         deploy = relctl(f"{env}.kit", "deploy", env, "--commit", commit, "--payload", '"$d/p.tgz"', *expect)
-        return lines(*framed, deploy), notes
+        return [*framed, deploy], notes
     extractor = files["kit_extract.py"].decode()
     if "\0" in extractor or "EXTRACT" in extractor.split("\n") or not extractor.endswith("\n"):
         raise Refused("deploy/kit_extract.py must end with a newline and hold no NUL byte or line reading EXTRACT")
@@ -211,9 +211,9 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[str, str]:
     if args.action == "setup":
         diff = run("git", "diff", state["kit_commit"] or EMPTY_TREE, commit, "--", *(f"deploy/{k}" for k in KIT))
         notes = f"kit {kit}; root code changed since the installed kit:\n{diff.decode()}files setup installs:\n"
-        return lines(*framed, *setup), notes + installs(files["relctl.py"], repo, kit)
-    largest = lines(*framed, *setup)
-    return lines(*head, ": <<'PAYLOAD'", "A" * len(largest), "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""), ""
+        return [*framed, *setup], notes + installs(files["relctl.py"], repo, kit)
+    largest = len("\n".join([*framed, *setup])) + 1
+    return [*head, ": <<'PAYLOAD'", "A" * largest, "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""], ""
 
 
 def installs(source: bytes, repo: str, kit: str) -> str:
@@ -235,7 +235,8 @@ def connect(cfg: dict[str, Any]) -> Any:
 
 
 def send(cfg: dict[str, Any], env: str, action: str, script: str) -> int:
-    ssm, parameters = connect(cfg), {"commands": [script], "executionTimeout": ["900"]}
+    ssm, limit = connect(cfg), "30" if action in ("status", "size-probe") else "900"
+    parameters = {"commands": [script], "executionTimeout": [limit]}
     sent = ssm.send_command(InstanceIds=[cfg["instance"]], DocumentName="AWS-RunShellScript", Parameters=parameters)
     command = sent["Command"]["CommandId"]
     record = {"command": command, "instance": cfg["instance"], "env": env, "action": action}
@@ -256,7 +257,7 @@ def send(cfg: dict[str, Any], env: str, action: str, script: str) -> int:
     found = [line.removeprefix("RESULT ") for line in out.splitlines() if line.startswith("RESULT ")]
     if not found or not isinstance(result := json.loads(found[-1]), dict):
         raise Refused(f"no RESULT line ({invocation['Status']}): the action was interrupted; apply status")
-    ok = invocation["Status"] == "Success" and result.get("result") in OK
+    ok = invocation["Status"] == "Success" and result.get("result") in ("ok", "deployed", "unchanged")
     if action == "status" and ok:
         (CACHE / f"{cfg['instance']}-{env}.json").write_text(json.dumps(host_state(cfg, env, result)) + "\n")
     if ok and action == "deploy" and (probe := httpx.post(URLS[env], json={}, timeout=15).status_code) != 401:
@@ -303,11 +304,10 @@ def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    actions = ("build", "status", "size-probe", "setup", "deploy", "teardown", "issue")
     p = argparse.ArgumentParser(prog="deployctl", description=__doc__)
-    p.add_argument("action", choices=actions)
-    p.add_argument("--env", choices=ENVS)
-    p.add_argument("--target", choices=ENVS, help="with --apply: must equal --env")
+    p.add_argument("action", choices=("build", "status", "size-probe", "setup", "deploy", "teardown", "issue"))
+    p.add_argument("--env", choices=list(PREFIX))
+    p.add_argument("--target", choices=list(PREFIX), help="with --apply: must equal --env")
     p.add_argument("--script-sha", help="with --apply: the sha256 the dry-run printed")
     p.add_argument("--apply", action="store_true", help="send the script instead of printing it")
     for flag in ("--commit", "--label", "--name", "--user-id"):
@@ -329,8 +329,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_local(ROOT / "deploy" / "local.toml")
         if args.action == "issue":
             return issue(cfg, args)
-        script, notes = render(cfg, args)
-        digest = sha(script.encode())
+        parts, notes = render(cfg, args)
+        digest = sha((script := "\n".join(parts) + "\n").encode())
         if not args.apply:
             print(f"{script}---\n{notes}script sha256 {digest}")
             return 0

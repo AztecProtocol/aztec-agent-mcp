@@ -369,7 +369,23 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
     ]
     status, _, _ = dry_run(capsys, "status", "--env", "production")
     probe, _, _ = dry_run(capsys, "size-probe", "--env", "staging", "--commit", host.commit)
-    assert "9>" not in status  # relctl's status takes a shared lock of its own
+    assert status.splitlines()[3:] == [
+        "id caddy || true; ss -Hltn || true; sha256sum /etc/caddy/Caddyfile || true",
+        """awk '$1=="nameserver"{print "nameserver",$2}' /etc/resolv.conf || echo 'resolver: unavailable'""",
+        "systemctl show -p Id -p LoadState -p ActiveState -p SubState -p FragmentPath -p DropInPaths"
+        " aztec-agent-mcp.service aztec-agent-mcp-keys.service aztec-agent-mcp-keys.timer caddy.service || true",
+        """set -- /etc/caddy/aztec-agent-mcp*.caddy; if [ -e "$1" ] || [ -L "$1" ]; then""",
+        "  echo 'matching Caddy entry: present'; else echo 'matching Caddy entry: absent'; fi",
+        "if [ -e /opt/aztec-agent-mcp-host/production.kit/relctl.py ]; then",
+        "  /usr/bin/python3 -I /opt/aztec-agent-mcp-host/production.kit/relctl.py status --env production",
+        "else",
+        "  if [ -d /opt/aztec-agent-mcp-host/kits ]; then echo 'kit directory: present';"
+        " else echo 'kit directory: absent'; fi",
+        """  echo 'RESULT {"result":"ok","kit":null}'""",
+        "fi",
+    ]  # no lock: relctl's status takes a shared one of its own
+    staging, _, _ = dry_run(capsys, "status", "--env", "staging")
+    assert " aztec-agent-mcp-staging.socket caddy.service || true" in staging
     for frame in (script, status, probe):
         assert subprocess.run(["dash", "-n", "-c", frame], check=False).returncode == 0
 
@@ -454,6 +470,7 @@ def test_an_applied_status_records_the_state_the_next_script_expects(
         assert not (deployctl.CACHE / f"{INSTANCE}-staging.json").exists()
     host.ssm.invocations = [{"Status": "Success", "StandardOutputContent": f"RESULT {json.dumps(state)}\n"}]
     assert deployctl.main(apply) == 0
+    assert host.ssm.sent[-1]["Parameters"]["executionTimeout"] == ["30"]
     assert deployctl.host_state({"instance": INSTANCE}, "staging") == {
         k: state[k] for k in ("kit", "kit_commit", "commit")
     }
