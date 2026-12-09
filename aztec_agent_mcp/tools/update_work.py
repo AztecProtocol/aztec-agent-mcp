@@ -64,7 +64,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         label = caller(context)
         hand = status == "needs_person"
         if status is None and pr is None and goal is None:
-            raise ToolError("nothing_to_change: pass a status, a pr or a goal.")
+            raise ToolError("nothing_to_change: pass a status, a pr or a goal; use post_update for a note.")
         if hand and note is None:
             raise ToolError("note_required: a raised hand needs the question in note.")
         if about is not None and not hand:

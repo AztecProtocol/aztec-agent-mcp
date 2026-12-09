@@ -110,7 +110,12 @@ async def test_two_heads_of_one_owner_are_mentioned_once(server: Server, fake: F
         ("alice", "missing", {"status": "merged"}, "not_a_head"),
         ("bob", "mine", {"status": "merged"}, "not_your_work"),
         ("alice", "mine", {}, "nothing_to_change"),
-        ("alice", "mine", {"note": "only a note"}, "nothing_to_change"),
+        (
+            "alice",
+            "mine",
+            {"note": "only a note"},
+            "nothing_to_change: pass a status, a pr or a goal; use post_update for a note.",
+        ),
         ("alice", "mine", {"status": "needs_person"}, "note_required"),
         ("alice", "mine", {"status": "working", "about": "theirs"}, "about_needs_a_hand"),
         ("alice", "mine", {"status": "needs_person", "note": "q", "about": "mine"}, "about_not_open"),
