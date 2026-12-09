@@ -105,7 +105,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
                 await ctx.slack.update(ts, text=text, blocks=blocks, metadata=work.metadata())
             body = [*header(label, hand, mentioned, other), *changes(head.work, work)]
             if note is not None:
-                body.append(Quote(note))
+                body += [line(Text("Question:" if hand else "Note:", bold=True)), Quote(note)]
             kind: Kind = "hand" if hand else "change"
             record = Update(label=label, kind=kind, work_ts=ts, about_ts=about)
             failed = ""

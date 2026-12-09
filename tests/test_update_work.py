@@ -37,6 +37,8 @@ async def test_a_pr_number_sets_pr_open_links_it_and_records_the_change(server: 
     assert head_read["work"]["status"] == "pr_open" and head_read["work"]["pr"] == 201
     assert head_read["work"]["title"] == "alice work"
     assert record["ts"] == answer["reply_ts"] and record["kind"] == "change" and record["work_ts"] == ts
+    posted = next(call for call in fake.calls if call.method == "chat.postMessage").params
+    assert len(posted["blocks"][0]["elements"]) == 1 and "Note:" not in record["text"]  # no note, no label
     assert await server.error("bob", "update_work", ts=ts, status="merged") == (
         "not_your_work: only the label that declared this head may change it."
     )
@@ -54,28 +56,36 @@ async def test_each_reply_starts_with_its_kind_and_label_and_a_note_starts_its_o
         start = [{"type": "emoji", "name": marker}, {"type": "text", "text": " "}, label]
         assert params["blocks"][0]["elements"][0]["elements"][:3] == start
         assert params["text"].startswith(f":{marker}: [alice] ")
-    status, note = change["blocks"][0]["elements"]
-    assert status["elements"][-1] == {"type": "text", "text": "\n"}
-    assert note == {"type": "rich_text_quote", "elements": [{"type": "text", "text": "Cancelled to test"}]}
-    assert change["text"].splitlines()[-1] == "&gt; Cancelled to test"
+    for params, lead, said in ((change, "Note:", "Cancelled to test"), (hand, "Question:", "Same file?")):
+        status, note = params["blocks"][0]["elements"]
+        lead_line = [{"type": "text", "text": "\n"}, {"type": "text", "text": lead, "style": {"bold": True}}]
+        assert status["elements"][-3:] == [*lead_line, {"type": "text", "text": "\n"}]
+        assert note == {"type": "rich_text_quote", "elements": [{"type": "text", "text": said}]}
+        assert params["text"].splitlines()[-2:] == [lead, f"&gt; {said}"]
     # Reads drop the marker with the label; `kind` says what each reply is.
     hand_read = (await thread(server, mine))[1]
     assert hand_read["kind"] == "hand"
-    assert hand_read["text"].splitlines()[0] == "Needs a person: @Alice Example and @Bob Example, about [bob] bob work"
+    lines = hand_read["text"].splitlines()
+    assert lines[0] == "Needs a person: @Alice Example and @Bob Example, about [bob] bob work"
+    assert lines[-2:] == ["Question:", "Same file?"]
     pointer_read = (await thread(server, theirs))[-1]
     assert (pointer_read["kind"], pointer_read["text"]) == ("pointer", "raised a hand about this work:\nthe question")
 
 
 async def test_a_new_goal_is_recorded_with_the_old_one(server: Server, fake: FakeSlack) -> None:
     ts = head(fake, "alice")
-    await server.call("alice", "update_work", ts=ts, goal="A sharper goal", note="Scope cut after review")
+    # A note that starts like the label is still only the caller's quoted text.
+    await server.call("alice", "update_work", ts=ts, goal="A sharper goal", note="Note: scope cut after review")
     record = (await thread(server, ts))[1]
     assert record["text"].splitlines() == [
         "changed this work:",
         "Goal was: a goal",
         "Goal now: A sharper goal",
-        "Scope cut after review",
+        "Note:",
+        "Note: scope cut after review",
     ]
+    quote = next(call for call in fake.calls if call.method == "chat.postMessage").params["blocks"][0]["elements"][-1]
+    assert quote == {"type": "rich_text_quote", "elements": [{"type": "text", "text": "Note: scope cut after review"}]}
 
 
 async def test_a_hand_about_another_head_pages_both_owners_once_and_leaves_a_pointer(
@@ -114,6 +124,10 @@ async def test_a_hand_about_a_head_whose_label_has_no_owner_pages_the_callers_ow
         leaf["user_id"] for leaf in hand.params["blocks"][0]["elements"][0]["elements"] if leaf["type"] == "user"
     ] == ["UALICE1"]
     assert HOSTILE in texts(hand)
+    assert hand.params["blocks"][0]["elements"][1] == {
+        "type": "rich_text_quote",
+        "elements": [{"type": "text", "text": HOSTILE}],
+    }
     assert users(fake) == []
     target, *_, pointer = await thread(server, theirs)
     leaves = [leaf for section in hand.params["blocks"][0]["elements"] for leaf in section["elements"]]
