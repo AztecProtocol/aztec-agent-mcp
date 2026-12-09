@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from aztec_agent_mcp.metadata import Payload, Update, Work, parse
+from aztec_agent_mcp.owners import Owner
 from aztec_agent_mcp.slack import Identity
 
 # Slack's own notices arrive with this user and no bot id.
@@ -53,3 +54,16 @@ def provenance(message: Mapping[str, Any], identity: Identity) -> Provenance:
     ):
         return Provenance("person", user_id=user)
     return Provenance("system")
+
+
+def author(origin: Provenance, owner: Owner | None) -> dict[str, Any]:
+    """The `from` of a post as tools report it; the owner's name only for an agent."""
+    match origin.kind:
+        case "agent":
+            return {"kind": "agent", "label": origin.label, "owner_name": None if owner is None else owner.name}
+        case "person":
+            return {"kind": "person", "user_id": origin.user_id}
+        case "other_app" | "legacy":
+            return {"kind": origin.kind, "bot_id": origin.bot_id}
+        case _:
+            return {"kind": "system"}

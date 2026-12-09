@@ -11,22 +11,10 @@ from aztec_agent_mcp.fields import Ts
 from aztec_agent_mcp.limits import LIMITS
 from aztec_agent_mcp.metadata import Update, Work
 from aztec_agent_mcp.owners import Owner
-from aztec_agent_mcp.trust import Provenance, provenance
+from aztec_agent_mcp.trust import Provenance, author, provenance
 
 Limit = Annotated[int, Field(ge=1, le=LIMITS["read_max"])]
 PASSED_THROUGH = ("ts", "thread_ts", "reply_count", "latest_reply")
-
-
-def author(origin: Provenance, owner: Owner | None) -> dict[str, Any]:
-    match origin.kind:
-        case "agent":
-            return {"kind": "agent", "label": origin.label, "owner_name": None if owner is None else owner.name}
-        case "person":
-            return {"kind": "person", "user_id": origin.user_id}
-        case "other_app" | "legacy":
-            return {"kind": origin.kind, "bot_id": origin.bot_id}
-        case _:
-            return {"kind": "system"}
 
 
 def text_of(message: Mapping[str, Any], origin: Provenance) -> str:
