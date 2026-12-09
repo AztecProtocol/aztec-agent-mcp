@@ -148,7 +148,9 @@ async def test_in_another_labels_thread_people_count_from_the_head_and_only_the_
     server: Server, fake: FakeSlack
 ) -> None:
     theirs = head(fake, "bob")
-    replies = [str(fake.add(f"reply {n}", user=f"UPERSON{n}", thread_ts=theirs)["ts"]) for n in range(6)]
+    replies = [str(fake.add(f"reply {n}", user=f"UPERSON{n}", thread_ts=theirs)["ts"]) for n in range(5)]
+    # A bare upload is a person's reply too.
+    replies.append(str(fake.add("", user="UPERSON5", thread_ts=theirs, subtype="file_share", bot_id=None)["ts"]))
     sent = await server.call("alice", "post_update", ts=theirs, text="touching the same files", kind="notice")
     since = sent["people_since"]
     assert (since["after_ts"], since["count"]) == (theirs, 6)
