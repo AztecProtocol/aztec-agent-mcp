@@ -276,14 +276,16 @@ def send(cfg: dict[str, Any], env: str, action: str, script: str) -> int:
 
 
 def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    """Write a new agent key and its owner. The key is made inside the call and goes nowhere but Parameter Store."""
+    """Write a new agent key, and its owner unless --no-owner. The key is made in the call and goes only to SSM."""
     label, name, user = args.label or "", args.name or "", args.user_id or ""
-    if not (LABEL.fullmatch(label) and USER_ID.fullmatch(user) and name.isprintable() and 0 < len(name) <= NAME_MAX):
-        raise Refused(f"issue needs a key --label, a Slack member --user-id and a --name of 1 to {NAME_MAX} characters")
+    owned = USER_ID.fullmatch(user) and name.isprintable() and 0 < len(name) <= NAME_MAX
+    if not LABEL.fullmatch(label) or (bool(name or user) if args.no_owner else not owned):
+        raise Refused(f"issue needs --label, then --user-id and a --name of 1 to {NAME_MAX} characters, or --no-owner")
     key, owner = f"{PREFIX[args.env]}/client-keys/{label}", f"{PREFIX[args.env]}/owners/{label}"
-    record = json.dumps({"name": name, "user_id": user})
+    record = None if args.no_owner else json.dumps({"name": name, "user_id": user})
     if not args.apply:
-        print(f"would write in {cfg['account']} {cfg['region']}: {key} (a new SecureString) and {owner} = {record}")
+        whose = f"{owner} = {record}" if record else "none"
+        print(f"would write in {cfg['account']} {cfg['region']}: {key} (a new SecureString); owner: {whose}")
         return 0
     if args.target != args.env:
         raise Refused("--target must equal --env")
@@ -294,14 +296,15 @@ def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         if code(error) != "ParameterNotFound":
             raise Refused(f"reading {owner}: {code(error)}") from None
         current = None
-    if current is not None and (not isinstance(current, dict) or current.get("user_id") != user):
-        raise Refused(f"{owner} names another member; a label never changes hands")
+    if current is not None and (record is None or not isinstance(current, dict) or current.get("user_id") != user):
+        raise Refused(f"{owner} names {'a' if record is None else 'another'} member; a label never changes hands")
     try:
         ssm.put_parameter(Name=key, Type="SecureString", Value=f"{label}.{secrets.token_urlsafe(32)}", Overwrite=False)
     except Exception as error:
         raise Refused(f"writing {key}: {code(error)}") from None
     try:
-        ssm.put_parameter(Name=owner, Type="String", Value=record, Overwrite=current is not None)
+        if record is not None:
+            ssm.put_parameter(Name=owner, Type="String", Value=record, Overwrite=current is not None)
     except Exception as error:
         failed = code(error)
         try:
@@ -309,7 +312,7 @@ def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         except Exception as again:
             raise Refused(f"writing {owner}: {failed}; deleting {key} failed too ({code(again)}): delete it") from None
         raise Refused(f"writing {owner}: {failed}; {key} was deleted again") from None
-    print(f"wrote {key} and {owner} in {cfg['account']} {cfg['region']}")
+    print(f"wrote {key} and {owner if record else 'no owner'} in {cfg['account']} {cfg['region']}")
     return 0
 
 
@@ -320,6 +323,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--target", choices=list(PREFIX), help="with --apply: must equal --env")
     p.add_argument("--script-sha", help="with --apply: the sha256 the dry-run printed")
     p.add_argument("--apply", action="store_true", help="send the script instead of printing it")
+    p.add_argument("--no-owner", action="store_true", help="issue: a key no member owns")
     for flag in ("--commit", "--label", "--name", "--user-id"):
         p.add_argument(flag, help="build, size-probe, setup, deploy" if flag == "--commit" else "issue")
     args = p.parse_args(argv)

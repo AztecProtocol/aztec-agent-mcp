@@ -559,6 +559,24 @@ def test_issue_refuses_a_label_that_belongs_to_another_member(
     assert "never changes hands" in capsys.readouterr().err and host.ssm.puts == []
 
 
+def test_issue_with_no_owner_writes_the_key_alone_and_never_drops_an_owner(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    alone = ["issue", "--env", "staging", "--label", "tester", "--no-owner"]
+    for mixed in (["--name", "Test Person"], ["--user-id", USER], []):
+        assert deployctl.main([*(alone if mixed else alone[:-1]), *mixed, "--apply", "--target", "staging"]) == 2
+    assert "or --no-owner" in capsys.readouterr().err and host.sessions == []
+    assert deployctl.main(alone) == 0
+    assert "(a new SecureString); owner: none" in capsys.readouterr().out
+    assert deployctl.main([*alone, "--apply", "--target", "staging"]) == 0
+    [key] = host.ssm.puts
+    assert key["Name"] == "/aztec-agent-mcp-staging/client-keys/tester" and key["Overwrite"] is False
+    host.ssm.puts.clear()
+    host.ssm.owners["/aztec-agent-mcp-staging/owners/tester"] = json.dumps({"name": "Test Person", "user_id": USER})
+    assert deployctl.main([*alone, "--apply", "--target", "staging"]) == 2
+    assert "never changes hands" in capsys.readouterr().err and host.ssm.puts == []
+
+
 def test_issue_deletes_the_new_key_when_the_owner_write_fails_and_never_prints_it(
     host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
 ) -> None:
