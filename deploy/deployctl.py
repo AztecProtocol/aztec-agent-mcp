@@ -424,6 +424,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.commit is None and args.action in ("build", "size-probe", "setup", "deploy"):
             raise Refused(f"{args.action} needs --commit")
+        if args.restart and args.action != "deploy":
+            raise Refused("--restart applies to deploy only")
         if args.action == "build":
             commit, parts, kit = build(args.commit)
             sizes = {action: len(base64.b64encode(pack(files))) for action, files in parts.items()}
