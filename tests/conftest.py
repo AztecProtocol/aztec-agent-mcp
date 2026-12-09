@@ -1,0 +1,95 @@
+"""Runs the real server in process, against the fake Slack, with no network reachable."""
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from agent_keys import issue
+from dev.fake_slack import FakeSlack, guard_sockets
+from server import CHANNEL, create_app
+
+TOKEN = "xoxb-fixture"
+ORIGIN = "https://mcp.example.org"
+# The ts of the fake's first seeded message.
+THREAD = "1796746000.000001"
+
+
+@dataclass
+class Server:
+    http: httpx.AsyncClient
+    keys_dir: Path
+    keys: dict[str, str]
+
+    async def rpc(self, key: str, method: str, params: dict[str, Any], **headers: str) -> httpx.Response:
+        return await self.http.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+            headers={"Accept": "application/json, text/event-stream", "Authorization": "Bearer " + key, **headers},
+        )
+
+    async def call(self, label: str, tool: str, **arguments: Any) -> dict[str, Any]:
+        result = await self._tool(label, tool, arguments)
+        assert not result["isError"], result
+        return json.loads(result["content"][0]["text"])
+
+    async def error(self, label: str, tool: str, **arguments: Any) -> str:
+        result = await self._tool(label, tool, arguments)
+        assert result["isError"], result
+        return result["content"][0]["text"].removeprefix(f"Error executing tool {tool}: ")
+
+    async def _tool(self, label: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        response = await self.rpc(self.keys[label], "tools/call", {"name": tool, "arguments": arguments})
+        assert response.status_code == 200, response.text
+        return response.json()["result"]
+
+
+@asynccontextmanager
+async def app_lifespan(app):
+    incoming, outgoing = asyncio.Queue(), asyncio.Queue()
+    task = asyncio.create_task(
+        app({"type": "lifespan", "asgi": {"version": "3.0"}, "state": {}}, incoming.get, outgoing.put)
+    )
+    await incoming.put({"type": "lifespan.startup"})
+    assert (await asyncio.wait_for(outgoing.get(), 5))["type"] == "lifespan.startup.complete"
+    try:
+        yield
+    finally:
+        await incoming.put({"type": "lifespan.shutdown"})
+        assert (await asyncio.wait_for(outgoing.get(), 5))["type"] == "lifespan.shutdown.complete"
+        await task
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.fixture
+def fake():
+    return FakeSlack(token=TOKEN, channel=CHANNEL, seed=1)
+
+
+@pytest.fixture(autouse=True)
+def confined(fake):
+    with guard_sockets(fake):
+        yield
+    assert fake.violations == []
+
+
+@pytest.fixture
+async def server(anyio_backend, fake, tmp_path):
+    keys_dir = tmp_path / "keys"
+    keys = {label: issue(keys_dir, label) for label in ("alice", "bob")}
+    async with httpx.AsyncClient(transport=fake.transport) as upstream:
+        app = create_app(TOKEN, ORIGIN, keys_dir, upstream)
+        async with (
+            app_lifespan(app),
+            httpx.AsyncClient(base_url=ORIGIN, transport=httpx.ASGITransport(app=app)) as http,
+        ):
+            yield Server(http, keys_dir, keys)
