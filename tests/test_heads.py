@@ -57,6 +57,35 @@ async def test_scanning_reads_the_window_and_says_whether_it_saw_all_of_it(
     assert [h.work.label for h in found] == ["carol", "bob"] and not complete and len(fake.calls) == 1
 
 
+async def test_a_heads_field_labels_are_bold_and_its_values_and_fallback_stay_plain(
+    context: ToolContext, fake: FakeSlack
+) -> None:
+    value = "Goal: *bold* _it_ <@UEVIL> a&b"
+    work_ = Work(label="alice", title="Guide", status="pr_open", goal=value, reason=value, part_of=value, pr=201)
+    blocks, text = render(render_head(work_, context.config.repo))
+    await context.slack.post(text=text, blocks=blocks, metadata=work_.metadata())
+    shown = "Goal: *bold* _it_ &lt;@UEVIL&gt; a&amp;b"
+    assert text == "\n".join(
+        [
+            "[alice] Guide",
+            "Status: :twisted_rightwards_arrows: · PR open",
+            f"Goal: {shown}",
+            f"Reason: {shown}",
+            f"Part of: {shown}",
+            "PR: #201",
+        ]
+    )
+    leaves = blocks[0]["elements"][0]["elements"]
+    assert [leaf["text"] for leaf in leaves if "style" in leaf] == ["[alice]", "Goal:", "Reason:", "Part of:", "PR:"]
+    for name in ("Goal:", "Reason:", "Part of:"):
+        n = leaves.index({"type": "text", "text": name, "style": {"bold": True}})
+        assert leaves[n - 1 : n + 2] == [
+            {"type": "text", "text": "\n"},
+            {"type": "text", "text": name, "style": {"bold": True}},
+            {"type": "text", "text": f" {value}"},
+        ]
+
+
 async def test_a_rendered_head_passes_the_fake_and_reads_back_whole(
     context: ToolContext, fake: FakeSlack, server: Server
 ) -> None:

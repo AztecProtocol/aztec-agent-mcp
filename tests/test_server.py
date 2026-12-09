@@ -605,6 +605,42 @@ def test_fake_refuses_a_post_that_does_not_start_with_its_own_label_alone_in_bol
     assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
 
 
+def bold(text: str) -> dict[str, Any]:
+    return {"type": "text", "text": text, "style": {"bold": True}}
+
+
+def plain(text: str) -> dict[str, Any]:
+    return {"type": "text", "text": text}
+
+
+@pytest.mark.parametrize(
+    ("metadata", "rest"),
+    [
+        (work("alice"), [BREAK, bold("Owner:"), plain(" x")]),
+        (work("alice"), [bold("Goal:"), plain(" x")]),
+        (work("alice"), [BREAK, bold("Goal:"), plain("x")]),
+        (work("alice"), [BREAK, bold("Goal:"), bold(" x")]),
+        (work("alice"), [BREAK, bold("Reason:"), plain(" x"), BREAK, bold("Goal:"), plain(" y")]),
+        (work("alice"), [BREAK, bold("Goal:"), plain(" x"), BREAK, bold("Goal:"), plain(" y")]),
+        (POST["metadata"], [BREAK, bold("Goal:"), plain(" x")]),
+    ],
+)
+def test_fake_bolds_only_a_heads_own_field_labels_each_starting_its_line(
+    metadata: dict[str, Any], rest: list[dict[str, Any]]
+) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    elements = [*byline("alice"), plain(" Guide"), *rest]
+    content = {
+        **POST,
+        "metadata": metadata,
+        "text": "".join(leaf["text"] for leaf in elements),
+        "blocks": post(elements),
+    }
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", content)
+    assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
+
+
 def test_fake_refuses_a_reply_marked_for_another_kind_or_not_at_all() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     working = head(guard, "alice")
