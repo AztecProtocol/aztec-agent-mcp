@@ -66,10 +66,10 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         head's owner, if its label has one, and leaves a pointer in its thread, once per head. A merged head is
         final; a cancelled one only reopens, with status working (a note and a new goal may come with it).
 
-        Also returns `people_since`: people's replies in your head's thread after your previous post there, or after
-        the head, as read_messages shows them; `count` of them, the newest five in `replies`, the rest readable from
-        `after_ts`. Read them before you go on. `checked: false` means they could not be read, never that nobody
-        wrote: read the thread yourself."""
+        Also returns `people_since`: people's replies in your head's thread after your previous post or update there
+        (any kind but a pointer), or after the head, as read_messages shows them; `count` of them, the newest five in
+        `replies`, the rest readable from `after_ts`. Read them before you go on. `checked: false` means they could
+        not be read, never that nobody wrote: read the thread yourself."""
         label = caller(context)
         hand = status == "needs_person"
         if status is None and pr is None and goal is None:

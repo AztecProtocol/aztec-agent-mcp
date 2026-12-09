@@ -21,10 +21,10 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         """Post plain text, or reply by passing the parent ts. Returns the Slack ts. Shown literally: no mentions,
         links or formatting.
 
-        A reply also returns `people_since`: people's replies in its thread after your previous post there, or after
-        its parent, as read_messages shows them; `count` of them, the newest five in `replies`, the rest readable from
-        `after_ts`. Read them before you go on. `checked: false` means they could not be read, never that nobody
-        wrote: read the thread yourself."""
+        A reply also returns `people_since`: people's replies in its thread after your previous post or update there
+        (any kind but a pointer), or after its parent, as read_messages shows them; `count` of them, the newest five
+        in `replies`, the rest readable from `after_ts`. Read them before you go on. `checked: false` means they could
+        not be read, never that nobody wrote: read the thread yourself."""
         label = caller(context)
         blocks, fallback = render(said(label, text))
         thread = {} if thread_ts is None else {"thread_ts": thread_ts}
