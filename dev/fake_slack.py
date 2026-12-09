@@ -59,6 +59,7 @@ token is reported to carry a human-looking `user` and no bot field.
 import base64
 import contextlib
 import decimal
+import hashlib
 import ipaddress
 import itertools
 import json
@@ -134,14 +135,40 @@ class Rule:
     # Required on every call, the only parameters that may hold objects or arrays, and checked in full.
     composed: frozenset[str] = frozenset()
     channel: bool = True
-    # Sent together on every call from a token holding `chat:write.customize`, never from one without: `icon_emoji`
-    # with exactly this value, `username` as this template filled with the label in the call's own metadata.
+    # Sent together on every call from a token holding `chat:write.customize`, never from one without: each as its
+    # template filled with the label in the call's own metadata and that label's icon.
     sender: dict[str, str] = field(default_factory=dict)
 
 
 READ = {"include_all_metadata": "true"}
 WRITE = frozenset({"blocks", "metadata"})
-SENDER = {"username": "{label} · agent", "icon_emoji": ":robot_face:"}
+SENDER = {"username": "{label} · agent", "icon_emoji": "{icon}"}
+# The fake's own copy of the server's icons, so each checks the other.
+ICONS = (
+    ":robot_face:",
+    ":fox_face:",
+    ":owl:",
+    ":octopus:",
+    ":turtle:",
+    ":penguin:",
+    ":frog:",
+    ":tiger:",
+    ":whale:",
+    ":bee:",
+    ":rabbit:",
+    ":koala:",
+    ":panda_face:",
+    ":unicorn_face:",
+    ":lion_face:",
+    ":crab:",
+)
+
+
+def icon_for(label: str) -> str:
+    """The one icon a label's posts may carry: the entry a SHA-256 digest of the label picks."""
+    return ICONS[int.from_bytes(hashlib.sha256(label.encode()).digest()[:8], "big") % len(ICONS)]
+
+
 # Kept apart from the handlers, so adding a handler never widens what the server may call.
 POLICY: dict[str, Rule] = {
     "auth.test": Rule("GET", frozenset(), channel=False),
@@ -459,10 +486,6 @@ class FakeSlack:
             self.violation(
                 f"{method} names its sender with {sorted(named)} from a token with scopes {sorted(self.scopes)}"
             )
-        if named and params["icon_emoji"] != rule.sender["icon_emoji"]:
-            self.violation(
-                f"{method} must send icon_emoji={rule.sender['icon_emoji']!r}, sent {params['icon_emoji']!r}"
-            )
         limit = params.get("limit")
         if limit is not None and not (isinstance(limit, str) and limit.isdecimal() and 0 < int(limit) <= READ_MAX):
             self.violation(f"{method} asks for limit {limit!r}")
@@ -642,10 +665,11 @@ class FakeSlack:
         return event, metadata["event_payload"]
 
     def _check_sender(self, method: str, params: dict[str, Any], payload: dict[str, Any]) -> None:
-        """A named post is named after the label in its own metadata, and nothing else."""
-        template = self.policy[method].sender.get("username", "")
-        if "username" in params and params["username"] != template.format(label=payload["label"]):
-            self.violation(f"{method} names its sender {params['username']!r} on a post of {payload['label']!r}")
+        """A named post is named after the label in its own metadata, under that label's icon, and nothing else."""
+        label = payload["label"]
+        for name, template in self.policy[method].sender.items():
+            if name in params and params[name] != template.format(label=label, icon=icon_for(label)):
+                self.violation(f"{method} sends {name} {params[name]!r} on a post of {label!r}")
 
     def _owner_id(self, method: str, label: str) -> str:
         return self.owners.get(label) or self.violation(f"{method} raises a hand for {label!r}, who has no owner")

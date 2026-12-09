@@ -1,5 +1,6 @@
 """The only path to Slack: five methods, always on the configured channel, with markup and previews pinned off."""
 
+import hashlib
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -20,11 +21,35 @@ PINNED = {
     "chat.postMessage": {"mrkdwn": False, "parse": "none", "unfurl_links": False, "unfurl_media": False},
     "chat.update": {"parse": "none", "link_names": False},
 }
-# A token holding this scope names every post's sender after the label in the post's own metadata, under one fixed
-# icon; without it Slack is reported to ignore both fields, so they are never sent.
+# A token holding this scope names every post's sender after the label in the post's own metadata, under that
+# label's icon; without it Slack is reported to ignore both fields, so they are never sent.
 CUSTOMIZE = "chat:write.customize"
 SUFFIX = " · agent"
-ICON = ":robot_face:"
+# Standard Slack emoji that read well as small avatars. Each label always gets the same one, picked by a digest of the
+# label and never by anything a caller sends; with more labels than icons, two labels share one.
+ICONS = (
+    ":robot_face:",
+    ":fox_face:",
+    ":owl:",
+    ":octopus:",
+    ":turtle:",
+    ":penguin:",
+    ":frog:",
+    ":tiger:",
+    ":whale:",
+    ":bee:",
+    ":rabbit:",
+    ":koala:",
+    ":panda_face:",
+    ":unicorn_face:",
+    ":lion_face:",
+    ":crab:",
+)
+
+
+def icon(label: str) -> str:
+    """The icon a label's posts carry: from SHA-256, which unlike hash() is the same in every process."""
+    return ICONS[int.from_bytes(hashlib.sha256(label.encode()).digest()[:8], "big") % len(ICONS)]
 
 
 class SlackError(ToolError):
@@ -122,12 +147,15 @@ class Slack:
         return await self._call("conversations.replies", {**params, "ts": ts})
 
     async def post(self, **params: Any) -> dict[str, Any]:
-        params = {key: value for key, value in params.items() if key not in ("username", "icon_emoji", "icon_url")}
+        # The sender is set here alone; Slack ignores a name and icon beside as_user=true.
+        params = {
+            key: value for key, value in params.items() if key not in ("username", "icon_emoji", "icon_url", "as_user")
+        }
         if self._named:  # every post carries its label's metadata; the name comes from there and nowhere else
             label = params["metadata"]["event_payload"]["label"]
             if not (isinstance(label, str) and LABEL.fullmatch(label)):
                 raise ValueError("a post is named only after a valid label")
-            params |= {"username": f"{label}{SUFFIX}", "icon_emoji": ICON}
+            params |= {"username": f"{label}{SUFFIX}", "icon_emoji": icon(label)}
         return await self._call("chat.postMessage", params)
 
     async def update(self, ts: str, **params: Any) -> dict[str, Any]:

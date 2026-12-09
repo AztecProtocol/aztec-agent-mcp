@@ -79,7 +79,7 @@ async def test_text_stays_literal_and_refs_become_the_links_the_server_builds(se
         "unfurl_links": False,
         "unfurl_media": False,
         "username": "alice · agent",
-        "icon_emoji": ":robot_face:",
+        "icon_emoji": ":crab:",
         "blocks": [
             {
                 "type": "rich_text",
