@@ -1,0 +1,350 @@
+"""Build a release payload and run one reviewed host action through SSM Run Command.
+
+`uv run python -m deploy.deployctl <action> ...` from the repository root. A host action prints its exact script and
+sha256 and sends nothing unless given `--apply --target <env> --script-sha <hex>`. The gitignored deploy/local.toml
+holds `account`, `region`, `instance`, `profile` and `[repo]` (`owner/name` per environment)."""
+
+import argparse
+import base64
+import gzip
+import hashlib
+import io
+import json
+import re
+import runpy
+import secrets
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
+
+import boto3  # type: ignore[import-untyped]
+import httpx
+from packaging.requirements import Requirement
+from packaging.tags import compatible_tags, cpython_tags
+from packaging.utils import parse_wheel_filename
+
+from aztec_agent_mcp.keys import LABEL
+from aztec_agent_mcp.owners import NAME_MAX, USER_ID
+
+ROOT = Path(__file__).resolve().parent.parent
+CACHE = Path.home() / ".cache" / "aztec-agent-mcp-deployctl"
+ENVS = ("production", "staging")
+HOSTS = {"production": "agents-mcp.aztec.foundation", "staging": "agents-mcp-staging.aztec.foundation"}
+PREFIX = {"production": "/aztec-agent-mcp", "staging": "/aztec-agent-mcp-staging"}
+KIT = ("kit_extract.py", "relctl.py", "sync_keys.py", "verify.py")
+OPT = "/opt/aztec-agent-mcp-host"
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+MAX_BASE64 = 48 * 1024
+# The project's own dependencies only: no dependency group, dev or any other, reaches the host.
+EXPORT = ("--locked", "--offline", "--no-default-groups", "--no-emit-project", "--format", "requirements-txt")
+OK = frozenset({"deployed", "unchanged", "ok"})
+STATE = dict(kit=re.compile("[0-9a-f]{64}"), kit_commit=re.compile("[0-9a-f]{40}"), commit=re.compile("[0-9a-f]{40}"))
+# Each value lands in the script's first line, so none may hold a space or a line break.
+LOCAL = {"account": r"[0-9]{12}", "region": r"[a-z]{2}(-[a-z]+)+-[0-9]", "instance": r"i-[0-9a-f]{8,17}"}
+LOCAL["profile"] = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
+REPO = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,49}/[A-Za-z0-9_.][A-Za-z0-9_.-]{0,49}")
+# The host as its pip sees it: Linux aarch64, glibc 2.39, CPython 3.12.3.
+PLATFORMS = [f"manylinux_2_{minor}_aarch64" for minor in range(39, 16, -1)] + ["manylinux2014_aarch64", "linux_aarch64"]
+TAGS = {*cpython_tags((3, 12), abis=["cp312"], platforms=PLATFORMS), *compatible_tags((3, 12), "cp312", PLATFORMS)}
+TARGET = dict(implementation_name="cpython", implementation_version="3.12.3", os_name="posix", python_version="3.12")
+TARGET |= dict(platform_machine="aarch64", platform_python_implementation="CPython", platform_system="Linux")
+TARGET |= dict(platform_release="6.8.0", platform_version="1", python_full_version="3.12.3", sys_platform="linux")
+# Host output never carries a Slack token or an agent key; this is a second line of defence.
+SECRET_SHAPES = re.compile(r"xox[a-z]-[A-Za-z0-9-]+|\b[a-z0-9][a-z0-9_-]{0,47}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
+LOCK = ["exec 9>/run/aztec-agent-mcp-host.lock", """flock -n 9 || { echo 'RESULT {"result":"busy"}'; exit 75; }"""]
+STATUS = [
+    "systemctl --version | head -n 2; getent passwd caddy || echo no caddy user; getent group caddy || echo no group",
+    "grep '^nameserver' /etc/resolv.conf || echo no nameserver; df -h /; free -m; caddy version || true",
+    "systemctl list-units --all --no-pager --no-legend 'aztec-agent-mcp*' caddy.service || true",
+    "systemctl cat --no-pager 'aztec-agent-mcp*' caddy.service || true; sha256sum /etc/caddy/Caddyfile || true",
+]
+
+
+class Refused(Exception):
+    """A reason to stop, safe to print."""
+
+
+def code(error: BaseException) -> str:
+    """An AWS error's code, else the exception's class: never a message, which can carry a parameter value."""
+    detail = getattr(error, "response", None)
+    detail = detail.get("Error") if isinstance(detail, dict) else None
+    return str(detail.get("Code") or type(error).__name__) if isinstance(detail, dict) else type(error).__name__
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def run(*command: str, cwd: Path | None = None) -> bytes:
+    done = subprocess.run(command, cwd=cwd or ROOT, capture_output=True, check=False)
+    if done.returncode:
+        raise Refused(f"{' '.join(command[:2])} failed: {done.stderr.decode(errors='replace').strip()[-600:]}")
+    return done.stdout
+
+
+def load_local(path: Path) -> dict[str, Any]:
+    cfg = tomllib.loads(path.read_text()) if path.is_file() else {}
+    for key, pattern in LOCAL.items():
+        if not isinstance(cfg.get(key), str) or not re.fullmatch(pattern, cfg[key]):
+            raise Refused(f"{path.name}: {key} is missing or malformed; see this module's docstring")
+    repo = cfg.setdefault("repo", {})
+    for env, value in repo.items() if isinstance(repo, dict) else [("", "")]:
+        if env not in ENVS or not isinstance(value, str) or len(value) > 100 or not REPO.fullmatch(value):
+            raise Refused(f"{path.name}: [repo] maps production or staging to owner/name")
+    return cfg
+
+
+def build(commit: str) -> tuple[str, dict[str, bytes], str]:
+    """Commit C, its payload files read only through git, and K: the sha256 of what `sha256sum <the kit>` prints."""
+    run("git", "fetch", "--quiet", "origin")
+    rev = run("git", "rev-parse", "--verify", "--end-of-options", f"{commit}^{{commit}}").decode().strip()
+    if not STATE["commit"].fullmatch(rev):
+        raise Refused(f"not a commit: {commit}")
+    if subprocess.run(["git", "merge-base", "--is-ancestor", rev, "origin/main"], cwd=ROOT, check=False).returncode:
+        raise Refused(f"{rev} is not an ancestor of origin/main")
+    files, kit = dict[str, bytes](), {f"deploy/{name}": name for name in KIT}
+    with tarfile.open(fileobj=io.BytesIO(run("git", "archive", "--format=tar", rev))) as tree:
+        for member in tree.getmembers():
+            if member.isdir() or not (member.name.startswith("aztec_agent_mcp/") or member.name in kit):
+                continue
+            if not member.isfile() or (readable := tree.extractfile(member)) is None:
+                raise Refused(f"{member.name} is not a regular file")
+            files[kit.get(member.name, member.name)] = readable.read()
+        with tempfile.TemporaryDirectory() as tmp:
+            tree.extractall(tmp, members=[tree.getmember("pyproject.toml"), tree.getmember("uv.lock")], filter="data")
+            requirements = run("uv", "export", *EXPORT, cwd=Path(tmp)).decode()
+            lock = tomllib.loads(Path(tmp, "uv.lock").read_text())
+    if missing := [name for name in KIT if name not in files]:
+        raise Refused(f"commit {rev[:12]} lacks deploy/{', deploy/'.join(missing)}")
+    files["requirements.host.txt"] = host_requirements(requirements, lock).encode()
+    return rev, files, sha("".join(f"{sha(files[name])}  {name}\n" for name in KIT).encode())
+
+
+def host_requirements(export: str, lock: dict[str, Any]) -> str:
+    """The export keeping only hashes of locked wheels the host can install; every needed line keeps one."""
+    wheels = [wheel for package in lock["package"] for wheel in package.get("wheels", [])]
+    tags = {wheel["hash"]: parse_wheel_filename(unquote(wheel["url"].rsplit("/", 1)[-1]))[3] for wheel in wheels}
+    fits = {digest.removeprefix("sha256:") for digest, wheel_tags in tags.items() if TAGS & wheel_tags}
+    kept_lines = []
+    for line in export.replace("\\\n", " ").splitlines():
+        spec, *hashes = (part.strip() for part in line.split("--hash=sha256:"))
+        if not spec or spec.startswith("#"):
+            continue
+        if spec.startswith("-") or (requirement := Requirement(spec)).url:
+            raise Refused(f"the export holds an option line or a direct reference: {spec[:80]}")
+        kept = [digest for digest in hashes if digest in fits]
+        if not kept and (requirement.marker is None or requirement.marker.evaluate(TARGET)):
+            raise Refused(f"no locked wheel fits the host for {requirement.name}")
+        kept_lines.append(spec + "".join(f" \\\n    --hash=sha256:{digest}" for digest in kept))
+    return "\n".join(kept_lines) + "\n"
+
+
+def pack(files: dict[str, bytes]) -> bytes:
+    """A reproducible tar.gz: sorted ustar members, root-owned, mode 0644, mtime 0; gzip without name or time."""
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for name in sorted(files):
+            info = tarfile.TarInfo(name)
+            info.size, info.mode, info.mtime = len(files[name]), 0o644, 0
+            tar.addfile(info, io.BytesIO(files[name]))
+    return gzip.compress(raw.getvalue(), mtime=0)
+
+
+def host_state(cfg: dict[str, Any], env: str) -> dict[str, str | None]:
+    path = CACHE / f"{cfg['instance']}-{env}.json"
+    data = json.loads(path.read_text()) if path.is_file() else None
+    state = {key: data.get(key) for key in STATE} if isinstance(data, dict) else {}
+    if not state or any(v is not None and not (isinstance(v, str) and STATE[k].fullmatch(v)) for k, v in state.items()):
+        raise Refused(f"no valid recorded state for {env}: apply status --env {env} first")
+    return state
+
+
+def lines(*parts: str) -> str:
+    return "\n".join(parts) + "\n"
+
+
+def relctl(where: str, action: str, env: str, *args: str) -> str:
+    return " ".join([f"/usr/bin/python3 -I {OPT}/{where}/relctl.py", action, "--env", env, *args])
+
+
+def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[str, str]:
+    """The script for one host action, and the notes reviewers read beside it."""
+    env = args.env
+    head = ["#!/bin/sh", f"# target {cfg['account']} {cfg['region']} {cfg['instance']} {env}", "set -eu"]
+    if args.action == "status":
+        status = [f"if [ -e {OPT}/{env}.kit/relctl.py ]; then", "  " + relctl(f"{env}.kit", "status", env), "else"]
+        return lines(*head, *STATUS, *status, """  echo 'RESULT {"result":"ok","kit":null}'""", "fi"), ""
+    state = host_state(cfg, env)
+    expect = ["--lock-fd", "9", "--expect-kit", state["kit"] or "none"]
+    if args.action == "deploy" and state["kit"] is None:
+        raise Refused(f"{env} has no kit yet: run setup --env {env} first")
+    if args.action == "teardown":
+        return lines(*head, "umask 077", *LOCK, "umask 022", relctl("staging.kit", "teardown", env, *expect)), ""
+    commit, files, kit = build(args.commit)
+    if len(encoded := base64.b64encode(payload := pack(files)).decode()) > MAX_BASE64:
+        raise Refused(f"the payload is {len(encoded)} base64 characters, over the {MAX_BASE64} cap")
+    framed = [*head, "umask 077", "install -d -m 0700 /var/lib/aztec-agent-mcp-host/incoming", *LOCK]
+    framed += ["d=$(mktemp -d /var/lib/aztec-agent-mcp-host/incoming/run.XXXXXX)", """trap 'rm -rf "$d"' EXIT"""]
+    framed += ["""base64 -d > "$d/p.tgz" <<'PAYLOAD'""", encoded, "PAYLOAD"]
+    framed += [f"""printf '%s  %s\\n' '{sha(payload)}' "$d/p.tgz" | sha256sum -c --quiet""", "umask 022"]
+    if args.action == "deploy":
+        expect += ["--expect-current", state["commit"] or "none"]
+        since = [f"{state['commit']}..{commit}"] if state["commit"] else ["-1", commit]
+        notes = "commits since the running one:\n" + run("git", "log", "--oneline", *since).decode()
+        notes += f"kit drift: {env} runs {state['kit']}, this commit carries {kit}\n" if kit != state["kit"] else ""
+        deploy = relctl(f"{env}.kit", "deploy", env, "--commit", commit, "--payload", '"$d/p.tgz"', *expect)
+        return lines(*framed, deploy), notes
+    extractor = files["kit_extract.py"].decode()
+    if "EXTRACT" in extractor.splitlines() or not extractor.endswith("\n"):
+        raise Refused("deploy/kit_extract.py must end with a newline and hold no line reading EXTRACT")
+    if (repo := cfg["repo"].get(env, f"{'a' * 49}/{'a' * 50}" if args.action == "size-probe" else None)) is None:
+        raise Refused(f"local.toml has no [repo] {env}")
+    setup = [f"""/usr/bin/python3 -I - "$d/p.tgz" {kit} {commit} <<'EXTRACT'""", extractor + "EXTRACT"]
+    setup.append(relctl(f"kits/{kit}", "setup", env, *expect, "--repo", repo))
+    if args.action == "setup":
+        diff = run("git", "diff", state["kit_commit"] or EMPTY_TREE, commit, "--", *(f"deploy/{k}" for k in KIT))
+        notes = f"kit {kit}; root code changed since the installed kit:\n{diff.decode()}files setup installs:\n"
+        return lines(*framed, *setup), notes + installs(files["relctl.py"], repo, kit)
+    largest = lines(*framed, *setup)
+    return lines(*head, ": <<'PAYLOAD'", "A" * len(largest), "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""), ""
+
+
+def installs(source: bytes, repo: str, kit: str) -> str:
+    """Each file setup writes, with its sha256, exactly as the kit's relctl.rendered gives it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        (path := Path(tmp, "relctl.py")).write_bytes(source)
+        module = runpy.run_path(str(path), run_name="relctl")
+    files = module["rendered"](module["Env"]("staging"), repo, Path(OPT) / "kits" / kit).items()
+    return "".join(f"== {p} sha256 {sha(t.encode())}\n{t}" + "\n"[t.endswith("\n") :] for p, t in files)
+
+
+def connect(cfg: dict[str, Any]) -> Any:
+    session = boto3.Session(profile_name=cfg["profile"], region_name=cfg["region"])
+    if session.client("sts").get_caller_identity()["Account"] != cfg["account"]:
+        raise Refused("the profile's account is not the one local.toml names")
+    return session
+
+
+def send(cfg: dict[str, Any], env: str, action: str, script: str) -> int:
+    ssm, parameters = connect(cfg).client("ssm"), {"commands": [script], "executionTimeout": ["900"]}
+    sent = ssm.send_command(InstanceIds=[cfg["instance"]], DocumentName="AWS-RunShellScript", Parameters=parameters)
+    command = sent["Command"]["CommandId"]
+    record = {"command": command, "instance": cfg["instance"], "env": env, "action": action}
+    (CACHE / "last-command.json").write_text(json.dumps({**record, "script": sha(script.encode())}) + "\n")
+    print(f"sent {action} to {env} as command {command}; polling", file=sys.stderr)
+    deadline, invocation = time.monotonic() + 20 * 60, {"Status": "Pending"}
+    while invocation["Status"] in ("Pending", "InProgress", "Delayed", "Cancelling"):
+        if time.monotonic() > deadline:
+            raise Refused(f"command {command} reached no final status in 20 minutes: apply status")
+        time.sleep(3)
+        try:
+            invocation = ssm.get_command_invocation(CommandId=command, InstanceId=cfg["instance"])
+        except Exception as error:
+            if code(error) != "InvocationDoesNotExist":
+                raise
+    out = SECRET_SHAPES.sub("[redacted]", invocation.get("StandardOutputContent", ""))
+    print(out, end="" if out.endswith("\n") else "\n")
+    print(SECRET_SHAPES.sub("[redacted]", invocation.get("StandardErrorContent", "")), end="", file=sys.stderr)
+    if not (found := [line.removeprefix("RESULT ") for line in out.splitlines() if line.startswith("RESULT ")]):
+        raise Refused(f"no RESULT line ({invocation['Status']}): the action was interrupted; apply status")
+    result = json.loads(found[-1])
+    if action == "status" and result.get("result") == "ok":
+        (CACHE / f"{cfg['instance']}-{env}.json").write_text(json.dumps({k: result.get(k) for k in STATE}) + "\n")
+        host_state(cfg, env)
+    deployed = action == "deploy" and result.get("result") in OK
+    if deployed and (probe := httpx.post(f"https://{HOSTS[env]}/mcp", json={}, timeout=15).status_code) != 401:
+        raise Refused(f"https://{HOSTS[env]}/mcp answered an anonymous POST with {probe}, not 401")
+    return 0 if result.get("result") in OK else 1
+
+
+def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    """Write a new agent key and its owner. The key is made inside the call and goes nowhere but Parameter Store."""
+    label, name, user = args.label or "", args.name or "", args.user_id or ""
+    if not (LABEL.fullmatch(label) and USER_ID.fullmatch(user) and name.isprintable() and 0 < len(name) <= NAME_MAX):
+        raise Refused(f"issue needs a key --label, a Slack member --user-id and a --name of 1 to {NAME_MAX} characters")
+    key, owner = f"{PREFIX[args.env]}/client-keys/{label}", f"{PREFIX[args.env]}/owners/{label}"
+    record = json.dumps({"name": name, "user_id": user})
+    if not args.apply:
+        print(f"would write {key}, a new SecureString made in the call, and {owner} = {record}")
+        return 0
+    if args.target != args.env:
+        raise Refused("--target must equal --env")
+    ssm = connect(cfg).client("ssm")
+    try:
+        current = json.loads(ssm.get_parameter(Name=owner, WithDecryption=False)["Parameter"]["Value"])
+    except Exception as error:
+        if code(error) != "ParameterNotFound":
+            raise Refused(f"reading {owner}: {code(error)}") from None
+        current = None
+    if current is not None and (not isinstance(current, dict) or current.get("user_id") != user):
+        raise Refused(f"{owner} names another member; a label never changes hands")
+    try:
+        ssm.put_parameter(Name=key, Type="SecureString", Value=f"{label}.{secrets.token_urlsafe(32)}", Overwrite=False)
+    except Exception as error:
+        raise Refused(f"writing {key}: {code(error)}") from None
+    try:
+        ssm.put_parameter(Name=owner, Type="String", Value=record, Overwrite=current is not None)
+    except Exception as error:
+        failed = code(error)
+        try:
+            ssm.delete_parameter(Name=key)
+        except Exception as again:
+            raise Refused(f"writing {owner}: {failed}; deleting {key} failed too ({code(again)}): delete it") from None
+        raise Refused(f"writing {owner}: {failed}; {key} was deleted again") from None
+    print(f"wrote {key} and {owner}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    actions = ("build", "status", "size-probe", "setup", "deploy", "teardown", "issue")
+    p = argparse.ArgumentParser(prog="deployctl", description=__doc__)
+    p.add_argument("action", choices=actions)
+    p.add_argument("--env", choices=ENVS)
+    p.add_argument("--target", choices=ENVS, help="with --apply: must equal --env")
+    p.add_argument("--script-sha", help="with --apply: the sha256 the dry-run printed")
+    p.add_argument("--apply", action="store_true", help="send the script instead of printing it")
+    for flag in ("--commit", "--label", "--name", "--user-id"):
+        p.add_argument(flag, help="build, size-probe, setup, deploy" if flag == "--commit" else "issue")
+    args = p.parse_args(argv)
+    try:
+        if args.commit is None and args.action in ("build", "size-probe", "setup", "deploy"):
+            raise Refused(f"{args.action} needs --commit")
+        if args.action == "build":
+            commit, files, kit = build(args.commit)
+            payload = pack(files)
+            print(f"commit {commit}\npayload sha256 {sha(payload)}, {len(payload)} bytes, kit {kit}")
+            print(f"base64 {len(base64.b64encode(payload))} of {MAX_BASE64} characters")
+            print("".join(f"  {sha(files[name])}  {len(files[name]):>7}  {name}\n" for name in sorted(files)), end="")
+            return 0
+        if args.env is None:
+            raise Refused(f"{args.action} needs --env")
+        if args.env == "production" and args.action in ("setup", "deploy", "teardown"):
+            raise Refused(f"{args.action} takes --env staging only; production is read-only here (status, size-probe)")
+        cfg = load_local(ROOT / "deploy" / "local.toml")
+        if args.action == "issue":
+            return issue(cfg, args)
+        script, notes = render(cfg, args)
+        digest = sha(script.encode())
+        if not args.apply:
+            print(f"{script}---\n{notes}script sha256 {digest}")
+            return 0
+        if args.target != args.env or args.script_sha != digest:
+            raise Refused("--apply needs --target equal to --env and --script-sha equal to this script's sha256")
+        CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return send(cfg, args.env, args.action, script)
+    except Refused as refusal:
+        print(f"deployctl: {refusal}", file=sys.stderr)
+        return 2
+    except Exception as error:
+        print(f"deployctl: {code(error)}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
