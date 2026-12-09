@@ -641,6 +641,38 @@ def test_fake_bolds_only_a_heads_own_field_labels_each_starting_its_line(
     assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
 
 
+HEAD_FIELDS = [BREAK, bold("Goal:"), plain(" a goal"), BREAK, bold("Reason:"), plain(" why")]
+PR_FIELD = [BREAK, bold("PR:"), plain(" #999")]
+
+
+@pytest.mark.parametrize(
+    ("metadata", "fields", "admitted"),
+    [
+        (work("alice", pr=999), [*HEAD_FIELDS, *PR_FIELD], True),
+        (work("alice"), [*HEAD_FIELDS, *PR_FIELD], False),
+        (work("alice", part_of="a plan"), HEAD_FIELDS, False),
+        (work("alice"), HEAD_FIELDS[:3], False),
+    ],
+)
+def test_fake_bolds_exactly_the_fields_a_heads_metadata_holds(
+    metadata: dict[str, Any], fields: list[dict[str, Any]], admitted: bool
+) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    elements = [*byline("alice"), plain(" alice work"), *fields]
+    content = {
+        **POST,
+        "metadata": metadata,
+        "text": "".join(leaf["text"] for leaf in elements),
+        "blocks": post(elements),
+    }
+    if admitted:
+        assert send(guard, "chat.postMessage", content)["ok"]
+        return
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", content)
+    assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
+
+
 def test_fake_refuses_a_reply_marked_for_another_kind_or_not_at_all() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     working = head(guard, "alice")
