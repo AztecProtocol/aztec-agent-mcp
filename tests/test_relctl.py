@@ -190,6 +190,8 @@ class Host:
             elif verb == "enable":
                 if "timer" in self.fail and now and unit != LEGACY_UNITS[2]:
                     return 1, ""
+                if "legacy-enable" in self.fail and unit == LEGACY_UNITS[0]:
+                    return 1, ""
                 self.enabled.add(unit)
                 if now and not (unit == LEGACY_UNITS[0] and "legacy-down" in self.fail):
                     self.active.add(unit)
@@ -535,13 +537,31 @@ def test_a_failed_adoption_returns_production_to_legacy(host: Host) -> None:
     assert (status["mode"], status["release_absent"], host.served(after_reboot=True)) == ("legacy", True, True)
 
 
-def test_restore_legacy_that_cannot_start_legacy_leaves_the_release_serving(host: Host) -> None:
+@pytest.mark.parametrize("fault", ["legacy-down", "legacy-enable"])
+def test_restore_legacy_that_cannot_start_legacy_leaves_the_release_serving(host: Host, fault: str) -> None:
     host.seed_legacy()
     setup(host, "production")
     ship(host, A, env="production")
-    host.fail.add("legacy-down")
+    if fault == "legacy-enable":  # started by hand, so its port answers, but it would not start at boot
+        host.active.add(LEGACY_UNITS[0])
+    host.fail.add(fault)
     assert host.act("restore-legacy", "--env", "production")["result"] == "broken"
     assert (relctl.upstream(host.production), LEGACY_UNITS[0] in host.enabled, host.served()) == ("unix", False, True)
+    assert host.served(after_reboot=True)
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+def test_a_build_masks_both_configs_and_the_other_tree_but_never_its_own_candidate(host: Host, env: str) -> None:
+    host.seed_legacy()
+    setup(host, env)
+    assert ship(host, A, env=env)["result"] == "deployed"
+    props = [arg for argv in host.calls if argv[0] == "systemd-run" for arg in argv]
+    candidate = Path(next(p for p in props if p.startswith("ReadWritePaths=")).partition("=")[2])
+    masked = [p.partition("=")[2].split() for p in props if p.startswith("InaccessiblePaths=")]
+    hidden = {Path(word.removeprefix("-")) for words in masked for word in words}
+    assert not hidden & {candidate, *candidate.parents}  # systemd allows no writable path below a masked one
+    other = host.staging if env == "production" else host.production
+    assert {host.staging.cfg, host.production.cfg, other.rel} <= hidden
 
 
 def test_setup_refuses_an_unknown_caddyfile_before_changing_anything(host: Host) -> None:
@@ -686,6 +706,35 @@ def test_address_rules_are_exactly_these_literal_prefixes_which_systemd_run_requ
     assert addresses(service) == {"IPAddressDeny": deny | metadata, "IPAddressAllow": {"127.0.0.53"}}
     service = relctl.service_unit(host.production).splitlines()
     assert addresses(service) == {"IPAddressDeny": metadata, "IPAddressAllow": set()}
+
+
+def test_production_s_token_keeps_legacy_s_value_and_is_closed_before_its_directory_opens(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.seed_legacy()
+    host.token = "xoxb-rotated"
+    token = host.production.cfg / "slack-bot-token"
+    token.chmod(0o644)
+    host.production.cfg.chmod(0o700)
+    order: list[Path] = []
+    chmod = os.chmod
+
+    def recorded(path: Path, mode: int) -> None:
+        order.append(Path(path))
+        chmod(path, mode)
+
+    monkeypatch.setattr(relctl.os, "chmod", recorded)
+    assert setup(host, "production")["result"] == "ok"
+    assert (token.read_text(), token.stat().st_mode & 0o777) == ("xoxb-fixture", 0o600)
+    assert order.index(token) < order.index(host.production.cfg)
+
+
+def test_a_failed_kit_upgrade_keeps_one_key_mirror(host: Host) -> None:
+    host.seed_legacy()
+    assert setup(host, "production")["result"] == "ok"
+    host.fail.add("keys")
+    assert setup(host, "production")["result"] == "failed"
+    assert LEGACY_UNITS[2] not in host.active and f"{PRODUCTION}-keys.timer" in host.active
 
 
 @pytest.mark.parametrize("case", ["unchanged", "rotated", "unreadable"])

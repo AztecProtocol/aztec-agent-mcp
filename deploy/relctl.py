@@ -413,7 +413,7 @@ def build_release(env: Env, commit: str, payload: Path) -> None:
     cand.mkdir(mode=0o755)
     user = f"amcp-build-{env.name}"
     shutil.chown(cand, user, user)
-    p = Env("production", env.root)
+    o = Env("staging" if env.name == "production" else "production", env.root)  # its own tree holds the candidate
     props = [
         f"User={user}",
         "UMask=0022",
@@ -424,7 +424,7 @@ def build_release(env: Env, commit: str, payload: Path) -> None:
         "PrivateDevices=yes",
         "NoNewPrivileges=yes",
         "ProtectProc=invisible",
-        f"InaccessiblePaths=-{env.cfg} -{p.cfg} -{p.rel} -/opt/aztec-agent-mcp",
+        f"InaccessiblePaths=-{env.cfg} -{o.cfg} -{o.rel} -/opt/aztec-agent-mcp",
         "InaccessiblePaths=-/var/lib/caddy -/var/lib/aztec-agent-mcp-host",
         f"IPAddressDeny={DENIED}",
         "IPAddressAllow=127.0.0.53",
@@ -495,8 +495,7 @@ def legacy_serves(env: Env) -> bool:
 def slack(env: Env) -> None:
     """auth.test with the env's token, through HTTPS only and no redirect; the reason names an allowed code only."""
     token = (env.cfg / "slack-bot-token").read_text().strip()
-    opener = urllib.request.OpenerDirector()
-    opener.add_handler(urllib.request.HTTPSHandler())
+    (opener := urllib.request.OpenerDirector()).add_handler(urllib.request.HTTPSHandler())
     request = urllib.request.Request("https://slack.com/api/auth.test", headers={"Authorization": f"Bearer {token}"})
     try:
         error = json.loads(opener.open(request, timeout=15).read(65536)).get("error")
@@ -533,8 +532,8 @@ def adopt(env: Env, commit: str) -> str:
 def restore_legacy(env: Env) -> str:
     """Production back on its legacy service, whose files were never touched; releases, the kit and keys stay."""
     unix = upstream(env) == "unix"
-    sh("systemctl", "enable", "--now", f"{LEGACY}.service", check=False)
     try:
+        sh("systemctl", "enable", "--now", f"{LEGACY}.service")  # it must also start at boot before Caddy relies on it
         probe(f"http://{LEGACY_UPSTREAM}/mcp", "POST", 401, 20)
     except Refused:
         if unix:  # as on entry: the release keeps serving
@@ -605,7 +604,9 @@ def recover(env: Env, snap: Snap) -> None:
 
 def fetch_token(env: Env) -> None:
     """Mirror the Slack token from Parameter Store; a failed read keeps a token already here and says so in checks."""
-    path = env.cfg / "slack-bot-token"
+    if (path := env.cfg / "slack-bot-token").is_file() and env.name == "production":
+        os.chmod(path, 0o600)  # the legacy service loads this file too: only its mode is ours to tighten
+        return
     try:
         ssm = importlib.import_module("boto3").client("ssm", region_name="eu-west-2")
         token = ssm.get_parameter(Name=f"/aztec-agent-mcp{env.suffix}/slack-bot-token", WithDecryption=True)
@@ -657,11 +658,11 @@ def setup(env: Env, repo: str) -> str:
             raise Refused("failed", "the Caddy admin endpoint is still open")
     if sh("id", "-u", builder := f"amcp-build-{env.name}", check=False).returncode:
         sh("useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", builder)
+    fetch_token(env)  # first: a token left readable is closed before its directory opens
     for path in (env.rel / "releases", env.cfg / "keys", env.cfg / "owners"):
         path.mkdir(parents=True, exist_ok=True)
         for p in (path, path.parent):
             os.chmod(p, 0o755)  # noqa: S103 -- traversable by DynamicUser services, writable by root only
-    fetch_token(env)
     write(env.config, config_toml(env, repo))
     before = {n: (env.units / n).read_text() if (env.units / n).is_file() else None for n in keys_units(env, KIT)}
     for name, text in keys_units(env, KIT).items():
@@ -687,7 +688,7 @@ def setup(env: Env, repo: str) -> str:
             else:
                 write(env.units / name, old)
         sh("systemctl", "daemon-reload")
-        if env.name == "production":
+        if env.name == "production" and active(f"{env.unit}-keys.timer") != "active":  # never two mirrors
             sh("systemctl", "enable", "--now", f"{LEGACY}-keys.timer", check=False)
         raise
     link(env.at(f"/opt/aztec-agent-mcp-host/{env.name}.kit"), f"kits/{KIT.name}")
