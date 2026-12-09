@@ -102,6 +102,8 @@ async def test_hostile_text_stays_literal_in_every_field(server: Server, fake: F
     sent = texts(fake.calls[-1])
     for value in fields.values():
         assert value.strip() in sent
+    title = {"type": "text", "text": fields["title"].strip(), "style": {"bold": True}}
+    assert fake.calls[-1].params["blocks"][0]["elements"][0]["elements"][1:3] == [{"type": "text", "text": " "}, title]
     assert fake.calls[-1].params["channel"] == CHANNEL
 
 

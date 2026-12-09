@@ -3,10 +3,10 @@
 The server exists so agents reach one channel and nothing else in the workspace. The fake enforces that on every
 request: `POLICY` lists the only methods, verbs and parameters allowed, and `channel` is the only channel. Every
 write is checked in full: one `rich_text` block of the four element types the server builds, printable text as
-written, starting with the post's own label after its kind's marker on a reply, bold there, on a head's field labels
-and on the line naming a change's or hand's quoted note, links only to this channel or the configured repository, and
-metadata of this app's three event types in exactly
-their shapes, and a fallback `text` that says what the blocks say, entity-escaped. Work is posted only at the
+written, starting with the post's own label after its kind's marker on a reply, bold there, on a head's title and
+field labels and on the line naming a change's or hand's quoted note, links only to this channel or the configured
+repository, and metadata of this app's three event types in exactly their shapes, and a fallback `text` that says
+what the blocks say, entity-escaped. Work is posted only at the
 top level and an update only in the thread of a head: a change or hand under its own label's head, a pointer
 under the other head of a hand its label raised, linking to that hand. `user` elements appear only in a hand
 raised in the thread of its label's head waiting for a person, about at most one head of another label, once per
@@ -101,9 +101,9 @@ BREAK = {"type": "text", "text": "\n"}
 BROADCAST = "thread_broadcast"
 # Slack hands a post's `text` back with emoji characters as shortcodes; these are the ones observed.
 SHORTCODES = {"\U0001f501": ":repeat:", "\u270b": ":hand:", "\U0001f449": ":point_right:"}
-# A head's field labels in order, each shown exactly when its metadata holds the field: besides a post's own label
-# and a reply's lead, the only bold text the server writes.
-FIELDS = {"Goal:": "goal", "Reason:": "reason", "Part of:": "part_of", "PR:": "pr"}
+# A head's field labels in order, each shown exactly when its metadata holds the field: besides a post's own label, a
+# head's title and a reply's lead, the only bold text the server writes.
+FIELDS = {"Status:": "status", "Goal:": "goal", "Reason:": "reason", "Part of:": "part_of", "PR:": "pr"}
 # What may name the quoted note of a change or a hand, on its own line right before the quote.
 LEADS = {"change": "Note:", "hand": "Question:"}
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
@@ -496,14 +496,19 @@ class FakeSlack:
 
     def _check_byline(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
         """A post starts with its own label in bold, after its kind's marker if it has one, carries no other marker, and
-        styles nothing else but a head's field labels, exactly those its metadata holds, each starting its line before
-        a plain value, and its kind's lead, once, alone on the last line before the quote it names."""
+        styles nothing else but a head's title, exactly its metadata's and alone on the rest of the first line, a
+        head's field labels, exactly those its metadata holds, each starting its line before a plain value, and its
+        kind's lead, once, alone on the last line before the quote it names."""
         marker = MARKERS.get(payload.get("kind", "")) if event == "xcomms_update" else None
         label = {"type": "text", "text": f"[{payload['label']}]", "style": {"bold": True}}
         start = [{"type": "emoji", "name": marker}, {"type": "text", "text": " "}, label] if marker else [label]
         first = sections[0]["elements"] if sections[0]["type"] == "rich_text_section" else []
         apart = len(first) > len(start) and (first[len(start)] == BREAK or _spaced(first, len(start)))
         styled = [n for n, leaf in enumerate(first) if "style" in leaf][1:]
+        head = event == "xcomms_work"  # caller text styled in one place: a head's title, exactly its metadata's
+        title = [{"type": "text", "text": " "}, {"type": "text", "text": payload.get("title"), "style": {"bold": True}}]
+        titled = not head or first[1:4] == [*title, BREAK]
+        styled = styled[1:] if head else styled
         quoted = len(sections) > 1 and sections[1]["type"] == "rich_text_quote"
         lead = LEADS.get(payload.get("kind", "")) if event == "xcomms_update" and quoted else None
         if lead and first[-3:] == [BREAK, {"type": "text", "text": lead, "style": {"bold": True}}, BREAK]:
@@ -514,7 +519,7 @@ class FakeSlack:
         ]
         fields = fields and all(first[n - 1] == BREAK and _spaced(first, n + 1) for n in styled)
         elsewhere = any("style" in leaf for section in sections[1:] for leaf in section["elements"])
-        if first[: len(start)] != start or not apart or not fields or elsewhere:
+        if first[: len(start)] != start or not apart or not titled or not fields or elsewhere:
             self.violation(f"{method} does not start with {start!r} alone in bold and set apart: {sections!r}")
         leaves = [leaf for section in sections for leaf in section["elements"]]
         if sum(leaf["type"] == "emoji" and leaf["name"] in MARKERS.values() for leaf in leaves) != bool(marker):
