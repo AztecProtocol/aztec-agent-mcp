@@ -8,9 +8,9 @@ types in exactly their shapes, and a fallback `text` that says what the blocks s
 top level and an update only in the thread of a head: a change or hand under its own label's head, a pointer
 under the other head of a hand its label raised, linking to that hand. `user` elements appear only in a hand
 raised in the thread of its label's head waiting for a person, about at most one head of another label, once per
-pair, and mention exactly those heads' owners. An edit must keep a head a whole head of the
-same label. Anything else is recorded in `violations` and raised as `ConfinementViolation`. The server reports an
-unexpected exception as a tool error, so callers must also assert `violations == []` afterwards.
+pair, and mention exactly its label's owner and that head's owner, if that label has one. An edit must keep a head a
+whole head of the same label. Anything else is recorded in `violations` and raised as `ConfinementViolation`. The
+server reports an unexpected exception as a tool error, so callers must also assert `violations == []` afterwards.
 
 The fake checks its own rules independently of the server's models, so a mistake in one is not repeated in the other.
 
@@ -547,7 +547,9 @@ class FakeSlack:
         if other is not None and isinstance(about, str):
             if self._hands(label, about):
                 self.violation(f"{method} raises a second hand for {label} about {about}")
-            owners.add(self._owner_id(method, str(other["label"])))
+            # A head whose label has no owner may still be asked about; only an owner it has is mentioned.
+            if other_owner := self.owners.get(str(other["label"])):
+                owners.add(other_owner)
         return owners, None
 
     def _check_edit(self, params: dict[str, Any]) -> None:
