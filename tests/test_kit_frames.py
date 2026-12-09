@@ -134,6 +134,6 @@ def test_the_deploy_frame_delivers_the_release_and_relctl_accepts_deploy_and_tea
     record_state(host, {"kit": host.kit, "kit_commit": host.commit, "commit": host.commit})
     script, _, _ = dry(capsys, "teardown", "--env", "staging")
     assert accepted(kit, script.rstrip("\n").split("\n")[-1], tmp_path) == [
-        ("expect", "staging", host.kit, None),
+        ("expect", "staging", host.kit, host.commit),  # bound to the commit status recorded
         ("teardown", "staging"),
     ]
