@@ -80,9 +80,12 @@ WORDS = {"title": 60, "goal": 140, "reason": 200, "part_of": 80, "branch": 200}
 STATUS = frozenset({"working", "pr_open", "needs_person", "merged", "cancelled"})
 KINDS = frozenset({"note", "notice", "answer", "change", "hand", "pointer"})
 EMOJI = frozenset({"arrow_forward", "twisted_rightwards_arrows", "raised_hand", "white_check_mark", "x"})
-# The only text before a post's label: the marker of a reply the server writes for a caller, by its kind.
-MARKERS = {"change": "\U0001f501 ", "hand": "\u270b ", "pointer": "\U0001f449 "}
+EMOJI |= {"repeat", "hand", "point_right"}
+# The only thing before a post's label: the emoji marker of a reply the server writes for a caller, by its kind.
+MARKERS = {"change": "repeat", "hand": "hand", "pointer": "point_right"}
 BREAK = {"type": "text", "text": "\n"}
+# Slack hands a post's `text` back with emoji characters as shortcodes; these are the ones observed.
+SHORTCODES = {"\U0001f501": ":repeat:", "\u270b": ":hand:", "\U0001f449": ":point_right:"}
 # A head's field labels in order, each shown exactly when its metadata holds the field: besides a post's own label,
 # the only bold text the server writes.
 FIELDS = {"Goal:": "goal", "Reason:": "reason", "Part of:": "part_of", "PR:": "pr"}
@@ -150,6 +153,12 @@ def _spaced(leaves: list[Any], n: int) -> bool:
     if not isinstance(leaf, dict) or leaf.keys() != {"type", "text"}:
         return False
     return leaf["type"] == "text" and str(leaf["text"]).startswith(" ")
+
+
+def _as_stored(text: str) -> str:
+    for character, shortcode in SHORTCODES.items():
+        text = text.replace(character, shortcode)
+    return text
 
 
 def _printable(text: Any) -> bool:
@@ -309,7 +318,7 @@ class FakeSlack:
         """Store a message as Slack would after a successful post, and return it. `fields` sets anything else Slack
         stores (bot_id, app_id, subtype, metadata, blocks), so tests can plant posts no server would write."""
         ts = ts or self._next_ts()
-        message: dict[str, Any] = {"type": "message", "ts": ts, "text": text}
+        message: dict[str, Any] = {"type": "message", "ts": ts, "text": _as_stored(text)}
         if user is not None:
             message["user"] = user
         message.update(fields)
@@ -473,7 +482,7 @@ class FakeSlack:
         a head's field labels, exactly those its metadata holds, each starting its line before a plain value."""
         marker = MARKERS.get(payload.get("kind", "")) if event == "xcomms_update" else None
         label = {"type": "text", "text": f"[{payload['label']}]", "style": {"bold": True}}
-        start = [{"type": "text", "text": marker}, label] if marker else [label]
+        start = [{"type": "emoji", "name": marker}, {"type": "text", "text": " "}, label] if marker else [label]
         first = sections[0]["elements"] if sections[0]["type"] == "rich_text_section" else []
         apart = len(first) > len(start) and (first[len(start)] == BREAK or _spaced(first, len(start)))
         styled = [n for n, leaf in enumerate(first) if "style" in leaf][1:]
@@ -741,7 +750,9 @@ class FakeSlack:
             raise _Rejected("message_not_found")
         if target.get("bot_id") != BOT_ID:
             raise _Rejected("cant_update_message")
-        target.update(text=params.get("text", target["text"]), blocks=params["blocks"], metadata=params["metadata"])
+        target.update(
+            text=_as_stored(params.get("text", target["text"])), blocks=params["blocks"], metadata=params["metadata"]
+        )
         target["edited"] = {"user": BOT_USER, "ts": self._next_ts()}
         return {
             "ok": True,

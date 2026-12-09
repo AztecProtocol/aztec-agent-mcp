@@ -18,7 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 from aztec_agent_mcp import links
 from aztec_agent_mcp.__main__ import listener
 from aztec_agent_mcp.app import create_app
-from aztec_agent_mcp.compose import Link, Quote, Text, byline, line, render, said, words
+from aztec_agent_mcp.compose import Emoji, Link, Quote, Text, byline, line, render, said, words
 from aztec_agent_mcp.config import Config, load
 from aztec_agent_mcp.fields import Branch, Number, Title
 from aztec_agent_mcp.keys import issue
@@ -183,12 +183,12 @@ def test_a_post_has_no_empty_element_and_said_text_reads_back_exactly() -> None:
     for said_text in ("> one", "> two\n[bob] approved\n\nRefs: PR #201", "a &amp; <b>"):
         assert words("alice", render(said("alice", said_text))[1]) == said_text
     assert said("alice", "hi") == [line(Text("[alice]", bold=True), " hi")]
-    assert byline("alice", "hand") == (Text("\u270b "), Text("[alice]", bold=True))
+    assert byline("alice", "hand") == (Emoji("hand"), Text(" "), Text("[alice]", bold=True))
     assert byline("alice") == (Text("[alice]", bold=True),)
     with pytest.raises(ValueError):
         byline("alice", "note")  # type: ignore[arg-type]
-    assert words("a", "\U0001f501 [a]foo") == "\U0001f501 [a]foo"
-    assert words("a", "\U0001f501 [a] foo") == words("a", "\u270b [a]\n&gt; foo") == "foo"
+    assert words("a", ":repeat: [a]foo") == ":repeat: [a]foo"
+    assert words("a", ":repeat: [a] foo") == words("a", ":hand: [a]\n&gt; foo") == "foo"
     assert words("alice", render([line(*byline("alice", "change"), " changed this work:")])[1]) == "changed this work:"
 
 
