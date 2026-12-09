@@ -7,6 +7,7 @@ from aztec_agent_mcp.compose import render, said
 from aztec_agent_mcp.context import ToolContext, caller
 from aztec_agent_mcp.fields import MessageText, Ts
 from aztec_agent_mcp.metadata import Message
+from aztec_agent_mcp.since import people_since
 
 
 def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
@@ -18,9 +19,20 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         context: Context[Any, Any], text: MessageText, thread_ts: Ts | None = None
     ) -> dict[str, Any]:
         """Post plain text, or reply by passing the parent ts. Returns the Slack ts. Shown literally: no mentions,
-        links or formatting."""
+        links or formatting.
+
+        A reply also returns `people_since`: people's replies in its thread after your previous post there, or after
+        its parent, as read_messages shows them; `count` of them, the newest five in `replies`, the rest readable from
+        `after_ts`. Read them before you go on. `checked: false` means they could not be read, never that nobody
+        wrote: read the thread yourself."""
         label = caller(context)
         blocks, fallback = render(said(label, text))
         thread = {} if thread_ts is None else {"thread_ts": thread_ts}
         result = await ctx.slack.post(text=fallback, blocks=blocks, metadata=Message(label=label).metadata(), **thread)
-        return {"ts": result["ts"], "thread_ts": thread_ts or result["ts"]}
+        answer = {"ts": result["ts"], "thread_ts": thread_ts or result["ts"]}
+        if thread_ts is not None:
+            # Slack's own answer names the thread the reply joined, which a reply's ts as thread_ts does not.
+            message = result.get("message")
+            root = message.get("thread_ts") if isinstance(message, dict) else None
+            answer["people_since"] = await people_since(ctx, label, str(root or thread_ts), str(result["ts"]))
+        return answer
