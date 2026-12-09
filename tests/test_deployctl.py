@@ -89,9 +89,14 @@ def host(clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Simple
     """deployctl rooted at the clone, with local.toml, a cache and a stand-in boto3."""
     write_local(clone)
     ssm = FakeSSM()
-    session = SimpleNamespace(
-        client=lambda name: ssm if name == "ssm" else SimpleNamespace(get_caller_identity=lambda: {"Account": ACCOUNT})
-    )
+    clients: list[tuple[str, Any]] = []
+    sts = SimpleNamespace(get_caller_identity=lambda: {"Account": ACCOUNT})
+
+    def client(name: str, *, config: Any) -> Any:
+        clients.append((name, config.ignore_configured_endpoint_urls))
+        return ssm if name == "ssm" else sts
+
+    session = SimpleNamespace(client=client)
     monkeypatch.setattr(deployctl, "ROOT", clone)
     monkeypatch.setattr(deployctl, "CACHE", tmp_path / "cache")
     sessions: list[dict[str, Any]] = []
@@ -102,7 +107,7 @@ def host(clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Simple
 
     monkeypatch.setattr(deployctl, "boto3", SimpleNamespace(Session=start))
     monkeypatch.setattr("deploy.deployctl.time.sleep", lambda _: None)
-    return SimpleNamespace(ssm=ssm, session=session, sessions=sessions, commit=git(clone, "rev-parse", "HEAD"))
+    return SimpleNamespace(ssm=ssm, sts=sts, clients=clients, sessions=sessions, commit=git(clone, "rev-parse", "HEAD"))
 
 
 def write_local(root: Path, **override: str) -> None:
@@ -244,6 +249,7 @@ def test_build_refuses_a_commit_off_origin_main(clone: Path, host: SimpleNamespa
     (clone / "side.txt").write_text("side\n")
     git(clone, "add", "side.txt")
     git(clone, "commit", "-q", "-m", "side")
+    git(clone, "tag", "origin/main", "side")
     try:
         with pytest.raises(deployctl.Refused, match="not an ancestor of origin/main"):
             deployctl.build("side")
@@ -251,6 +257,7 @@ def test_build_refuses_a_commit_off_origin_main(clone: Path, host: SimpleNamespa
             deployctl.build("--output=/tmp/x")
     finally:
         git(clone, "checkout", "-q", "main")
+        git(clone, "tag", "-d", "origin/main")
 
 
 def test_setup_prints_the_contract_frame_which_runs_under_dash(
@@ -321,6 +328,22 @@ def test_setup_runs_the_kit_code_only_from_an_archived_commit_on_main(
     assert host.sessions == []
 
 
+@pytest.mark.parametrize("extractor", ["EXTRACT\nreboot\n", "EXTRACT\0\nreboot\n", "print()"])
+def test_an_extractor_that_could_end_its_heredoc_is_refused(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, extractor: str
+) -> None:
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None})
+    real = deployctl.build
+
+    def build(commit: str) -> tuple[str, dict[str, bytes], str]:
+        rev, files, kit = real(commit)
+        return rev, {**files, "kit_extract.py": extractor.encode()}, kit
+
+    monkeypatch.setattr(deployctl, "build", build)
+    assert deployctl.main(["setup", "--env", "staging", "--commit", host.commit]) == 2
+    assert "NUL byte or line reading EXTRACT" in capsys.readouterr().err
+
+
 def test_deploy_and_teardown_carry_the_recorded_host_state(
     host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -359,8 +382,9 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
         (["status", "--env", "staging"], {"instance": "i-0 rm"}, None, "instance is missing or malformed"),
         (["status", "--env", "staging"], {"region": "eu-west-2\nreboot"}, None, "region is missing or malformed"),
         (["setup", "--env", "staging", "--commit", "HEAD"], {"repo": "-x/y"}, None, "owner/name"),
-        (["setup", "--env", "staging", "--commit", "HEAD"], {}, {"kit": "none; reboot"}, "no valid recorded state"),
-        (["deploy", "--env", "staging", "--commit", "HEAD"], {}, {"commit": "HEAD"}, "no valid recorded state"),
+        (["setup", "--env", "staging", "--commit", "HEAD"], {}, {"kit": "none; reboot"}, "no valid host state"),
+        (["deploy", "--env", "staging", "--commit", "HEAD"], {}, {"commit": "HEAD"}, "no valid host state"),
+        (["teardown", "--env", "staging"], {}, {"kit": None}, "no kit yet"),
     ],
 )
 def test_nothing_unvalidated_reaches_a_script(
@@ -368,7 +392,7 @@ def test_nothing_unvalidated_reaches_a_script(
     capsys: pytest.CaptureFixture[str],
     argv: list[str],
     local: dict[str, str] | None,
-    state: dict[str, str] | None,
+    state: dict[str, str | None] | None,
     why: str,
 ) -> None:
     write_local(deployctl.ROOT, **(local or {}))
@@ -397,11 +421,11 @@ def test_apply_sends_exactly_the_reviewed_bytes_to_the_named_target(
         return SimpleNamespace(status_code=401)
 
     monkeypatch.setattr(httpx, "post", post)
-    secret = "xoxb-" + "9" * 20
+    secret, key = "xoxb-" + "9" * 20, "k" * 43
     result = {"result": "deployed", "commit": host.commit}
     host.ssm.invocations = [
         {"Status": "InProgress"},
-        {"Status": "Success", "StandardOutputContent": f"build| ok {secret}\nRESULT {json.dumps(result)}\n"},
+        {"Status": "Success", "StandardOutputContent": f"{secret} FOO_t.{key}\nRESULT {json.dumps(result)}\n"},
     ]
     assert deployctl.main([*apply, "--target", "staging", "--script-sha", digest]) == 0
     assert host.ssm.sent == [
@@ -413,7 +437,8 @@ def test_apply_sends_exactly_the_reviewed_bytes_to_the_named_target(
     ]
     assert probes == ["https://agents-mcp-staging.aztec.foundation/mcp"]
     captured = capsys.readouterr()
-    assert secret not in captured.out + captured.err and "[redacted]" in captured.out
+    assert secret not in captured.out + captured.err and key not in captured.out + captured.err
+    assert host.clients == [("sts", True), ("ssm", True)]
     assert json.loads((deployctl.CACHE / "last-command.json").read_text())["command"] == "c-1"
 
 
@@ -421,9 +446,14 @@ def test_an_applied_status_records_the_state_the_next_script_expects(
     host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _, _, digest = dry_run(capsys, "status", "--env", "staging")
+    apply = ["status", "--env", "staging", "--apply", "--target", "staging", "--script-sha", digest]
     state = {"result": "ok", "kit": "e" * 64, "kit_commit": host.commit, "commit": "d" * 40, "busy": False}
+    for status, out in [("Failed", state), ("Success", {**state, "kit": "none"}), ("Success", [])]:
+        host.ssm.invocations = [{"Status": status, "StandardOutputContent": f"RESULT {json.dumps(out)}\n"}]
+        assert deployctl.main(apply) != 0
+        assert not (deployctl.CACHE / f"{INSTANCE}-staging.json").exists()
     host.ssm.invocations = [{"Status": "Success", "StandardOutputContent": f"RESULT {json.dumps(state)}\n"}]
-    assert deployctl.main(["status", "--env", "staging", "--apply", "--target", "staging", "--script-sha", digest]) == 0
+    assert deployctl.main(apply) == 0
     assert deployctl.host_state({"instance": INSTANCE}, "staging") == {
         k: state[k] for k in ("kit", "kit_commit", "commit")
     }
@@ -431,7 +461,7 @@ def test_an_applied_status_records_the_state_the_next_script_expects(
 
 def test_a_profile_on_another_account_sends_nothing(host: SimpleNamespace, capsys: pytest.CaptureFixture[str]) -> None:
     _, _, digest = dry_run(capsys, "status", "--env", "staging")
-    host.session.client = lambda name: SimpleNamespace(get_caller_identity=lambda: {"Account": OTHER_ACCOUNT})
+    host.sts.get_caller_identity = lambda: {"Account": OTHER_ACCOUNT}
     assert deployctl.main(["status", "--env", "staging", "--apply", "--target", "staging", "--script-sha", digest]) == 2
     assert "account" in capsys.readouterr().err and host.ssm.sent == []
 
@@ -505,6 +535,8 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
         and ast.unparse(node.value) == "module"
     }
     assert used == {"rendered", "Env"}
+    assert deployctl.code(FakeError("ParameterNotFound", "m")) == "ParameterNotFound"
+    assert deployctl.code(FakeError("xoxb-1 and more", "m")) == "FakeError"
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:

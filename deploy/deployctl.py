@@ -25,6 +25,7 @@ from urllib.parse import unquote
 
 import boto3  # type: ignore[import-untyped]
 import httpx
+from botocore.config import Config  # type: ignore[import-untyped]
 from packaging.requirements import Requirement
 from packaging.tags import compatible_tags, cpython_tags
 from packaging.utils import parse_wheel_filename
@@ -32,15 +33,15 @@ from packaging.utils import parse_wheel_filename
 from aztec_agent_mcp.keys import LABEL
 from aztec_agent_mcp.owners import NAME_MAX, USER_ID
 
-ROOT = Path(__file__).resolve().parent.parent
-CACHE = Path.home() / ".cache" / "aztec-agent-mcp-deployctl"
+ROOT, CACHE = Path(__file__).resolve().parent.parent, Path.home() / ".cache" / "aztec-agent-mcp-deployctl"
 ENVS = ("production", "staging")
-HOSTS = {"production": "agents-mcp.aztec.foundation", "staging": "agents-mcp-staging.aztec.foundation"}
+URLS = {e: f"https://agents-mcp{s}.aztec.foundation/mcp" for e, s in (("production", ""), ("staging", "-staging"))}
 PREFIX = {"production": "/aztec-agent-mcp", "staging": "/aztec-agent-mcp-staging"}
 KIT = ("kit_extract.py", "relctl.py", "sync_keys.py", "verify.py")
-OPT = "/opt/aztec-agent-mcp-host"
+OPT, MAX_BASE64 = "/opt/aztec-agent-mcp-host", 48 * 1024
+# The fetched main itself: a local branch or a fetched tag named origin/main would take precedence over it.
+MAIN = "refs/remotes/origin/main"
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
-MAX_BASE64 = 48 * 1024
 # The project's own dependencies only: no dependency group, dev or any other, reaches the host.
 EXPORT = ("--locked", "--offline", "--no-default-groups", "--no-emit-project", "--format", "requirements-txt")
 OK = frozenset({"deployed", "unchanged", "ok"})
@@ -56,7 +57,7 @@ TARGET = dict(implementation_name="cpython", implementation_version="3.12.3", os
 TARGET |= dict(platform_machine="aarch64", platform_python_implementation="CPython", platform_system="Linux")
 TARGET |= dict(platform_release="6.8.0", platform_version="1", python_full_version="3.12.3", sys_platform="linux")
 # Host output never carries a Slack token or an agent key; this is a second line of defence.
-SECRET_SHAPES = re.compile(r"xox[a-z]-[A-Za-z0-9-]+|\b[a-z0-9][a-z0-9_-]{0,47}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
+SECRET_SHAPES = re.compile(r"xox[a-z]-[A-Za-z0-9-]+|\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
 LOCK = ["exec 9>/run/aztec-agent-mcp-host.lock", """flock -n 9 || { echo 'RESULT {"result":"busy"}'; exit 75; }"""]
 STATUS = [
     "systemctl --version | head -n 2; getent passwd caddy || echo no caddy user; getent group caddy || echo no group",
@@ -66,15 +67,15 @@ STATUS = [
 ]
 
 
-class Refused(Exception):
-    """A reason to stop, safe to print."""
+class Refused(Exception): ...  # A reason to stop, safe to print.
 
 
 def code(error: BaseException) -> str:
-    """An AWS error's code, else the exception's class: never a message, which can carry a parameter value."""
+    """An AWS error code that is a plain identifier, else the exception's class: never text that could carry a value."""
     detail = getattr(error, "response", None)
     detail = detail.get("Error") if isinstance(detail, dict) else None
-    return str(detail.get("Code") or type(error).__name__) if isinstance(detail, dict) else type(error).__name__
+    found = str(detail.get("Code")) if isinstance(detail, dict) else ""
+    return found if re.fullmatch(r"[A-Za-z][A-Za-z0-9.]{0,63}", found) else type(error).__name__
 
 
 def sha(data: bytes) -> str:
@@ -106,7 +107,7 @@ def build(commit: str) -> tuple[str, dict[str, bytes], str]:
     rev = run("git", "rev-parse", "--verify", "--end-of-options", f"{commit}^{{commit}}").decode().strip()
     if not STATE["commit"].fullmatch(rev):
         raise Refused(f"not a commit: {commit}")
-    if subprocess.run(["git", "merge-base", "--is-ancestor", rev, "origin/main"], cwd=ROOT, check=False).returncode:
+    if subprocess.run(["git", "merge-base", "--is-ancestor", rev, MAIN], cwd=ROOT, check=False).returncode:
         raise Refused(f"{rev} is not an ancestor of origin/main")
     files, kit = dict[str, bytes](), {f"deploy/{name}": name for name in KIT}
     with tarfile.open(fileobj=io.BytesIO(run("git", "archive", "--format=tar", rev))) as tree:
@@ -156,12 +157,12 @@ def pack(files: dict[str, bytes]) -> bytes:
     return gzip.compress(raw.getvalue(), mtime=0)
 
 
-def host_state(cfg: dict[str, Any], env: str) -> dict[str, str | None]:
+def host_state(cfg: dict[str, Any], env: str, fresh: Any = None) -> dict[str, str | None]:
     path = CACHE / f"{cfg['instance']}-{env}.json"
-    data = json.loads(path.read_text()) if path.is_file() else None
+    data = json.loads(path.read_text()) if fresh is None and path.is_file() else fresh
     state = {key: data.get(key) for key in STATE} if isinstance(data, dict) else {}
     if not state or any(v is not None and not (isinstance(v, str) and STATE[k].fullmatch(v)) for k, v in state.items()):
-        raise Refused(f"no valid recorded state for {env}: apply status --env {env} first")
+        raise Refused(f"no valid host state for {env}: apply status --env {env}")
     return state
 
 
@@ -182,7 +183,7 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[str, str]:
         return lines(*head, *STATUS, *status, """  echo 'RESULT {"result":"ok","kit":null}'""", "fi"), ""
     state = host_state(cfg, env)
     expect = ["--lock-fd", "9", "--expect-kit", state["kit"] or "none"]
-    if args.action == "deploy" and state["kit"] is None:
+    if args.action in ("deploy", "teardown") and state["kit"] is None:
         raise Refused(f"{env} has no kit yet: run setup --env {env} first")
     if args.action == "teardown":
         return lines(*head, "umask 077", *LOCK, "umask 022", relctl("staging.kit", "teardown", env, *expect)), ""
@@ -201,8 +202,8 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[str, str]:
         deploy = relctl(f"{env}.kit", "deploy", env, "--commit", commit, "--payload", '"$d/p.tgz"', *expect)
         return lines(*framed, deploy), notes
     extractor = files["kit_extract.py"].decode()
-    if "EXTRACT" in extractor.splitlines() or not extractor.endswith("\n"):
-        raise Refused("deploy/kit_extract.py must end with a newline and hold no line reading EXTRACT")
+    if "\0" in extractor or "EXTRACT" in extractor.split("\n") or not extractor.endswith("\n"):
+        raise Refused("deploy/kit_extract.py must end with a newline and hold no NUL byte or line reading EXTRACT")
     if (repo := cfg["repo"].get(env, f"{'a' * 49}/{'a' * 50}" if args.action == "size-probe" else None)) is None:
         raise Refused(f"local.toml has no [repo] {env}")
     setup = [f"""/usr/bin/python3 -I - "$d/p.tgz" {kit} {commit} <<'EXTRACT'""", extractor + "EXTRACT"]
@@ -225,19 +226,20 @@ def installs(source: bytes, repo: str, kit: str) -> str:
 
 
 def connect(cfg: dict[str, Any]) -> Any:
+    # An endpoint from the environment or the AWS config would receive signed requests, the scripts and new keys.
     session = boto3.Session(profile_name=cfg["profile"], region_name=cfg["region"])
-    if session.client("sts").get_caller_identity()["Account"] != cfg["account"]:
+    pinned = Config(ignore_configured_endpoint_urls=True)
+    if session.client("sts", config=pinned).get_caller_identity()["Account"] != cfg["account"]:
         raise Refused("the profile's account is not the one local.toml names")
-    return session
+    return session.client("ssm", config=pinned)
 
 
 def send(cfg: dict[str, Any], env: str, action: str, script: str) -> int:
-    ssm, parameters = connect(cfg).client("ssm"), {"commands": [script], "executionTimeout": ["900"]}
+    ssm, parameters = connect(cfg), {"commands": [script], "executionTimeout": ["900"]}
     sent = ssm.send_command(InstanceIds=[cfg["instance"]], DocumentName="AWS-RunShellScript", Parameters=parameters)
     command = sent["Command"]["CommandId"]
     record = {"command": command, "instance": cfg["instance"], "env": env, "action": action}
     (CACHE / "last-command.json").write_text(json.dumps({**record, "script": sha(script.encode())}) + "\n")
-    print(f"sent {action} to {env} as command {command}; polling", file=sys.stderr)
     deadline, invocation = time.monotonic() + 20 * 60, {"Status": "Pending"}
     while invocation["Status"] in ("Pending", "InProgress", "Delayed", "Cancelling"):
         if time.monotonic() > deadline:
@@ -251,16 +253,15 @@ def send(cfg: dict[str, Any], env: str, action: str, script: str) -> int:
     out = SECRET_SHAPES.sub("[redacted]", invocation.get("StandardOutputContent", ""))
     print(out, end="" if out.endswith("\n") else "\n")
     print(SECRET_SHAPES.sub("[redacted]", invocation.get("StandardErrorContent", "")), end="", file=sys.stderr)
-    if not (found := [line.removeprefix("RESULT ") for line in out.splitlines() if line.startswith("RESULT ")]):
+    found = [line.removeprefix("RESULT ") for line in out.splitlines() if line.startswith("RESULT ")]
+    if not found or not isinstance(result := json.loads(found[-1]), dict):
         raise Refused(f"no RESULT line ({invocation['Status']}): the action was interrupted; apply status")
-    result = json.loads(found[-1])
-    if action == "status" and result.get("result") == "ok":
-        (CACHE / f"{cfg['instance']}-{env}.json").write_text(json.dumps({k: result.get(k) for k in STATE}) + "\n")
-        host_state(cfg, env)
-    deployed = action == "deploy" and result.get("result") in OK
-    if deployed and (probe := httpx.post(f"https://{HOSTS[env]}/mcp", json={}, timeout=15).status_code) != 401:
-        raise Refused(f"https://{HOSTS[env]}/mcp answered an anonymous POST with {probe}, not 401")
-    return 0 if result.get("result") in OK else 1
+    ok = invocation["Status"] == "Success" and result.get("result") in OK
+    if action == "status" and ok:
+        (CACHE / f"{cfg['instance']}-{env}.json").write_text(json.dumps(host_state(cfg, env, result)) + "\n")
+    if ok and action == "deploy" and (probe := httpx.post(URLS[env], json={}, timeout=15).status_code) != 401:
+        raise Refused(f"{URLS[env]} answered an anonymous POST with {probe}, not 401")
+    return 0 if ok else 1
 
 
 def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
@@ -271,11 +272,11 @@ def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     key, owner = f"{PREFIX[args.env]}/client-keys/{label}", f"{PREFIX[args.env]}/owners/{label}"
     record = json.dumps({"name": name, "user_id": user})
     if not args.apply:
-        print(f"would write {key}, a new SecureString made in the call, and {owner} = {record}")
+        print(f"would write in {cfg['account']} {cfg['region']}: {key} (a new SecureString) and {owner} = {record}")
         return 0
     if args.target != args.env:
         raise Refused("--target must equal --env")
-    ssm = connect(cfg).client("ssm")
+    ssm = connect(cfg)
     try:
         current = json.loads(ssm.get_parameter(Name=owner, WithDecryption=False)["Parameter"]["Value"])
     except Exception as error:
@@ -297,7 +298,7 @@ def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         except Exception as again:
             raise Refused(f"writing {owner}: {failed}; deleting {key} failed too ({code(again)}): delete it") from None
         raise Refused(f"writing {owner}: {failed}; {key} was deleted again") from None
-    print(f"wrote {key} and {owner}")
+    print(f"wrote {key} and {owner} in {cfg['account']} {cfg['region']}")
     return 0
 
 
@@ -317,11 +318,10 @@ def main(argv: list[str] | None = None) -> int:
             raise Refused(f"{args.action} needs --commit")
         if args.action == "build":
             commit, files, kit = build(args.commit)
-            payload = pack(files)
-            print(f"commit {commit}\npayload sha256 {sha(payload)}, {len(payload)} bytes, kit {kit}")
-            print(f"base64 {len(base64.b64encode(payload))} of {MAX_BASE64} characters")
+            size = len(base64.b64encode(payload := pack(files)))
+            print(f"commit {commit} kit {kit}\npayload {sha(payload)} {len(payload)} bytes, base64 {size}/{MAX_BASE64}")
             print("".join(f"  {sha(files[name])}  {len(files[name]):>7}  {name}\n" for name in sorted(files)), end="")
-            return 0
+            return 0 if size <= MAX_BASE64 else 1
         if args.env is None:
             raise Refused(f"{args.action} needs --env")
         if args.env == "production" and args.action in ("setup", "deploy", "teardown"):
