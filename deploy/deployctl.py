@@ -24,6 +24,7 @@ from typing import Any
 from urllib.parse import unquote
 
 import boto3  # type: ignore[import-untyped]
+import botocore.session  # type: ignore[import-untyped]
 import httpx
 from botocore.config import Config  # type: ignore[import-untyped]
 from packaging.requirements import Requirement
@@ -55,7 +56,7 @@ TARGET = dict(implementation_name="cpython", implementation_version="3.12.3", os
 TARGET |= dict(platform_machine="aarch64", platform_python_implementation="CPython", platform_system="Linux")
 TARGET |= dict(platform_release="6.8.0", platform_version="1", python_full_version="3.12.3", sys_platform="linux")
 # Host output never carries a Slack token or an agent key; this is a second line of defence.
-SECRET_SHAPES = re.compile(r"xox[a-z]-[A-Za-z0-9-]+|\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
+SECRET_SHAPES = re.compile(r"xox[a-z]-[A-Za-z0-9-]+|\.[A-Za-z0-9_-]{43,}")
 LOCK = ["exec 9>/run/aztec-agent-mcp-host.lock", """flock -n 9 || { echo 'RESULT {"result":"busy"}'; exit 75; }"""]
 # Facts only, never file or unit text, which can carry values nobody reviewed; no failure hides the rest.
 STATUS = [
@@ -74,8 +75,8 @@ def code(error: BaseException) -> str:
     """An AWS error code that is a plain identifier, else the exception's class: never text that could carry a value."""
     detail = getattr(error, "response", None)
     detail = detail.get("Error") if isinstance(detail, dict) else None
-    found = str(detail.get("Code")) if isinstance(detail, dict) else ""
-    return found if re.fullmatch(r"[A-Za-z][A-Za-z0-9.]{0,63}", found) else type(error).__name__
+    c = detail.get("Code") if isinstance(detail, dict) else None
+    return c if isinstance(c, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,63}", c) else type(error).__name__
 
 
 def sha(data: bytes) -> str:
@@ -219,7 +220,7 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
     if args.action == "setup":
         diff = run("git", "diff", state["kit_commit"] or EMPTY_TREE, commit, "--", *(f"deploy/{k}" for k in KIT))
         notes = f"kit {kit}; root code changed since the installed kit:\n{diff.decode()}files setup installs:\n"
-        return setup, notes + installs(parts["setup"]["relctl.py"], repo, kit)
+        return setup, notes + ("" if args.apply else installs(parts["setup"]["relctl.py"], repo, kit))
     largest = max(len("\n".join(setup)), len("\n".join(deploy))) + 1
     return [*head, ": <<'PAYLOAD'", "A" * largest, "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""], ""
 
@@ -234,12 +235,13 @@ def installs(source: bytes, repo: str, kit: str) -> str:
 
 
 def connect(cfg: dict[str, Any]) -> Any:
-    # An endpoint from the environment or the AWS config would receive signed requests, the scripts and new keys.
-    session = boto3.Session(profile_name=cfg["profile"], region_name=cfg["region"])
-    pinned = Config(ignore_configured_endpoint_urls=True)
-    if session.client("sts", config=pinned).get_caller_identity()["Account"] != cfg["account"]:
+    # No client of the session, credential fetchers included, takes an endpoint from the environment or AWS config.
+    core = botocore.session.Session()
+    core.set_default_client_config(Config(ignore_configured_endpoint_urls=True))
+    session = boto3.Session(botocore_session=core, profile_name=cfg["profile"], region_name=cfg["region"])
+    if session.client("sts").get_caller_identity()["Account"] != cfg["account"]:
         raise Refused("the profile's account is not the one local.toml names")
-    return session.client("ssm", config=pinned)
+    return session.client("ssm")
 
 
 def send(cfg: dict[str, Any], env: str, action: str, script: str) -> int:

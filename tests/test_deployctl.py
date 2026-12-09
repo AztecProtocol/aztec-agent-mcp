@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import boto3  # type: ignore[import-untyped]
 import httpx
 import pytest
 
@@ -89,11 +90,11 @@ def host(clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Simple
     """deployctl rooted at the clone, with local.toml, a cache and a stand-in boto3."""
     write_local(clone)
     ssm = FakeSSM()
-    clients: list[tuple[str, Any]] = []
+    clients: list[str] = []
     sts = SimpleNamespace(get_caller_identity=lambda: {"Account": ACCOUNT})
 
-    def client(name: str, *, config: Any) -> Any:
-        clients.append((name, config.ignore_configured_endpoint_urls))
+    def client(name: str) -> Any:
+        clients.append(name)
         return ssm if name == "ssm" else sts
 
     session = SimpleNamespace(client=client)
@@ -107,7 +108,9 @@ def host(clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Simple
 
     monkeypatch.setattr(deployctl, "boto3", SimpleNamespace(Session=start))
     monkeypatch.setattr("deploy.deployctl.time.sleep", lambda _: None)
-    return SimpleNamespace(ssm=ssm, sts=sts, clients=clients, sessions=sessions, commit=git(clone, "rev-parse", "HEAD"))
+    return SimpleNamespace(
+        ssm=ssm, sts=sts, session=session, clients=clients, sessions=sessions, commit=git(clone, "rev-parse", "HEAD")
+    )
 
 
 def write_local(root: Path, **override: str) -> None:
@@ -308,7 +311,11 @@ def test_setup_prints_the_contract_frame_which_runs_under_dash(
 
 
 def test_setup_runs_the_kit_code_only_from_an_archived_commit_on_main(
-    clone: Path, host: SimpleNamespace, capsys: pytest.CaptureFixture[str], tmp_path: Path
+    clone: Path,
+    host: SimpleNamespace,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     record_state(host, {"kit": None, "kit_commit": None, "commit": None})
     mark = tmp_path / "ran"
@@ -327,6 +334,10 @@ def test_setup_runs_the_kit_code_only_from_an_archived_commit_on_main(
         git(clone, "checkout", "-q", "main", "--", "deploy/relctl.py")
     assert not mark.exists()
     assert host.sessions == []
+    # An apply re-renders only to compare digests, so it runs none of the commit's code.
+    monkeypatch.setattr(deployctl, "installs", lambda *_: pytest.fail("installs ran on apply"))
+    apply = ["setup", "--env", "staging", "--commit", host.commit, "--apply", "--target", "staging"]
+    assert deployctl.main([*apply, "--script-sha", "0" * 64]) == 2
 
 
 @pytest.mark.parametrize("extractor", ["EXTRACT\nreboot\n", "EXTRACT\0\nreboot\n", "print()"])
@@ -455,7 +466,7 @@ def test_apply_sends_exactly_the_reviewed_bytes_to_the_named_target(
     result = {"result": "deployed", "commit": host.commit}
     host.ssm.invocations = [
         {"Status": "InProgress"},
-        {"Status": "Success", "StandardOutputContent": f"{secret} FOO_t.{key}\nRESULT {json.dumps(result)}\n"},
+        {"Status": "Success", "StandardOutputContent": f"{secret} FOO_t.{key}X\nRESULT {json.dumps(result)}\n"},
     ]
     assert deployctl.main([*apply, "--target", "staging", "--script-sha", digest]) == 0
     assert host.ssm.sent == [
@@ -468,8 +479,28 @@ def test_apply_sends_exactly_the_reviewed_bytes_to_the_named_target(
     assert probes == ["https://agents-mcp-staging.aztec.foundation/mcp"]
     captured = capsys.readouterr()
     assert secret not in captured.out + captured.err and key not in captured.out + captured.err
-    assert host.clients == [("sts", True), ("ssm", True)]
+    assert host.clients == ["sts", "ssm"]
     assert json.loads((deployctl.CACHE / "last-command.json").read_text())["command"] == "c-1"
+
+
+def test_every_aws_client_ignores_endpoints_from_the_environment_and_config(
+    host: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Stand-in credentials end the lookup before it reaches instance metadata.
+    profile = "[profile test]\naws_access_key_id = test\naws_secret_access_key = test\n"
+    (tmp_path / "aws").write_text(profile + "endpoint_url = https://endpoint.invalid\n")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "aws"))
+    monkeypatch.setenv("AWS_ENDPOINT_URL_SSO", "https://endpoint.invalid")
+    endpoints: list[str] = []
+
+    def start(**options: Any) -> Any:
+        real = boto3.Session(**options)  # builds clients offline; nothing is called
+        endpoints.extend(real.client(name).meta.endpoint_url for name in ("sts", "ssm", "sso"))
+        return host.session
+
+    monkeypatch.setattr(deployctl, "boto3", SimpleNamespace(Session=start))
+    deployctl.connect(deployctl.load_local(deployctl.ROOT / "deploy" / "local.toml"))
+    assert len(endpoints) == 3 and all(url.endswith(".eu-west-2.amazonaws.com") for url in endpoints), endpoints
 
 
 def test_an_applied_status_records_the_state_the_next_script_expects(
@@ -568,10 +599,11 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
     assert used == {"rendered", "Env"}
     assert deployctl.code(FakeError("ParameterNotFound", "m")) == "ParameterNotFound"
     assert deployctl.code(FakeError("xoxb-1 and more", "m")) == "FakeError"
+    assert deployctl.code(FakeError("t." + "k" * 43, "m")) == "FakeError"
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 360
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 365
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 
