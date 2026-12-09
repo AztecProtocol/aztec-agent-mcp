@@ -13,9 +13,10 @@ from aztec_agent_mcp.slack import Identity
 
 # Slack's own notices arrive with this user and no bot id.
 SLACKBOT = "USLACKBOT"
-# The one subtype a person's own post may carry: a thread reply also sent to the channel. A file share or /me message
-# stays a system post, since neither can yet be told from another app's upload or chat.meMessage.
-BROADCAST = "thread_broadcast"
+# The subtypes a person's own post may carry, read under a plain message's guards: a thread reply also sent to the
+# channel, and a file share. A /me message stays a system post: chat.meMessage from a bot token is reported to carry a
+# human-looking user and no bot field. A tuple, so a subtype of any JSON type is compared, never hashed.
+PERSON_SUBTYPES = ("thread_broadcast", "file_share")
 
 
 @dataclass(frozen=True)
@@ -54,7 +55,7 @@ def provenance(message: Mapping[str, Any], identity: Identity) -> Provenance:
         isinstance(user, str)
         and user
         and user not in (SLACKBOT, identity.user_id)
-        and (not subtype or subtype == BROADCAST)
+        and (not subtype or subtype in PERSON_SUBTYPES)
         and not any(message.get(field) for field in ("app_id", "bot_profile"))
     ):
         return Provenance("person", user_id=user)

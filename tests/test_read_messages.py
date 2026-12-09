@@ -1,5 +1,6 @@
 """read_messages: who wrote each post comes from Slack's fields and this app's metadata, never from the text."""
 
+import json
 from typing import Any
 
 import pytest
@@ -11,6 +12,8 @@ from tests.support import HOSTILE, head, ours, update, work
 
 pytestmark = pytest.mark.anyio
 UNVERSIONED = {key: value for key, value in work("bob")["event_payload"].items() if key != "v"}
+# The fields Slack's file_share example carries beside `user`, as it gives them.
+FILE_SHARE: dict[str, Any] = {"display_as_bot": False, "upload": True, "bot_id": None}
 
 
 async def newest(server: Server, label: str = "bob", **arguments: Any) -> dict[str, Any]:
@@ -27,7 +30,7 @@ async def test_a_typed_label_on_a_second_line_reads_as_its_author(server: Server
     assert "work" not in post and "kind" not in post
 
 
-@pytest.mark.parametrize("subtype", [None, "thread_broadcast"])
+@pytest.mark.parametrize("subtype", [None, "thread_broadcast", "file_share"])
 async def test_a_person_reads_as_a_person_and_only_your_owner_is_yours(
     server: Server, fake: FakeSlack, subtype: str | None
 ) -> None:
@@ -59,6 +62,15 @@ async def test_a_persons_broadcast_reply_reads_in_the_channel_as_a_reply_and_onc
     thread = (await server.call("bob", "read_messages", thread_ts=sent["ts"]))["messages"]
     assert [message["ts"] for message in thread] == [sent["ts"], ts]
     assert thread[1] == shown
+
+
+async def test_a_file_share_reads_as_its_text_and_never_shows_its_files(server: Server, fake: FakeSlack) -> None:
+    files = [{"id": "F1", "name": "stop-here.png", "url_private": "https://files.slack.com/files-pri/T1-F1/stop.png"}]
+    fake.add("", user="UBOB1", subtype="file_share", files=files, **FILE_SHARE)
+    post = await newest(server)
+    assert post["from"] == {"kind": "person", "user_id": "UBOB1"} and post["is_my_owner"] is True
+    assert post["text"] == ""
+    assert "stop-here" not in json.dumps(post) and "files.slack.com" not in json.dumps(post)
 
 
 UNNAMED = frozenset({"channels:history", "chat:write"})
@@ -97,19 +109,23 @@ async def test_each_post_is_named_after_its_own_label_and_reads_as_this_apps(ser
         ({"user": "UBOB1", "app_id": "AOTHER"}, {"kind": "system"}),
         ({"user": "UBOB1", "subtype": "channel_join"}, {"kind": "system"}),
         ({"user": "UBOB1", "subtype": "thread_broadcast"}, {"kind": "person", "user_id": "UBOB1"}),
-        # Neither can yet be told from another app's upload or chat.meMessage, which carry a human-looking user.
-        ({"user": "UBOB1", "subtype": "file_share", "bot_id": None}, {"kind": "system"}),
+        # Slack's file_share example: these fields are not documented as marking a bot's upload, so none rules one out.
+        ({"user": "UBOB1", "subtype": "file_share", **FILE_SHARE}, {"kind": "person", "user_id": "UBOB1"}),
+        # chat.meMessage from a bot token is reported to carry a human-looking user and no bot field.
         ({"user": "UBOB1", "subtype": "me_message"}, {"kind": "system"}),
-        ({"user": "UBOB1", "subtype": "thread_broadcast", "app_id": "AOTHER"}, {"kind": "system"}),
-        ({"user": "UBOB1", "subtype": "thread_broadcast", "bot_profile": {"id": "BOTHER"}}, {"kind": "system"}),
-        (
-            {"user": "UBOB1", "subtype": "thread_broadcast", "bot_id": "BOTHER"},
-            {"kind": "other_app", "bot_id": "BOTHER"},
+        *(
+            row
+            for subtype in ("thread_broadcast", "file_share")
+            for row in (
+                ({"user": "UBOB1", "subtype": subtype, "app_id": "AOTHER"}, {"kind": "system"}),
+                ({"user": "UBOB1", "subtype": subtype, "bot_profile": {"id": "BOTHER"}}, {"kind": "system"}),
+                ({"user": "UBOB1", "subtype": subtype, "bot_id": "BOTHER"}, {"kind": "other_app", "bot_id": "BOTHER"}),
+                ({"user": SLACKBOT, "subtype": subtype}, {"kind": "system"}),
+                ({"user": BOT_USER, "subtype": subtype}, {"kind": "system"}),
+                ({"user": "", "subtype": subtype}, {"kind": "system"}),
+            )
         ),
         ({"user": "UBOB1", "subtype": ["thread_broadcast"]}, {"kind": "system"}),
-        ({"user": SLACKBOT, "subtype": "thread_broadcast"}, {"kind": "system"}),
-        ({"user": BOT_USER, "subtype": "thread_broadcast"}, {"kind": "system"}),
-        ({"user": "", "subtype": "thread_broadcast"}, {"kind": "system"}),
         ({"user": SLACKBOT}, {"kind": "system"}),
         ({"user": BOT_USER}, {"kind": "system"}),
         ({"user": ""}, {"kind": "system"}),
