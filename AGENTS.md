@@ -21,7 +21,7 @@ The fence is tested. `dev/fake_slack.py` refuses, and fails the test for, any re
 
 The package `aztec_agent_mcp/`, `requirements.txt` and everything in `deploy/` are what the host runs; `deploy/README.md` maps each to its host path. Editing one changes what the next deploy runs.
 
-- Staging runs releases: one sealed directory per commit of `main` under `/srv/aztec-agent-mcp-staging/releases/`, its venv built by an unprivileged build from hash-pinned wheels (`--only-binary=:all:`) on Ubuntu 24.04 arm64, Python 3.12. Production still runs the earlier layout (`deploy/bootstrap.sh`, `deploy/systemd/`) until it adopts releases.
+- Staging runs releases: one sealed directory per commit of `main` under `/srv/aztec-agent-mcp-staging/releases/`, its venv built by an unprivileged build from hash-pinned wheels (`--only-binary=:all:`) on Ubuntu 24.04 arm64, Python 3.12. Production adopts releases beside its earlier layout (`deploy/bootstrap.sh`, `deploy/systemd/`), which stays installed so `restore-legacy` can return to it.
 - The host kit, `deploy/kit_extract.py`, `relctl.py`, `sync_keys.py` and `verify.py`, runs as root on the host's system Python (`/usr/bin/python3 -I`) with apt's `python3-boto3`, never in a release's venv: each is the standard library plus boto3, imports nothing from the repository, and stays within the line budget `tests/test_repo.py` sets. `sync_keys.py` copies `LABEL` and `SECRET` from `aztec_agent_mcp/keys.py`, and its tests hold them equal.
 - `requirements.txt` is the deployed dependency list; `pyproject.toml` must list the same pins (tested), and `uv.lock` resolves to the versions the host runs. New releases enter the lock only after seven days (`exclude-newer`).
 
