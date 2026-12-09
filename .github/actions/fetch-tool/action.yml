@@ -1,0 +1,26 @@
+name: Fetch a pinned tool
+description: Download a release archive over HTTPS, check its sha256, and put one binary from it on PATH.
+inputs:
+  url:
+    description: HTTPS URL of a .tar.gz release archive
+    required: true
+  sha256:
+    description: Expected sha256 of the archive
+    required: true
+  binary:
+    description: Path of the binary inside the archive
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        URL: ${{ inputs.url }}
+        SHA256: ${{ inputs.sha256 }}
+        BINARY: ${{ inputs.binary }}
+      run: |
+        dir=$(mktemp -d -p "$RUNNER_TEMP")
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$dir/archive.tar.gz" "$URL"
+        echo "$SHA256  $dir/archive.tar.gz" | sha256sum --check --strict -
+        tar -xzf "$dir/archive.tar.gz" -C "$dir" "$BINARY"
+        echo "$dir" >> "$GITHUB_PATH"

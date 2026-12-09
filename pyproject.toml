@@ -1,0 +1,55 @@
+[project]
+name = "aztec-agent-mcp"
+version = "0.1.0"
+description = "Channel-scoped Slack tools served over MCP Streamable HTTP"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+# The host installs requirements.txt, not this list; tests/test_repo.py keeps the two equal.
+dependencies = [
+    "httpx==0.28.1",
+    "mcp==2.3.0",
+    "uvicorn==0.54.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "ruff==0.17.6",
+]
+
+[tool.uv]
+package = false
+required-version = "==0.13.12"
+exclude-newer = "7 days"
+# The host already runs these releases, published inside the window above; each entry
+# is redundant, and can go, once 2026-12-15 passes.
+exclude-newer-package = { cryptography = "2026-12-08T00:00:00Z", httpcore2 = "2026-12-08T00:00:00Z", httpx2 = "2026-12-08T00:00:00Z", idna = "2026-12-08T00:00:00Z", opentelemetry-api = "2026-12-08T00:00:00Z" }
+# The host installs with pip --only-binary=:all:, so never build from source here either.
+no-build = true
+python-preference = "system"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+force-exclude = true
+
+[tool.ruff.format]
+# Kept as the host runs them; deploy/README.md lists the one deliberate difference.
+exclude = ["server.py", "agent_keys.py", "sync_keys.py", "verify.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "S", "SIM", "RUF", "ASYNC"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S603"]
+# Fake Slack tokens, and a subprocess whose argv is fixed.
+"dev/*" = ["S105", "S603"]
+# Host copies: only the findings they carry today.
+"agent_keys.py" = ["I001", "RUF001"]
+"sync_keys.py" = ["I001", "SIM105"]
+"verify.py" = ["S310"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = ["-q", "--strict-markers"]

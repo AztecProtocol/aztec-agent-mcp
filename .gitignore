@@ -1,0 +1,30 @@
+# Python and tool caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Local runs of dev.serve and dev.smoke
+.run-state/
+
+# Credentials: tokens, keys and env files never enter this public repository
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*token*
+service.env
+keys/
+id_rsa*
+id_ed25519*
+
+# Local agent state and private plans
+.claude/
+implementations-plan/

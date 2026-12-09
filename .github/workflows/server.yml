@@ -1,0 +1,82 @@
+name: server
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: 0.13.12
+          checksum: 0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee
+      - uses: ./.github/actions/fetch-tool
+        with:
+          url: https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          sha256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          binary: gitleaks
+      - run: scripts/check.sh
+        env:
+          REQUIRE_GITLEAKS: "1"
+
+  # Installs the way bootstrap.sh does on the production host (Ubuntu 24.04, arm64, system
+  # Python, wheels only), then runs the smoke and the tests on that interpreter.
+  host-install:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the runtime as the host does
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-venv
+          /usr/bin/python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
+          /usr/bin/python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --no-cache-dir --only-binary=:all: -r requirements.txt
+          "$RUNNER_TEMP/venv/bin/pip" freeze > "$RUNNER_TEMP/runtime.txt"
+      - name: Smoke on the host-style install
+        run: '"$RUNNER_TEMP/venv/bin/python" -m dev.smoke'
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: 0.13.12
+          checksum: 33566e9a9736a658745e843cae59e9d749c46b370ec1a96394a1bbae4cfc64bc
+      - name: Add the locked test tools without touching the runtime
+        run: |
+          uv export --frozen --only-group dev --no-emit-project --no-header > "$RUNNER_TEMP/dev.txt"
+          "$RUNNER_TEMP/venv/bin/pip" install --no-cache-dir --only-binary=:all: --require-hashes --no-deps -r "$RUNNER_TEMP/dev.txt"
+          "$RUNNER_TEMP/venv/bin/pip" freeze > "$RUNNER_TEMP/after.txt"
+          if missing=$(grep -vxFf "$RUNNER_TEMP/after.txt" "$RUNNER_TEMP/runtime.txt"); then
+            echo "::error::installing the test tools changed the runtime: $missing"
+            exit 1
+          fi
+      - run: '"$RUNNER_TEMP/venv/bin/python" -m pytest'
+
+  status:
+    if: always()
+    needs: [check, host-install]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          CHECK: ${{ needs.check.result }}
+          HOST_INSTALL: ${{ needs.host-install.result }}
+        run: |
+          echo "check: $CHECK, host-install: $HOST_INSTALL"
+          [ "$CHECK" = success ] && [ "$HOST_INSTALL" = success ]
