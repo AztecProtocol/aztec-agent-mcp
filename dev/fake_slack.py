@@ -192,8 +192,9 @@ class FakeSlack:
             if name not in params or params[name] is not value:
                 self.violation(f"{method} must send {name}={value!r}, sent {params.get(name)!r}")
         for name in rule.escaped:
-            if UNESCAPED.search(str(params.get(name, ""))):
-                self.violation(f"{method} sends {name} with unescaped <, > or &")
+            value = params.get(name, "")
+            if not isinstance(value, str) or UNESCAPED.search(value):
+                self.violation(f"{method} sends {name} that is not an escaped string")
         return method, params
 
     def _json_pairs(self, method: str, content: bytes) -> list[tuple[str, Any]]:
@@ -231,11 +232,11 @@ class FakeSlack:
         if cursor := params.get("cursor"):
             try:
                 prefix, _, offset = base64.b64decode(cursor, validate=True).decode().partition(":")
+                if prefix != "offset" or not (offset.isascii() and offset.isdigit()):
+                    raise ValueError(cursor)
+                start = int(offset)
             except ValueError:
                 raise _Rejected("invalid_cursor") from None
-            if prefix != "offset" or not (offset.isascii() and offset.isdigit()):
-                raise _Rejected("invalid_cursor")
-            start = int(offset)
         end = start + int(params.get("limit", default_limit))
         more = end < len(messages)
         return {

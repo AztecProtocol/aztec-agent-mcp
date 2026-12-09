@@ -41,7 +41,7 @@ command -v gitleaks >/dev/null || {
 flags=(--no-banner --redact --ignore-gitleaks-allow --config "$config")
 if ! gitleaks git "${flags[@]}" --log-opts="--diff-merges=first-parent $scope" . ||
   ! git log --format=%B "$scope" | gitleaks stdin "${flags[@]}"; then
-  echo "To see the findings, run locally: gitleaks git --verbose --redact --config .gitleaks.toml --log-opts='--diff-merges=first-parent $scope'" >&2
-  echo "and for commit messages: git log --format=%B $scope | gitleaks stdin --verbose --redact --config .gitleaks.toml" >&2
+  echo "To see the findings, run locally: gitleaks git --verbose ${flags[*]} --log-opts='--diff-merges=first-parent $scope' ." >&2
+  echo "and for commit messages: git log --format=%B $scope | gitleaks stdin --verbose ${flags[*]}" >&2
   exit 1
 fi

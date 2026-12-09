@@ -89,6 +89,12 @@ def scan(repo, scope: str) -> subprocess.CompletedProcess:
     return repo(str(SCAN), scope)
 
 
+def flagged(result: subprocess.CompletedProcess) -> None:
+    # Exit 1 alone could be gitleaks failing; its summary line proves it found something.
+    assert result.returncode == 1, result.stderr
+    assert "leaks found: 1" in result.stderr
+
+
 @pytest.mark.parametrize(
     ("scope", "refusal"),
     [
@@ -123,11 +129,11 @@ def test_a_value_added_only_in_a_merge_is_flagged(repo):
     repo.git("add", "merged.txt")
     repo.git("commit", "-q", "-m", "merge topic")
     for scope in (f"{before}..HEAD", "--all"):
-        assert scan(repo, scope).returncode == 1, scope
+        flagged(scan(repo, scope))
 
 
 @needs_gitleaks
 def test_a_value_only_in_a_commit_message_is_flagged(repo):
     base = repo.commit("README", "clean")
     repo.commit("notes.txt", "clean", message=f"fix the path {HOME_PATH}")
-    assert scan(repo, f"{base}..HEAD").returncode == 1
+    flagged(scan(repo, f"{base}..HEAD"))

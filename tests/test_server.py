@@ -120,7 +120,9 @@ async def test_invalid_arguments_never_reach_slack(server, fake, tool, arguments
     assert fake.calls == []
 
 
-@pytest.mark.parametrize("cursor", ["not-a-cursor", base64.b64encode("offset:\u00b2".encode()).decode()])
+@pytest.mark.parametrize(
+    "cursor", ["not-a-cursor", *(base64.b64encode(f"offset:{n}".encode()).decode() for n in ("\u00b2", "9" * 5000))]
+)
 async def test_an_unreadable_cursor_is_slacks_invalid_cursor(server, cursor):
     assert await server.error("alice", "read_messages", cursor=cursor) == "Slack rejected the request (invalid_cursor)."
 
@@ -247,8 +249,9 @@ OUTSIDE = "outside https://slack.com/api/"
         ("POST", f"{API}chat.postMessage", body(text={"type": "mrkdwn"}), JSON, "nests objects or arrays"),
         ("POST", f"{API}chat.postMessage", body(mrkdwn=True), JSON, "must send mrkdwn=False"),
         ("POST", f"{API}chat.postMessage", body(link_names=True), JSON, "outside the policy"),
-        ("POST", f"{API}chat.postMessage", body(text="hi <!here>"), JSON, "unescaped"),
-        ("POST", f"{API}chat.postMessage", body(text="a & b"), JSON, "unescaped"),
+        ("POST", f"{API}chat.postMessage", body(text="hi <!here>"), JSON, "escaped string"),
+        ("POST", f"{API}chat.postMessage", body(text="a & b"), JSON, "escaped string"),
+        ("POST", f"{API}chat.postMessage", body(text=True), JSON, "escaped string"),
     ],
 )
 def test_fake_refuses_requests_outside_the_policy(verb, url, content, content_type, why):
