@@ -221,7 +221,7 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
         diff = run("git", "diff", state["kit_commit"] or EMPTY_TREE, commit, "--", *(f"deploy/{k}" for k in KIT))
         notes = f"kit {kit}; root code changed since the installed kit:\n{diff.decode()}files setup installs:\n"
         return setup, notes + ("" if args.apply else installs(parts["setup"]["relctl.py"], repo, kit))
-    largest = max(len("\n".join(setup)), len("\n".join(deploy))) + 1
+    largest = max(len("\n".join(frame).encode()) for frame in (setup, deploy)) + 1
     return [*head, ": <<'PAYLOAD'", "A" * largest, "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""], ""
 
 
@@ -279,7 +279,7 @@ def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     """Write a new agent key, and its owner unless --no-owner. The key is made in the call and goes only to SSM."""
     label, name, user = args.label or "", args.name or "", args.user_id or ""
     owned = USER_ID.fullmatch(user) and name.isprintable() and 0 < len(name) <= NAME_MAX
-    if not LABEL.fullmatch(label) or (bool(name or user) if args.no_owner else not owned):
+    if not LABEL.fullmatch(label) or ((args.name, args.user_id) != (None, None) if args.no_owner else not owned):
         raise Refused(f"issue needs --label, then --user-id and a --name of 1 to {NAME_MAX} characters, or --no-owner")
     key, owner = f"{PREFIX[args.env]}/client-keys/{label}", f"{PREFIX[args.env]}/owners/{label}"
     record = None if args.no_owner else json.dumps({"name": name, "user_id": user})
@@ -291,12 +291,12 @@ def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         raise Refused("--target must equal --env")
     ssm = connect(cfg)
     try:
-        current = json.loads(ssm.get_parameter(Name=owner, WithDecryption=False)["Parameter"]["Value"])
+        current, held = json.loads(ssm.get_parameter(Name=owner, WithDecryption=False)["Parameter"]["Value"]), True
     except Exception as error:
         if code(error) != "ParameterNotFound":
             raise Refused(f"reading {owner}: {code(error)}") from None
-        current = None
-    if current is not None and (record is None or not isinstance(current, dict) or current.get("user_id") != user):
+        current, held = None, False
+    if held and (record is None or not isinstance(current, dict) or current.get("user_id") != user):
         raise Refused(f"{owner} names {'a' if record is None else 'another'} member; a label never changes hands")
     try:
         ssm.put_parameter(Name=key, Type="SecureString", Value=f"{label}.{secrets.token_urlsafe(32)}", Overwrite=False)
@@ -304,7 +304,7 @@ def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         raise Refused(f"writing {key}: {code(error)}") from None
     try:
         if record is not None:
-            ssm.put_parameter(Name=owner, Type="String", Value=record, Overwrite=current is not None)
+            ssm.put_parameter(Name=owner, Type="String", Value=record, Overwrite=held)
     except Exception as error:
         failed = code(error)
         try:
