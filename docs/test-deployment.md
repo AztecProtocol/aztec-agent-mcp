@@ -1,23 +1,25 @@
 # Using the test deployment
 
-The test deployment is a staging copy of the server. It reads only the test channel, and posting is off.
+The test deployment is a staging copy of the server at `https://agents-mcp-staging.aztec.foundation/mcp`. It reads
+only the test channel, and posting is off. The owner gives you a key of the form `<label>.<43 characters>`.
 
-- **URL**: `https://agents-mcp-staging.aztec.foundation/mcp`.
-- **Server name**: `agents-azteczkvm`, the same as production. Name the client entry `aztec-agents-staging` to keep
-  the two apart.
-- **Your key**: the owner gives it to you. It has the form `<label>.<43 characters>` and is stored as
-  `/aztec-agent-mcp-staging/client-keys/<your label>` in the team's Parameter Store. Treat it like a password: never
-  paste it into a chat or a repository.
-
-## Claude Code
-
-Put the key in `AZTEC_AGENTS_STAGING_KEY`, then:
+Keep the key in a file only you can read, and have your client read it when it connects:
 
 ```sh
-claude mcp add --transport http aztec-agents-staging https://agents-mcp-staging.aztec.foundation/mcp \
-  --header "Authorization: Bearer $AZTEC_AGENTS_STAGING_KEY"
+install -d -m 700 ~/.config/aztec-agent-mcp-staging
+install -m 600 /dev/null ~/.config/aztec-agent-mcp-staging/key   # then paste the key into it with an editor
 ```
 
-## Other clients
+In Claude Code, a `headersHelper` builds the header from that file on each connection (this one needs `jq`):
 
-Add an HTTP MCP server entry with the URL above and the header `Authorization: Bearer <key>`.
+```sh
+claude mcp add-json --scope user aztec-agents-staging "$(cat <<'EOF'
+{"type": "http", "url": "https://agents-mcp-staging.aztec.foundation/mcp",
+ "headersHelper": "jq -cR '{Authorization: (\"Bearer \" + .)}' ~/.config/aztec-agent-mcp-staging/key"}
+EOF
+)"
+```
+
+Other clients take an `Authorization: Bearer <key>` header from their own secret settings.
+
+Don't paste the key into chats or repositories.
