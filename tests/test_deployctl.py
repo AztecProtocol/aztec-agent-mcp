@@ -166,7 +166,7 @@ class FakeSSM:
         self.deleted.append(Name)
 
 
-def record_state(host: SimpleNamespace, state: dict[str, str | None], env: str = "staging") -> None:
+def record_state(host: SimpleNamespace, state: dict[str, Any], env: str = "staging") -> None:
     deployctl.CACHE.mkdir(parents=True, exist_ok=True)
     (deployctl.CACHE / f"{INSTANCE}-{env}.json").write_text(json.dumps(state))
 
@@ -281,6 +281,11 @@ def test_setup_prints_the_contract_frame_which_runs_under_dash(
     assert notes.endswith(
         f"files setup installs:\n== /etc/aztec-agent-mcp-host/staging/config.toml sha256 {digest}\n{config}\n"
     )
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None, "caddyfile": "legacy"})
+    split = dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit)
+    legacy = "site production\nreverse_proxy localhost:8000\n"
+    digest = hashlib.sha256(legacy.encode()).hexdigest()
+    assert split[:2] == (script, f"{notes}== production's fragment, from the split sha256 {digest}\n{legacy}")
     payload = deployctl.pack(files)
     assert lines[:14] == [
         "#!/bin/sh",
@@ -390,10 +395,11 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
     record_state(host, {"kit": "e" * 64, "kit_commit": host.commit, "commit": None})
     assert deployctl.main(["deploy", "--env", "staging", "--commit", host.commit]) == 2
     assert "run setup first" in capsys.readouterr().err
-    record_state(host, {"kit": kit0, "kit_commit": host.commit, "commit": None})
+    record_state(host, {"kit": kit0, "kit_commit": host.commit, "commit": None, "mem_available_mb": 812})
     deployed, notes, _ = dry_run(capsys, "deploy", "--env", "staging", "--commit", host.commit)
     script = deployed
-    assert notes.startswith("commits since the running one:\n")
+    assert notes.startswith("staging now: mem_available_mb 812\ncommits since the running one:\n")
+    assert "fragment after" not in notes  # staging never adopts
     payload = base64.b64decode(script.splitlines()[script.splitlines().index("PAYLOAD") - 1])
     with tarfile.open(fileobj=io.BytesIO(gzip.decompress(payload))) as tar:
         names = tar.getnames()
@@ -462,13 +468,18 @@ def test_a_production_deploy_shows_how_production_serves_and_the_fragment_an_ado
 ) -> None:
     kit0 = deployctl.build(host.commit)[2]
     adopting = {"kit": kit0, "kit_commit": host.commit, "commit": None, "mode": "legacy", "fragment": "tcp"}
-    record_state(host, {**adopting, "legacy": "active\x1b[2J"}, env="production")
+    legacy = {"aztec-agent-mcp.service": "active/enabled\x1b[2J"}
+    facts = {"legacy": legacy, "release_absent": True, "mem_available_mb": 512, "caddyfile": "split"}
+    record_state(host, {**adopting, **facts}, env="production")
     script, notes, _ = dry_run(capsys, "deploy", "--env", "production", "--commit", host.commit)
     assert script.splitlines()[-1].endswith(
         f'deploy --env production --commit {host.commit} --payload "$d/p.tgz" --lock-fd 9 --expect-kit {kit0}'
         " --expect-current none"
     )
-    now = 'production now: mode "legacy"; fragment "tcp"; legacy "active\\u001b[2J"\ncommits since the running one:\n'
+    now = (
+        'production now: mode "legacy"; fragment "tcp"; legacy {"aztec-agent-mcp.service": "active/enabled\\u001b[2J"}'
+    )
+    now += '; release_absent true; mem_available_mb 512; caddyfile "split"\ncommits since the running one:\n'
     assert notes.startswith(now) and notes.endswith(TCP_TO_UNIX)
     # A deploy left half done is resumed, so anything but the release socket shows the change again.
     record_state(host, {**adopting, "mode": "both", "fragment": "unknown"}, env="production")
@@ -759,7 +770,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 405
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 410
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 

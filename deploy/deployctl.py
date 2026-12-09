@@ -47,7 +47,8 @@ EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 # The project's own dependencies only: no dependency group, dev or any other, reaches the host.
 EXPORT = ("--locked", "--offline", "--no-default-groups", "--no-emit-project", "--format", "requirements-txt")
 STATE = dict(kit=re.compile("[0-9a-f]{64}"), kit_commit=re.compile("[0-9a-f]{40}"), commit=re.compile("[0-9a-f]{40}"))
-FACTS = ("mode", "fragment", "legacy")  # How production serves, per status: shown, never put in a script.
+# What status reports beside the state, each where the env has it: shown to the reader, never put in a script.
+FACTS = ("mode", "fragment", "legacy", "release_absent", "mem_available_mb", "caddyfile")
 # Each value lands in the script's first line, so none may hold a space or a line break.
 LOCAL = {"account": r"[0-9]{12}", "region": r"[a-z]{2}(-[a-z]+)+-[0-9]", "instance": r"i-[0-9a-f]{8,17}"}
 LOCAL["profile"] = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
@@ -216,7 +217,8 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
     state = host_state(cfg, env)
     expect = ["--lock-fd", "9", "--expect-kit", state["kit"] or "none"]
     bound = [*expect, "--expect-current", state["commit"] or "none"]
-    facts = f"{env} now: {'; '.join(f'{k} {json.dumps(state[k])}' for k in FACTS)}\n" * (env == "production")
+    shown = "; ".join(f"{k} {json.dumps(state[k])}" for k in FACTS if state[k] is not None)
+    facts = f"{env} now: {shown}\n" * bool(shown)
     if args.action in ("deploy", "teardown", "restore-legacy") and state["kit"] is None:
         raise Refused(f"{env} has no kit yet: run setup --env {env} first")
     if args.action in ("teardown", "restore-legacy"):
@@ -236,7 +238,7 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
             raise Refused(f"{env} runs kit {state['kit']}, {commit[:12]} carries kit {kit}: run setup first")
         since = [f"{state['commit']}..{commit}"] if state["commit"] else ["-1", commit]
         notes = facts + "commits since the running one:\n" + run("git", "log", "--oneline", *since).decode()
-        adopts = facts and state["fragment"] != "unix" and not args.apply  # or resumes an adoption left half done
+        adopts = env == "production" and state["fragment"] != "unix" and not args.apply  # or resumes a half-done one
         return deploy, notes + (flip(kit_module(parts), env, release=True) if adopts else "")
     extractor = parts["setup"]["kit_extract.py"].decode()
     if "\0" in extractor or "EXTRACT" in extractor.split("\n") or not extractor.endswith("\n"):
@@ -249,7 +251,7 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
     if args.action == "setup":
         diff = run("git", "diff", state["kit_commit"] or EMPTY_TREE, commit, "--", *(f"deploy/{k}" for k in KIT))
         notes = f"kit {kit}; root code changed since the installed kit:\n{diff.decode()}files setup installs:\n"
-        return setup, notes + ("" if args.apply else installs(kit_module(parts), env, repo, kit))
+        return setup, notes + ("" if args.apply else installs(kit_module(parts), env, repo, kit, state["caddyfile"]))
     largest = max(len("\n".join(frame).encode()) for frame in (setup, deploy)) + 1
     return [*head, ": <<'PAYLOAD'", "A" * largest, "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""], ""
 
@@ -267,9 +269,11 @@ def flip(module: dict[str, Any], env: str, release: bool) -> str:
     return "".join(difflib.unified_diff(now, then, "fragment now", "fragment after"))
 
 
-def installs(module: dict[str, Any], env: str, repo: str, kit: str) -> str:
-    """Each file setup writes, with its sha256, exactly as the kit's relctl.rendered gives it."""
-    files = module["rendered"](module["Env"](env), repo, Path(OPT) / "kits" / kit).items()
+def installs(module: dict[str, Any], env: str, repo: str, kit: str, caddyfile: str | None) -> str:
+    """Each file setup writes, with its sha256, exactly as the kit's relctl renders it."""
+    files = [*module["rendered"](module["Env"](env), repo, Path(OPT) / "kits" / kit).items()]
+    if caddyfile == "legacy":  # Splitting today's single Caddyfile also writes production's fragment, on its old port.
+        files.append(("production's fragment, from the split", module["fragment"](module["Env"]("production"), False)))
     return "".join(f"== {p} sha256 {sha(t.encode())}\n{t}" + "\n"[t.endswith("\n") :] for p, t in files)
 
 
