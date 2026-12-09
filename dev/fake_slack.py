@@ -575,15 +575,15 @@ class FakeSlack:
     def _check_shape(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
         """A post other than a head is exactly a shape its tool builds for its kind, with nothing before, between or
         after: a message, note, notice or answer is its label and the caller's one line, or its label's line and the
-        text quoted, and only a note, notice or answer may end with a refs line, inside its one section or after its
-        quote; a change or hand is its own section, then, with a note, its lead's line and the quote; a pointer is its
-        own section."""
+        caller's lines quoted, and only a note, notice or answer may end with a refs line, inside its one section or
+        after its quote; a change is its own section, then, with a note, its lead's line and the quote, which a hand
+        always ends with; a pointer is its own section."""
         kind = payload["kind"] if event == "xcomms_update" else "message"
         quotes = [section["type"] == "rich_text_quote" for section in sections]
         first = sections[0]["elements"]
         if kind in LEADS:
             lead = [BREAK, _bold(LEADS[kind]), BREAK]
-            shaped = quotes == [False] or (quotes == [False, True] and first[-3:] == lead)
+            shaped = (quotes == [False, True] and first[-3:] == lead) or (kind == "change" and quotes == [False])
         elif kind == "pointer":
             shaped = quotes == [False]
         else:
@@ -601,7 +601,8 @@ class FakeSlack:
                 ending = quotes == [False, True] or (
                     refers and quotes == [False, True, False] and self._refs(sections[2]["elements"])
                 )
-                shaped = ending and first == [label, BREAK]
+                lines = "\n" in sections[1]["elements"][0]["text"]
+                shaped = ending and first == [label, BREAK] and lines
         if not shaped:
             self.violation(f"{method} is not a {kind} as its tool builds one: {sections!r}")
 
@@ -660,6 +661,7 @@ class FakeSlack:
                 or section.keys() != {"type", "elements"}
                 or not isinstance(leaves, list)
                 or not leaves
+                or (quote and len(leaves) != 1)
             ):
                 self.violation(f"{method} sends a rich_text element the composer never builds: {section!r}")
             for leaf in leaves:

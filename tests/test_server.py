@@ -463,6 +463,21 @@ TWO_BREAKS = body(
         }
     ],
 )
+TWO_LEAVES = body(
+    text="[alice]\n&gt; a\n&gt; b",
+    blocks=[
+        {
+            "type": "rich_text",
+            "elements": [
+                section(*byline("alice"), BREAK),
+                {
+                    "type": "rich_text_quote",
+                    "elements": [{"type": "text", "text": "a\n"}, {"type": "text", "text": "b"}],
+                },
+            ],
+        }
+    ],
+)
 # Escaped in the blocks too, as an earlier composer sent it: Slack would show the entities.
 ESCAPED_BLOCK = body(text="a&lt;b", blocks=json.loads(leaves({"type": "text", "text": "a&lt;b"}))["blocks"])
 BARE = json.dumps(named({key: value for key, value in POST.items() if key != "metadata"})).encode()
@@ -559,6 +574,8 @@ POST_URL = f"{API}chat.postMessage"
             "empty line",
         ),
         ("POST", POST_URL, body(text="[alice]hi\n", blocks=post([*byline("alice"), TEXT, BREAK])), JSON, "only before"),
+        ("POST", POST_URL, body(text="[alice] hi", blocks=post([*byline("alice"), SAID, BREAK])), JSON, "only before"),
+        ("POST", POST_URL, TWO_LEAVES, JSON, "never builds"),
         ("POST", POST_URL, ESCAPED_BLOCK, JSON, "does not say what its blocks say"),
         ("POST", POST_URL, body(blocks=[{"type": "rich_text", "elements": [42]}]), JSON, "never builds"),
         ("POST", POST_URL, leaves({"type": "emoji", "name": ["x"]}), JSON, "never builds"),
@@ -686,7 +703,7 @@ def test_fake_admits_a_hand_about_another_head_with_its_links() -> None:
         {"type": "link", "url": f"https://github.com/{REPO}/commit/{'a' * 40}", "text": "a&b <@U1>"},
     ]
     content["text"] = shown("alice", "hand") + " hi@Alice Example@Bob Example:raised_hand:#1a&amp;b &lt;@U1&gt;"
-    hand = send(guard, "chat.postMessage", content)["ts"]
+    hand = send(guard, "chat.postMessage", asked(content))["ts"]
     # Bob's head may close between the hand and its pointer: the pointer still belongs beside the hand.
     guard.messages[other]["metadata"]["event_payload"]["status"] = "merged"
     pointer = reply("alice", "pointer", raised, thread_ts=other, about_ts=other)
@@ -1013,7 +1030,19 @@ RUN = {"type": "link", "url": f"https://github.com/{REPO}/actions/runs/3", "text
 COMMIT = {"type": "link", "url": f"https://github.com/{REPO}/commit/{'a' * 40}", "text": "commit aaaaaaaaaaaa"}
 POST_REF = {"type": "link", "url": PERMALINK, "text": "post 1796746000.000001"}
 HAND = [SAID, {"type": "user", "user_id": "UALICE1"}]
+# What said() quotes, a caller's text of more than one line, and text long enough to carry refs.
+LINES = {"type": "rich_text_quote", "elements": [plain("tests pass on the branch\nand the build is green")]}
+LONG = plain(" tests pass on the branch")
 SHAPE_WHY = "as its tool builds one"
+
+
+def asked(content: dict[str, Any]) -> dict[str, Any]:
+    """A hand as update_work always posts it: its question quoted after its lead."""
+    sections = content["blocks"][0]["elements"]
+    sections[0]["elements"] += [*QUESTION, BREAK]
+    sections.append(QUOTE)
+    content["text"] += "\nQuestion:\n&gt; why"
+    return content
 
 
 def refs(*links: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1038,39 +1067,41 @@ def said(sections: list[dict[str, Any]]) -> str:
     ("kind", "first", "rest", "admitted"),
     [
         (None, [SAID], [], True),
-        (None, [BREAK], [QUOTE], True),
+        (None, [BREAK], [LINES], True),
         ("note", [SAID], [], True),
-        ("note", [SAID, BREAK, *refs(PULL, ISSUE, RUN)], [], True),
-        ("notice", [BREAK], [QUOTE], True),
-        ("answer", [BREAK], [QUOTE, section(*refs(COMMIT, POST_REF))], True),
+        ("note", [LONG, BREAK, *refs(PULL, ISSUE, RUN)], [], True),
+        ("notice", [BREAK], [LINES], True),
+        ("answer", [BREAK], [LINES, section(*refs(COMMIT, POST_REF))], True),
         ("change", [SAID], [], True),
         ("change", [SAID, *NOTE, BREAK], [QUOTE], True),
         ("hand", [*HAND, *QUESTION, BREAK], [QUOTE], True),
         (None, [SAID], [section(*refs(PULL))], False),
         (None, [SAID], [section(plain("Extra"))], False),
-        (None, [SAID], [section(plain("Extra"), BREAK), QUOTE], False),
-        (None, [SAID, BREAK, *refs(PULL)], [], False),
-        (None, [BREAK], [QUOTE, section(*refs(PULL))], False),
+        (None, [SAID], [section(plain("Extra"), BREAK), LINES], False),
+        (None, [LONG, BREAK, *refs(PULL)], [], False),
+        (None, [BREAK], [LINES, section(*refs(PULL))], False),
         ("note", [SAID, plain(" more")], [], False),
         ("note", [SAID, BREAK, plain("Extra")], [], False),
-        ("note", [SAID, BREAK, *refs(PULL), BREAK, *refs(COMMIT)], [], False),
-        ("note", [SAID, BREAK], [QUOTE], False),
-        ("note", [BREAK], [QUOTE, section(plain("Extra"))], False),
-        ("note", [BREAK], [QUOTE, section(*refs(PULL)), section(*refs(COMMIT))], False),
-        ("note", [BREAK], [QUOTE, QUOTE], False),
-        ("note", [BREAK], [QUOTE, QUOTE, section(*refs(PULL))], False),
-        ("note", [SAID, BREAK, *refs(PULL, ISSUE, RUN, COMMIT)], [], False),
-        ("answer", [BREAK], [QUOTE, section(*refs(PULL, ISSUE, RUN, COMMIT))], False),
-        ("note", [SAID, BREAK, *refs({**PULL, "text": "Approved"})], [], False),
-        ("note", [SAID, BREAK, *refs({**ISSUE, "text": "PR #2"})], [], False),
-        ("note", [SAID, BREAK, *refs({**RUN, "text": "run 4"})], [], False),
-        ("note", [SAID, BREAK, *refs({**COMMIT, "text": f"commit {'a' * 40}"})], [], False),
-        ("note", [SAID, BREAK, *refs({**POST_REF, "text": "the post"})], [], False),
-        ("note", [SAID, BREAK, plain("Refs: ")], [], False),
-        ("note", [SAID, BREAK, plain("Refs:"), PULL], [], False),
-        ("note", [SAID, BREAK, plain("Refs: "), PULL, plain(", "), COMMIT], [], False),
-        ("note", [SAID, BREAK, *refs(PULL), plain(" · ")], [], False),
-        ("note", [SAID, BREAK, *refs(PULL), plain(" · "), plain("x")], [], False),
+        ("note", [LONG, BREAK, *refs(PULL), BREAK, *refs(COMMIT)], [], False),
+        ("note", [SAID, BREAK], [LINES], False),
+        ("note", [BREAK], [LINES, section(plain("Extra"))], False),
+        ("note", [BREAK], [LINES, section(*refs(PULL)), section(*refs(COMMIT))], False),
+        ("note", [BREAK], [LINES, LINES], False),
+        ("note", [BREAK], [LINES, LINES, section(*refs(PULL))], False),
+        ("note", [LONG, BREAK, *refs(PULL, ISSUE, RUN, COMMIT)], [], False),
+        ("answer", [BREAK], [LINES, section(*refs(PULL, ISSUE, RUN, COMMIT))], False),
+        ("note", [LONG, BREAK, *refs({**PULL, "text": "Approved"})], [], False),
+        ("note", [LONG, BREAK, *refs({**ISSUE, "text": "PR #2"})], [], False),
+        ("note", [LONG, BREAK, *refs({**RUN, "text": "run 4"})], [], False),
+        ("note", [LONG, BREAK, *refs({**COMMIT, "text": f"commit {'a' * 40}"})], [], False),
+        ("note", [LONG, BREAK, *refs({**POST_REF, "text": "the post"})], [], False),
+        ("note", [LONG, BREAK, plain("Refs: ")], [], False),
+        ("note", [LONG, BREAK, plain("Refs:"), PULL], [], False),
+        ("note", [LONG, BREAK, plain("Refs: "), PULL, plain(", "), COMMIT], [], False),
+        ("note", [LONG, BREAK, *refs(PULL), plain(" · ")], [], False),
+        ("note", [LONG, BREAK, *refs(PULL), plain(" · "), plain("x")], [], False),
+        (None, [BREAK], [QUOTE], False),
+        ("hand", HAND, [], False),
         ("change", [SAID], [section(plain("Extra"))], False),
         ("change", [SAID, BREAK], [QUOTE], False),
         ("change", [SAID, *NOTE, BREAK], [QUOTE, section(*refs(PULL))], False),
@@ -1098,7 +1129,7 @@ def test_fake_refuses_a_pointer_with_a_quote() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     raised, other = head(guard, "alice", "needs_person"), head(guard, "bob")
     hand = reply("alice", "hand", raised, "UALICE1", "UBOB1", thread_ts=raised, about_ts=other)
-    at = send(guard, "chat.postMessage", hand)["ts"]
+    at = send(guard, "chat.postMessage", asked(hand))["ts"]
     backlink = f"{WORKSPACE}/archives/{CHANNEL}/p{at.replace('.', '')}?thread_ts={raised}&cid={CHANNEL}"
     question = {"type": "link", "url": backlink, "text": "the question"}
     sections = [section(*byline("alice", "pointer"), SAID, BREAK, question, BREAK), QUOTE]
@@ -1154,7 +1185,9 @@ def test_fake_admits_a_hand_about_a_head_without_an_owner_that_mentions_the_call
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     raised, other = head(guard, "alice", "needs_person"), head(guard, "carol")
     content = reply("alice", "hand", raised, "UALICE1", thread_ts=raised, about_ts=other)
-    assert send(guard, "chat.postMessage", content | {"text": shown("alice", "hand") + " hi@Alice Example"})["ok"]
+    assert send(guard, "chat.postMessage", asked(content | {"text": shown("alice", "hand") + " hi@Alice Example"}))[
+        "ok"
+    ]
     assert guard.violations == []
 
 
