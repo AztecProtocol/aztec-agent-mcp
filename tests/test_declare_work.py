@@ -1,11 +1,14 @@
 import asyncio
+import contextlib
 from typing import Any
 
+import httpx
 import pytest
 
+from aztec_agent_mcp.config import Config
 from dev.fake_slack import EPOCH, FakeSlack
-from tests.conftest import Server
-from tests.support import HEADERS, HOSTILE, NOT_ONE_LINE, REACH, head, literal, texts
+from tests.conftest import CHANNEL, Server, serving
+from tests.support import HEADERS, HOSTILE, NOT_ONE_LINE, REACH, literal, ours, texts, work
 
 pytestmark = pytest.mark.anyio
 DAY = 86_400
@@ -16,11 +19,31 @@ async def heads(server: Server, label: str = "bob") -> list[dict[str, Any]]:
     return [m for m in (await server.call(label, "read_messages"))["messages"] if "work" in m]
 
 
-async def test_declaring_posts_one_head_even_when_called_twice_at_once(server: Server, fake: FakeSlack) -> None:
-    first, second = await asyncio.gather(
-        server.call("alice", "declare_work", **WORK, part_of="Docs refresh", branch="docs/guide"),
-        server.call("alice", "declare_work", **WORK, branch="docs/guide"),
-    )
+async def test_declaring_posts_one_head_even_when_called_twice_at_once(fake: FakeSlack, config: Config) -> None:
+    # The first window read is answered, then held until the second call reads too (or briefly, if the second
+    # call waits its turn), so both calls would see an empty window without the lock.
+    handle, second, reads = fake.handle, asyncio.Event(), []
+
+    async def held(request: httpx.Request) -> httpx.Response:
+        response = handle(request)
+        if request.url.path.endswith("/conversations.history"):
+            reads.append(request)
+            if len(reads) == 1:
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(second.wait(), 0.1)
+            second.set()
+        return response
+
+    fake.handle = held  # type: ignore[method-assign, assignment]
+    async with serving(fake, config) as server:
+        first, second_answer = await asyncio.gather(
+            server.call("alice", "declare_work", **WORK, part_of="Docs refresh", branch="docs/guide"),
+            server.call("alice", "declare_work", **WORK, branch="docs/guide"),
+        )
+        await check_one_head(server, fake, first, second_answer)
+
+
+async def check_one_head(server: Server, fake: FakeSlack, first: dict[str, Any], second: dict[str, Any]) -> None:
     assert first["ts"] == second["ts"] and first["status"] == "working"
     assert sorted([first["already_declared"], second["already_declared"]]) == [False, True]
     assert first["permalink"].endswith("/p" + first["ts"].replace(".", ""))
@@ -58,8 +81,9 @@ async def test_declaring_posts_one_head_even_when_called_twice_at_once(server: S
 async def test_a_duplicate_is_the_callers_open_head_for_the_same_branch_or_title(
     server: Server, fake: FakeSlack, existing: dict[str, Any], call: dict[str, Any], duplicate: bool
 ) -> None:
-    label, status = existing.pop("label", "alice"), existing.pop("status", "working")
-    ts = head(fake, label, status, title=WORK["title"], **existing)
+    fields = dict(existing)
+    label, status, at = fields.pop("label", "alice"), fields.pop("status", "working"), fields.pop("ts", None)
+    ts = ours(fake, work(label, status, title=WORK["title"], **fields), f"[{label}] {WORK['title']}", ts=at)
     answer = await server.call("alice", "declare_work", **{**WORK, **call})
     assert (answer["ts"] == ts, answer["already_declared"]) == (duplicate, duplicate)
 
@@ -78,7 +102,7 @@ async def test_hostile_text_stays_literal_in_every_field(server: Server, fake: F
     sent = texts(fake.calls[-1])
     for value in fields.values():
         assert literal(value.strip()) in sent
-    assert fake.calls[-1].params["channel"] == "C0CQ5LPDJ5V"
+    assert fake.calls[-1].params["channel"] == CHANNEL
 
 
 @pytest.mark.parametrize(

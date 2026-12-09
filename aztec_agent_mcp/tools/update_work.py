@@ -41,6 +41,8 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
     async def other_head(about: str, label: str) -> Head:
         try:
             other = await load_head(ctx, about)
+        except SlackError:
+            raise
         except ToolError:
             other = None
         if other is None or not other.open or other.work.label == label:
@@ -66,8 +68,6 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         hand = status == "needs_person"
         if status is None and pr is None and goal is None:
             raise ToolError("nothing_to_change: pass a status, a pr or a goal; use post_update for a note.")
-        if hand and note is None:
-            raise ToolError("note_required: a raised hand needs the question in note.")
         if about is not None and not hand:
             raise ToolError("about_needs_a_hand: about is only for status needs_person.")
         async with ctx.locks[label]:
@@ -76,6 +76,15 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
                 raise ToolError("not_your_work: only the label that declared this head may change it.")
             if not head.open and not (head.work.status == "cancelled" and status == "working" and pr is None):
                 raise ToolError(CLOSED[head.work.status])
+            if hand and note is None:
+                raise ToolError("note_required: a raised hand needs the question in note.")
+            new_status = status or ("pr_open" if pr is not None else head.work.status)
+            work = head.work.model_copy(
+                update={"status": new_status, "pr": pr or head.work.pr, "goal": goal or head.work.goal}
+            )
+            updated = work != head.work
+            if not updated and not hand:
+                raise ToolError("nothing_to_change: the head already says that; use post_update for a note.")
             mentioned: list[Owner] = []
             other = None
             if hand:
@@ -83,18 +92,14 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
                 if about is not None:
                     other = await other_head(about, label)
                     other_owner = ctx.owner(other.work.label) or no_owner(other.work.label)
-                    if other_owner not in mentioned:
+                    if all(owner.user_id != other_owner.user_id for owner in mentioned):
                         mentioned.append(other_owner)
                     pointer = await raised(about, {"kind": "pointer", "label": label})
                     if pointer or await raised(ts, {"kind": "hand", "label": label, "about_ts": about}):
                         raise ToolError("already_raised: this label has raised a hand about that head before.")
-                elif head.work.status == "needs_person":
+                elif head.work.status == "needs_person" and await raised(ts, {"kind": "hand", "label": label}):
                     raise ToolError("already_raised: this head already needs a person; nothing changed.")
-            new_status = status or ("pr_open" if pr is not None else head.work.status)
-            work = head.work.model_copy(
-                update={"status": new_status, "pr": pr or head.work.pr, "goal": goal or head.work.goal}
-            )
-            if work != head.work:
+            if updated:
                 blocks, text = render(render_head(work, ctx.config.repo))
                 await ctx.slack.update(ts, text=text, blocks=blocks, metadata=work.metadata())
             body = [*header(label, hand, mentioned, other), *changes(head.work, work)]
@@ -102,14 +107,24 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
                 body.append(Quote(note))
             kind: Kind = "hand" if hand else "change"
             record = Update(label=label, kind=kind, work_ts=ts, about_ts=about)
-            reply_ts = await reply(ts, body, record, "The head was updated; the record of the change was not posted.")
+            failed = ""
+            if updated:
+                failed = (
+                    "The head now needs a person, but Slack did not confirm the hand: call again to raise it."
+                    if hand
+                    else "The head was updated, but Slack did not confirm the record of the change."
+                )
+            reply_ts = await reply(ts, body, record, failed)
             if other is not None:
                 pointer_body: list[Line | Quote] = [
                     line(f"[{label}] ", Emoji("raised_hand"), " raised a hand about this work: "),
                     line(Link(links.Url(ctx.permalink(reply_ts, ts)), "the question")),
                 ]
                 record = Update(label=label, kind="pointer", work_ts=ts, about_ts=other.ts)
-                failed = "The hand was raised; the pointer in the other thread was not posted. Do not raise it again."
+                failed = (
+                    "The hand was raised, but Slack did not confirm the pointer in the other thread. "
+                    "Do not raise it again."
+                )
                 await reply(other.ts, pointer_body, record, failed)
             return {"ts": ts, "permalink": ctx.permalink(ts), "status": work.status, "reply_ts": reply_ts}
 
@@ -118,7 +133,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         try:
             posted = await ctx.slack.post(text=text, blocks=blocks, metadata=record.metadata(), thread_ts=thread_ts)
         except SlackError as error:
-            raise ToolError(f"{error} {failed}") from None
+            raise ToolError(f"{error} {failed}".strip()) from None
         return str(posted["ts"])
 
     def header(label: str, hand: bool, mentioned: list[Owner], other: Head | None) -> list[Line | Quote]:

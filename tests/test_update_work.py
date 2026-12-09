@@ -115,8 +115,20 @@ async def test_a_hand_without_about_pages_only_the_callers_owner_and_not_twice(s
     assert error.startswith("already_raised")
 
 
+async def test_a_hand_slack_did_not_confirm_can_be_raised_again_once(server: Server, fake: FakeSlack) -> None:
+    ts = head(fake, "alice")
+    fake.fail_next("chat.postMessage", status=503)
+    error = await server.error("alice", "update_work", ts=ts, status="needs_person", note="Which API?")
+    assert error.endswith("call again to raise it.")
+    await server.call("alice", "update_work", ts=ts, status="needs_person", note="Which API?")
+    assert users(fake) == ["UALICE1"]
+    assert (await server.error("alice", "update_work", ts=ts, status="needs_person", note="?")).startswith(
+        "already_raised"
+    )
+
+
 async def test_two_heads_of_one_owner_are_mentioned_once(server: Server, fake: FakeSlack, config: Any) -> None:
-    (config.owners_dir / "carol.json").write_text('{"name": "Bob Example", "user_id": "UBOB1"}')
+    (config.owners_dir / "carol.json").write_text('{"name": "Robert Example", "user_id": "UBOB1"}')
     fake.owners["carol"] = "UBOB1"
     mine, theirs = head(fake, "carol"), head(fake, "bob")
     await server.call("carol", "update_work", ts=mine, status="needs_person", note="Ours?", about=theirs)
@@ -144,6 +156,10 @@ async def test_two_heads_of_one_owner_are_mentioned_once(server: Server, fake: F
             "nothing_to_change: pass a status, a pr or a goal; use post_update for a note.",
         ),
         ("alice", "mine", {"status": "needs_person"}, "note_required"),
+        ("alice", "mine", {"status": "working"}, "nothing_to_change: the head already says that"),
+        ("alice", "mine", {"status": "working", "note": "n"}, "nothing_to_change: the head already says that"),
+        ("alice", "mine", {"goal": "a goal"}, "nothing_to_change: the head already says that"),
+        ("alice", "my-merged", {"status": "needs_person"}, "closed: a merged head is final"),
         ("alice", "mine", {"status": "working", "about": "theirs"}, "about_needs_a_hand"),
         ("alice", "mine", {"status": "needs_person", "note": "q", "about": "mine"}, "about_not_open"),
         ("alice", "mine", {"status": "needs_person", "note": "q", "about": "merged"}, "about_not_open"),
@@ -189,8 +205,14 @@ async def test_refused_updates_write_nothing(
     ("failing", "message"),
     [
         ("chat.update", "Slack rate limit. Retry after 60 seconds."),
-        ("chat.postMessage", "The head was updated; the record of the change was not posted."),
-        ("pointer", "The hand was raised; the pointer in the other thread was not posted. Do not raise it again."),
+        (
+            "chat.postMessage",
+            "The head now needs a person, but Slack did not confirm the hand: call again to raise it.",
+        ),
+        (
+            "pointer",
+            "The hand was raised, but Slack did not confirm the pointer in the other thread. Do not raise it again.",
+        ),
     ],
 )
 async def test_a_failure_part_way_says_what_was_written(
@@ -210,6 +232,25 @@ async def test_a_failure_part_way_says_what_was_written(
     assert (await server.error("alice", "update_work", **arguments)).endswith(message)
     if failing == "pointer":
         assert (await server.error("alice", "update_work", **arguments)).startswith("already_raised")
+    else:
+        # Nothing was posted, so the same call raises the hand now, once.
+        assert (await server.call("alice", "update_work", **arguments))["status"] == "needs_person"
+        assert [kind for kind in (r.get("kind") for r in await thread(server, mine)) if kind] == ["hand"]
+
+
+async def test_a_slack_failure_reading_about_is_reported_as_one(
+    server: Server, fake: FakeSlack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mine, theirs = head(fake, "alice"), head(fake, "bob")
+    replies = fake._handlers["conversations.replies"]
+
+    def limited(params: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": False, "error": "ratelimited"} if params["ts"] == theirs else replies(params)
+
+    monkeypatch.setitem(fake._handlers, "conversations.replies", limited)
+    error = await server.error("alice", "update_work", ts=mine, status="needs_person", note="q", about=theirs)
+    assert error == "Slack rejected the request (ratelimited)."
+    assert writes(fake) == []
 
 
 async def test_hostile_text_stays_literal(server: Server, fake: FakeSlack) -> None:
