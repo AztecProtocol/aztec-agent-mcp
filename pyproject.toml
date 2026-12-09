@@ -59,11 +59,6 @@ strict = true
 explicit_package_bases = true
 enable_error_code = ["ignore-without-code"]
 
-[[tool.mypy.overrides]]
-# The only exclusion: host scripts on the system Python, not yet typed; tests/test_repo.py lets it shrink, never grow,
-# and scripts/types-frozen.sh reports what they would need.
-module = ["deploy.sync_keys", "deploy.verify"]
-ignore_errors = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

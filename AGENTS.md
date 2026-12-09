@@ -21,8 +21,8 @@ The fence is tested. `dev/fake_slack.py` refuses, and fails the test for, any re
 
 The package `aztec_agent_mcp/`, `requirements.txt` and everything in `deploy/` are what the host runs; `deploy/README.md` maps each to its host path. Editing one changes what the next deploy runs.
 
-- The service runs in a venv built from `requirements.txt` with `pip install --only-binary=:all:` on Ubuntu 24.04 arm64, Python 3.12.
-- `deploy/sync_keys.py` and `deploy/verify.py` run on the host's system Python (`/usr/bin/python3`) with apt's `python3-boto3`, not in the venv: keep them to the standard library, boto3 and `aztec_agent_mcp/keys.py`, and keep `aztec_agent_mcp/__init__.py` and `keys.py` to the standard library.
+- Staging runs releases: one sealed directory per commit of `main` under `/srv/aztec-agent-mcp-staging/releases/`, its venv built by an unprivileged build from hash-pinned wheels (`--only-binary=:all:`) on Ubuntu 24.04 arm64, Python 3.12. Production still runs the earlier layout (`deploy/bootstrap.sh`, `deploy/systemd/`) until it adopts releases.
+- The host kit, `deploy/kit_extract.py`, `relctl.py`, `sync_keys.py` and `verify.py`, runs as root on the host's system Python (`/usr/bin/python3 -I`) with apt's `python3-boto3`, never in a release's venv: each is the standard library plus boto3, imports nothing from the repository, and stays within the line budget `tests/test_repo.py` sets. `sync_keys.py` copies `LABEL` and `SECRET` from `aztec_agent_mcp/keys.py`, and its tests hold them equal.
 - `requirements.txt` is the deployed dependency list; `pyproject.toml` must list the same pins (tested), and `uv.lock` resolves to the versions the host runs. New releases enter the lock only after seven days (`exclude-newer`).
 
 ## The loop
@@ -33,7 +33,6 @@ uv run python -m dev.serve             # manual run against the fake Slack
 scripts/lint-actions.sh                # after touching .github/ or scripts/
 scripts/scan-commits.sh main..HEAD     # before handing work over
 scripts/audit.py                       # after changing uv.lock: every locked package against OSV
-scripts/types-frozen.sh                # what strict mypy would flag in the untyped host scripts; never fails
 ```
 
 - Tests run the real `create_app` in process with the fake injected as its HTTP client; `dev/smoke.py` runs it over real HTTP with the official MCP client. Neither needs a secret or the network.
@@ -41,7 +40,7 @@ scripts/types-frozen.sh                # what strict mypy would flag in the unty
 - A tool is one module in `aztec_agent_mcp/tools/` exposing `register(mcp, ctx)`, and one test file; shared pieces (`heads.py`, `compose.py`, `links.py`, the fake, `tests/support.py`) change in their own commit, not inside a tool's.
 - The smoke and `dev.serve` own their port (bound once, port 0), their process group and their directory under `.run-state/`; they never kill by name and are safe beside other runs.
 - On the host the service serves only the Unix socket its systemd socket unit passes it; a config `port` is for development, and the two together, or neither, refuse to start.
-- Typing is mypy `strict` everywhere but `deploy/sync_keys.py` and `deploy/verify.py`, exempted by name in the one `[[tool.mypy.overrides]]` entry of `pyproject.toml`; `tests/test_repo.py` lets that list shrink, never grow.
+- Typing is mypy `strict` everywhere, the host kit included; `tests/test_repo.py` refuses any per-module override.
 - `scripts/audit.py` fails on any known vulnerability in `uv.lock`, every group and platform. To accept one, add it to `audit-exceptions.toml` with its id, a reason and an expiry at most 90 days ahead; past the expiry it fails again.
 
 ## Never
