@@ -1,72 +1,265 @@
-"""sync_keys.py seeds only the labels it is given, against a stub Parameter Store."""
+"""deploy/sync_keys.py against a stub Parameter Store, on temporary dirs, with no boto3 and no network.
 
-import runpy
+Credentials are assembled at run time, so this file never carries what the secret scanner looks for.
+"""
+
+import base64
+import hashlib
+import importlib.util
+import json
 import sys
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, NoReturn
+from types import ModuleType, SimpleNamespace
+from typing import Any
 
 import pytest
 
+from aztec_agent_mcp import keys as package
+from aztec_agent_mcp import owners as package_owners
+
 ROOT = Path(__file__).resolve().parent.parent
-MARKER = "/aztec-agent-mcp/keys-initialized"
+PREFIX = "/aztec-agent-mcp-staging"
 
 
-class NotFoundError(Exception):
-    pass
+def load() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("sync_keys", ROOT / "deploy" / "sync_keys.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-class AlreadyExistsError(Exception):
-    pass
+sync_keys = load()
+
+
+def secret(label: str) -> str:
+    return base64.urlsafe_b64encode(hashlib.sha256(label.encode()).digest()).decode()[:43]
+
+
+def key(label: str) -> str:
+    return f"{label}.{secret(label)}"
+
+
+def digest(label: str) -> str:
+    return hashlib.sha256(secret(label).encode()).hexdigest() + "\n"
+
+
+def owner(name: str, user_id: str) -> str:
+    return json.dumps({"user_id": user_id, "name": name})
+
+
+def owner_file(name: str, user_id: str) -> str:
+    return json.dumps({"name": name, "user_id": user_id}, sort_keys=True) + "\n"
+
+
+class ClientError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.response = {"Error": {"Code": code, "Message": message}}
+
+
+Page = dict[str, str] | Exception
 
 
 class StubSSM:
-    exceptions = SimpleNamespace(ParameterNotFound=NotFoundError, ParameterAlreadyExists=AlreadyExistsError)
+    """GetParametersByPath over fixed pages per tree; an Exception page raises when the paginator reaches it."""
 
-    def __init__(self) -> None:
-        self.written: list[dict[str, Any]] = []
+    exceptions = SimpleNamespace(ClientError=ClientError)
 
-    def get_parameter(self, Name: str, **_: object) -> NoReturn:
-        raise NotFoundError(Name)
+    def __init__(self, keys: list[Page] | None = None, owners: list[Page] | None = None) -> None:
+        self.trees = {f"{PREFIX}/client-keys": keys or [{}], f"{PREFIX}/owners": owners or [{}]}
+        self.decrypted: dict[str, bool] = {}
 
-    def put_parameter(self, **parameter: Any) -> None:
-        self.written.append(parameter)
+    def get_paginator(self, operation: str) -> SimpleNamespace:
+        assert operation == "get_parameters_by_path"
+        return SimpleNamespace(paginate=self.paginate)
 
-    def get_paginator(self, _: str) -> SimpleNamespace:
-        return SimpleNamespace(paginate=lambda **_: [{"Parameters": []}])
+    def paginate(self, **request: Any) -> Iterator[dict[str, Any]]:
+        path = request["Path"]
+        self.decrypted[path] = bool(request.get("WithDecryption"))
+        for page in self.trees[path]:
+            if isinstance(page, Exception):
+                raise page
+            yield {"Parameters": [{"Name": f"{path}/{label}", "Value": value} for label, value in page.items()]}
+
+
+@dataclass(frozen=True)
+class Host:
+    keys: Path
+    owners: Path
+
+    def refresh(self, ssm: StubSSM) -> int:
+        code: int = sync_keys.refresh(ssm, PREFIX, self.keys, self.owners)
+        return code
+
+    def files(self) -> dict[str, str]:
+        return {f"{d.name}/{p.name}": p.read_text() for d in (self.keys, self.owners) for p in sorted(d.iterdir())}
 
 
 @pytest.fixture
-def ssm(monkeypatch: pytest.MonkeyPatch) -> StubSSM:
-    stub = StubSSM()
-    monkeypatch.setitem(sys.modules, "boto3", SimpleNamespace(client=lambda *_, **__: stub))
-    # The script owns /etc/aztec-agent-mcp/keys on the host; keep the test off the filesystem.
-    monkeypatch.setattr(Path, "mkdir", lambda *_, **__: None)
-    monkeypatch.setattr(Path, "iterdir", lambda _: iter(()))
-    return stub
+def host(tmp_path: Path) -> Host:
+    host = Host(tmp_path / "keys", tmp_path / "owners")
+    host.keys.mkdir()
+    host.owners.mkdir()
+    return host
 
 
-def run(monkeypatch: pytest.MonkeyPatch, *argv: str) -> None:
-    monkeypatch.setattr(sys, "argv", ["sync_keys.py", *argv])
-    runpy.run_path(str(ROOT / "deploy/sync_keys.py"), run_name="__main__")
+def test_a_fresh_host_settles_owners_before_keys_and_mirrors_ownerless_labels(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    order: list[str] = []
+    write = sync_keys.write
+
+    def recorded(path: Path, text: str) -> None:
+        order.append(f"{path.parent.name}/{path.name}")
+        write(path, text)
+
+    monkeypatch.setattr(sync_keys, "write", recorded)
+    labels = ("agent-a", "agent-b", "commission", "test-noowner")
+    owned = {label: owner("Owner", "UOWNER") for label in labels[:2]}
+    ssm = StubSSM(keys=[{label: key(label) for label in labels}], owners=[owned])
+    for _ in range(2):  # the second sync rewrites no owner and refuses nothing
+        assert host.refresh(ssm) == 0
+    assert order == ["owners/agent-a.json", "owners/agent-b.json", *[f"keys/{label}" for label in labels] * 2]
+    assert sorted(p.name for p in host.owners.iterdir()) == ["agent-a.json", "agent-b.json"]
+    assert capsys.readouterr().err == ""
 
 
-def test_initial_seeds_exactly_the_given_labels(monkeypatch: pytest.MonkeyPatch, ssm: StubSSM) -> None:
-    run(monkeypatch, "initial")
-    assert ssm.written == []
-    run(monkeypatch, "initial", "alpha", "beta")
-    assert [w["Name"] for w in ssm.written] == [
-        "/aztec-agent-mcp/client-keys/alpha",
-        "/aztec-agent-mcp/client-keys/beta",
-        MARKER,
+def test_a_label_never_changes_hands(host: Host, capsys: pytest.CaptureFixture[str]) -> None:
+    (host.keys / "alpha").write_text(digest("alpha"))
+    kept = {"alpha.json": owner_file("Alpha", "UALPHA"), "retired.json": owner_file("Retired", "URETIRED")}
+    for name, text in kept.items():
+        (host.owners / name).write_text(text)
+    keys = {label: key(label) for label in ("alpha", "retired", "commission")}
+    assert host.refresh(StubSSM(keys=[keys], owners=[{"alpha": owner("Other", "UOTHER")}])) == 0
+    assert host.files() == {"keys/commission": digest("commission"), **{f"owners/{n}": t for n, t in kept.items()}}
+    err = capsys.readouterr().err
+    assert "refused to reassign owner of alpha" in err and "withheld key alpha" in err and "withheld key retired" in err
+
+
+def test_keys_publish_with_or_without_an_owner_and_stale_ones_go(host: Host) -> None:
+    (host.keys / "gone").write_text(digest("gone"))
+    (host.keys / "NOTES").write_text("not a label\n")
+    ssm = StubSSM(keys=[{"alpha": key("alpha")}, {"beta": key("beta")}], owners=[{"alpha": owner("Alpha", "UALPHA")}])
+    assert host.refresh(ssm) == 0
+    assert host.files() == {
+        "keys/NOTES": "not a label\n",
+        "keys/alpha": digest("alpha"),
+        "keys/beta": digest("beta"),
+        "owners/alpha.json": owner_file("Alpha", "UALPHA"),
+    }
+    assert (host.keys / "beta").stat().st_mode & 0o777 == 0o644
+    assert ssm.decrypted == {f"{PREFIX}/client-keys": True, f"{PREFIX}/owners": False}
+
+
+@pytest.mark.parametrize("tree", ["keys", "owners"])
+def test_a_failed_page_touches_no_file_and_names_only_the_class(
+    host: Host, capsys: pytest.CaptureFixture[str], tree: str
+) -> None:
+    (host.keys / "alpha").write_text(digest("alpha"))
+    (host.owners / "alpha.json").write_text(owner_file("Alpha", "UALPHA"))
+    before = host.files()
+    pages: dict[str, list[Page]] = {"keys": [{"beta": key("beta")}], "owners": [{"beta": owner("Beta", "UBETA")}]}
+    pages[tree].append(ConnectionError(key("leak")))
+    assert host.refresh(StubSSM(**pages)) == 1
+    assert host.files() == before
+    assert capsys.readouterr() == ("", "sync_keys: read failed: ConnectionError\n")
+
+
+def test_a_client_error_prints_only_its_code(host: Host, capsys: pytest.CaptureFixture[str]) -> None:
+    ssm = StubSSM(keys=[ClientError("AccessDeniedException", f"not authorized to read {key('leak')}")])
+    assert host.refresh(ssm) == 1
+    out, err = capsys.readouterr()
+    assert secret("leak") not in out + err
+    assert (out, err) == ("", "sync_keys: read failed: AccessDeniedException\n")
+
+
+def test_an_invalid_key_is_skipped_and_its_old_digest_removed(host: Host, capsys: pytest.CaptureFixture[str]) -> None:
+    (host.keys / "short").write_text(digest("short"))
+    entries = {"alpha": key("alpha"), "short": key("short")[:-1], "swapped": key("other"), "Upper": key("Upper")}
+    assert host.refresh(StubSSM(keys=[entries])) == 0
+    assert host.files() == {"keys/alpha": digest("alpha")}
+    err = capsys.readouterr().err
+    assert err.count("skipped invalid key") == 3
+    assert not any(value.partition(".")[2] in err for value in entries.values())
+
+
+def test_an_owner_is_written_in_the_exact_shape(host: Host) -> None:
+    assert host.refresh(StubSSM(owners=[{"alpha": owner("Alpha Tester", "UALPHA")}])) == 0
+    path = host.owners / "alpha.json"
+    assert path.read_text() == '{"name": "Alpha Tester", "user_id": "UALPHA"}\n'
+    assert path.stat().st_mode & 0o777 == 0o644
+
+
+def test_an_invalid_owner_entry_is_skipped(host: Host, capsys: pytest.CaptureFixture[str]) -> None:
+    invalid = {
+        "garbled": "{",
+        "listed": "[]",
+        "extra": json.dumps({"name": "A", "user_id": "UA", "admin": True}),
+        "missing": json.dumps({"name": "A"}),
+        "typed": json.dumps({"name": 1, "user_id": "UA"}),
+        "unnamed": owner("", "UA"),
+        "long": owner("A" * 81, "UA"),
+        "newline": owner("A\nB", "UA"),
+        "lower": owner("A", "ua"),
+        "trailing": owner("A", "UA\n"),
+        "Upper": owner("A", "UA"),
+    }
+    assert host.refresh(StubSSM(owners=[{**invalid, "edge": owner("A" * 80, "WA")}])) == 0
+    assert host.files() == {"owners/edge.json": owner_file("A" * 80, "WA")}
+    assert capsys.readouterr().err.count("skipped invalid owner") == len(invalid)
+
+
+def test_an_owner_reassignment_is_refused_and_a_rename_applied(host: Host, capsys: pytest.CaptureFixture[str]) -> None:
+    (host.owners / "alpha.json").write_text(owner_file("Alpha", "UALPHA"))
+    (host.owners / "beta.json").write_text(owner_file("Beta", "UBETA"))
+    ssm = StubSSM(owners=[{"alpha": owner("Mallory", "UMALLORY"), "beta": owner("Beta Renamed", "UBETA")}])
+    assert host.refresh(ssm) == 0
+    assert host.files() == {
+        "owners/alpha.json": owner_file("Alpha", "UALPHA"),
+        "owners/beta.json": owner_file("Beta Renamed", "UBETA"),
+    }
+    assert capsys.readouterr().err == "sync_keys: refused to reassign owner of alpha; the old owner file is kept\n"
+
+
+def test_a_retired_label_keeps_its_owner_file(host: Host) -> None:
+    assert host.refresh(StubSSM(keys=[{"alpha": key("alpha")}], owners=[{"alpha": owner("Alpha", "UALPHA")}])) == 0
+    assert host.refresh(StubSSM()) == 0
+    assert host.files() == {"owners/alpha.json": owner_file("Alpha", "UALPHA")}
+
+
+def test_patterns_match_the_package() -> None:
+    assert sync_keys.LABEL.pattern == package.LABEL.pattern
+    assert sync_keys.SECRET.pattern == package.SECRET.pattern
+    assert sync_keys.USER_ID.pattern == package_owners.USER_ID.pattern and package_owners.NAME_MAX == 80
+
+
+@pytest.mark.parametrize(("env", "suffix"), [("production", ""), ("staging", "-staging")])
+def test_main_derives_every_path_from_the_env(monkeypatch: pytest.MonkeyPatch, env: str, suffix: str) -> None:
+    client, calls = object(), list[tuple[Any, ...]]()
+
+    def boto3_client(*args: str, **kwargs: str) -> object:
+        calls.append((args, kwargs))
+        return client
+
+    def refresh(*args: object) -> int:
+        calls.append(args)
+        return 0
+
+    monkeypatch.setitem(sys.modules, "boto3", SimpleNamespace(client=boto3_client))
+    monkeypatch.setattr(sync_keys, "refresh", refresh)
+    assert sync_keys.main(["refresh", "--env", env]) == 0
+    cfg = Path(f"/etc/aztec-agent-mcp{suffix}")
+    assert calls == [
+        (("ssm",), {"region_name": "eu-west-2"}),
+        (client, f"/aztec-agent-mcp{suffix}", cfg / "keys", cfg / "owners"),
     ]
-    assert all(w["Value"].startswith(w["Name"].rsplit("/", 1)[1] + ".") for w in ssm.written[:2])
-    assert not any(w["Overwrite"] for w in ssm.written[:2])
 
 
-@pytest.mark.parametrize("argv", [("initial", "alpha", "../Bad"), ("issue", "alpha", "beta")])
-def test_invalid_label_writes_nothing(monkeypatch: pytest.MonkeyPatch, ssm: StubSSM, argv: tuple[str, ...]) -> None:
+@pytest.mark.parametrize("argv", [["refresh", "--env", "prod"], ["issue", "--env", "staging"], ["refresh"]])
+def test_cli_accepts_only_refresh_on_a_known_env(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as exit_info:
-        run(monkeypatch, *argv)
+        sync_keys.main(argv)
     assert exit_info.value.code == 2
-    assert ssm.written == []

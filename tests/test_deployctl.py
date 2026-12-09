@@ -1,0 +1,685 @@
+"""deploy/deployctl.py against a scratch git origin, the real lock and a stand-in AWS: nothing leaves the machine.
+
+Identifier-shaped values are assembled at run time, so this file never holds one.
+"""
+
+import ast
+import base64
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import tomllib
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import boto3  # type: ignore[import-untyped]
+import httpx
+import pytest
+
+from deploy import deployctl
+
+ROOT = Path(__file__).resolve().parent.parent
+ACCOUNT, INSTANCE, OTHER_ACCOUNT = "0" * 12, "i-" + "0" * 17, "1" * 12
+REPO = "example-org/example-repo"
+USER, OTHER_USER = "UFAKE1", "UFAKE2"
+GIT_ENV = {
+    "PATH": os.environ["PATH"],
+    "HOME": os.devnull,
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    **{
+        f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER") for key, value in (("NAME", "t"), ("EMAIL", "t@t"))
+    },
+}
+# Stand-ins for the host kit's own files, which only need to exist, hash and run under `python3 -I -`.
+RELCTL = """from pathlib import Path
+
+
+class Env(str):
+    pass
+
+
+def rendered(env: Env, repo: str, kit: Path) -> dict[Path, str]:
+    return {Path("/etc/aztec-agent-mcp-host", env, "config.toml"): f'repo = "{repo}"\\nkit = "{kit}"'}
+
+
+if __name__ == "__main__":
+    raise SystemExit("only rendered() may run")
+"""
+EXTRACTOR = '"""Stand-in: lists the payload."""\nimport sys\nimport tarfile\n\nwith tarfile.open(sys.argv[1]) as p:\n'
+EXTRACTOR += '    print("members", len(p.getnames()), sys.argv[2][:12], sys.argv[3][:12])\n'
+
+
+def git(cwd: Path, *args: str) -> str:
+    done = subprocess.run(["git", *args], cwd=cwd, env=GIT_ENV, capture_output=True, text=True, check=True)
+    return done.stdout.strip()
+
+
+@pytest.fixture(scope="module")
+def clone(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A clone whose origin/main holds the real package, pyproject and lock, and a stand-in root kit."""
+    base = tmp_path_factory.mktemp("repo")
+    work = base / "work"
+    for path in subprocess.run(
+        ["git", "ls-files", "aztec_agent_mcp"], cwd=ROOT, capture_output=True, text=True
+    ).stdout.split():
+        (work / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / path, work / path)
+    for name in ("pyproject.toml", "uv.lock"):
+        shutil.copyfile(ROOT / name, work / name)
+    (work / "deploy").mkdir()
+    for name in deployctl.KIT:
+        (work / "deploy" / name).write_text({"kit_extract.py": EXTRACTOR, "relctl.py": RELCTL}.get(name, f"# {name}\n"))
+    git(work, "init", "-q", "-b", "main")
+    git(work, "add", ".")
+    git(work, "commit", "-q", "-m", "release")
+    git(base, "clone", "-q", "--bare", "work", "origin.git")
+    git(base, "clone", "-q", "origin.git", "clone")
+    return base / "clone"
+
+
+@pytest.fixture
+def host(clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """deployctl rooted at the clone, with local.toml, a cache and a stand-in boto3."""
+    write_local(clone)
+    ssm = FakeSSM()
+    clients: list[str] = []
+    sts = SimpleNamespace(get_caller_identity=lambda: {"Account": ACCOUNT})
+
+    def client(name: str) -> Any:
+        clients.append(name)
+        return ssm if name == "ssm" else sts
+
+    session = SimpleNamespace(client=client)
+    monkeypatch.setattr(deployctl, "ROOT", clone)
+    monkeypatch.setattr(deployctl, "CACHE", tmp_path / "cache")
+    sessions: list[dict[str, Any]] = []
+
+    def start(**options: Any) -> SimpleNamespace:
+        sessions.append(options)
+        return session
+
+    monkeypatch.setattr(deployctl, "boto3", SimpleNamespace(Session=start))
+    monkeypatch.setattr("deploy.deployctl.time.sleep", lambda _: None)
+    return SimpleNamespace(
+        ssm=ssm, sts=sts, session=session, clients=clients, sessions=sessions, commit=git(clone, "rev-parse", "HEAD")
+    )
+
+
+def write_local(root: Path, **override: str) -> None:
+    values = {"account": ACCOUNT, "region": "eu-west-2", "instance": INSTANCE, "profile": "test", **override}
+    repo = values.pop("repo", REPO)
+    text = "".join(f"{key} = {json.dumps(value)}\n" for key, value in values.items())
+    (root / "deploy" / "local.toml").write_text(f"{text}[repo]\nstaging = {json.dumps(repo)}\n")
+
+
+class FakeError(Exception):
+    """Shaped like botocore's ClientError, with a message that may echo a parameter value."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(message)
+        self.response = {"Error": {"Code": code, "Message": message}}
+
+
+class FakeSSM:
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self.puts: list[dict[str, Any]] = []
+        self.deleted: list[str] = []
+        self.owners: dict[str, str] = {}
+        self.fail_owner_put = False
+        self.invocations: list[dict[str, Any]] = []
+
+    def send_command(self, **command: Any) -> dict[str, Any]:
+        self.sent.append(command)
+        return {"Command": {"CommandId": "c-1"}}
+
+    def get_command_invocation(self, **_: Any) -> dict[str, Any]:
+        if not self.invocations:
+            raise FakeError("InvocationDoesNotExist")
+        return self.invocations.pop(0)
+
+    def get_parameter(self, *, Name: str, WithDecryption: bool) -> dict[str, Any]:
+        assert WithDecryption is False
+        if Name not in self.owners:
+            raise FakeError("ParameterNotFound")
+        return {"Parameter": {"Value": self.owners[Name]}}
+
+    def put_parameter(self, **parameter: Any) -> None:
+        self.puts.append(parameter)
+        if self.fail_owner_put and "/owners/" in parameter["Name"]:
+            raise FakeError("ThrottlingException", f"rejected {self.puts[0]['Value']}")
+
+    def delete_parameter(self, *, Name: str) -> None:
+        self.deleted.append(Name)
+
+
+def record_state(host: SimpleNamespace, state: dict[str, str | None]) -> None:
+    deployctl.CACHE.mkdir(parents=True, exist_ok=True)
+    (deployctl.CACHE / f"{INSTANCE}-staging.json").write_text(json.dumps(state))
+
+
+def dry_run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[str, str, str]:
+    """The script, the notes printed beside it, and the sha256 the output gives for the script."""
+    assert deployctl.main(list(argv)) == 0, capsys.readouterr().err
+    out = capsys.readouterr().out
+    script, rest = out.split("---\n", 1)
+    digest = re.fullmatch(r"(?s)(.*)script sha256 ([0-9a-f]{64})\n", rest)
+    assert digest is not None and hashlib.sha256(script.encode()).hexdigest() == digest[2]
+    return script, digest[1], digest[2]
+
+
+# A lock with one wheel per case the host must keep or refuse, keyed by hash.
+WHEELS = {
+    "a1": "pkg-1.0-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+    "a2": "pkg-1.0-py3-none-any.whl",
+    "a3": "pkg-1.0-cp311-abi3-manylinux_2_28_aarch64.whl",
+    "x1": "pkg-1.0-cp312-cp312-manylinux_2_17_x86_64.whl",
+    "x2": "pkg-1.0-cp313-abi3-manylinux_2_28_aarch64.whl",
+    "x3": "pkg-1.0-cp312-cp312-musllinux_1_2_aarch64.whl",
+    "x4": "pkg-1.0-cp312-cp312-manylinux_2_40_aarch64.whl",
+    "x5": "pkg-1.0-cp312-cp312-win_amd64.whl",
+}
+LOCK = {"package": [{"wheels": [{"url": f"https://x/{name}", "hash": f"sha256:{h}"} for h, name in WHEELS.items()]}]}
+
+
+def export(*specs: str) -> str:
+    return "".join(
+        f"{spec} \\\n    --hash=sha256:" + " \\\n    --hash=sha256:".join(WHEELS) + "\n    # via x\n" for spec in specs
+    )
+
+
+def test_the_filter_keeps_only_wheels_the_host_installs() -> None:
+    kept = deployctl.host_requirements(export("pkg==1.0", "other==1.0 ; sys_platform == 'win32'"), LOCK)
+    assert re.findall(r"sha256:(\w+)", kept) == ["a1", "a2", "a3", "a1", "a2", "a3"]
+    assert kept.startswith("pkg==1.0 \\\n") and "other==1.0 ; sys_platform == 'win32' \\\n" in kept
+
+
+@pytest.mark.parametrize(
+    ("text", "why"),
+    [
+        ("pkg==1.0 \\\n    --hash=sha256:x1 \\\n    --hash=sha256:x4\n", "no locked wheel fits the host"),
+        ("pkg==1.0 ; platform_machine == 'aarch64' \\\n    --hash=sha256:x2\n", "no locked wheel fits the host"),
+        ("--index-url https://example.org/simple\n" + export("pkg==1.0"), "option line"),
+        ("pkg @ https://example.org/pkg-1.0-py3-none-any.whl\n", "direct reference"),
+    ],
+)
+def test_the_filter_refuses_a_requirement_the_host_cannot_install_as_reviewed(text: str, why: str) -> None:
+    with pytest.raises(deployctl.Refused, match=why):
+        deployctl.host_requirements(text, LOCK)
+
+
+def test_the_real_lock_covers_the_host_and_keeps_tools_off_it() -> None:
+    exported = subprocess.run(["uv", "export", *deployctl.EXPORT], cwd=ROOT, capture_output=True, text=True, check=True)
+    kept = deployctl.host_requirements(exported.stdout, tomllib.loads((ROOT / "uv.lock").read_text()))
+    names = {re.split(r"[=; ]", line)[0] for line in kept.splitlines() if line[:1].isalnum()}
+    assert {"mcp", "httpx", "uvicorn", "pydantic-core"} <= names
+    assert not names & {"boto3", "botocore", "s3transfer", "mypy", "pytest", "ruff", "packaging"}
+
+
+def test_build_packs_commit_c_reproducibly_with_the_kit_digest_sha256sum_prints(
+    clone: Path, host: SimpleNamespace, tmp_path: Path
+) -> None:
+    commit, parts, kit = deployctl.build("HEAD")
+    assert commit == git(clone, "rev-parse", "origin/main")
+    assert sorted(parts["setup"]) == sorted(deployctl.KIT)
+    assert "requirements.host.txt" in parts["deploy"] and "aztec_agent_mcp/__init__.py" in parts["deploy"]
+    assert all(name == "requirements.host.txt" or name.startswith("aztec_agent_mcp/") for name in parts["deploy"])
+    for name in deployctl.KIT:
+        (tmp_path / name).write_bytes(parts["setup"][name])
+    listing = subprocess.run(["sha256sum", *deployctl.KIT], cwd=tmp_path, capture_output=True, check=True).stdout
+    assert kit == hashlib.sha256(listing).hexdigest()
+    for files in parts.values():
+        payload = deployctl.pack(files)
+        assert payload == deployctl.pack(dict(reversed(files.items())))
+        assert payload[4:8] == b"\0\0\0\0" and not payload[3] & 0x08  # gzip: no mtime, no file name
+        with tarfile.open(fileobj=io.BytesIO(gzip.decompress(payload))) as tar:
+            members = tar.getmembers()
+        assert [m.name for m in members] == sorted(files)
+        assert {(m.type, m.mode, m.uid, m.gid, m.mtime) for m in members} == {(tarfile.REGTYPE, 0o644, 0, 0, 0)}
+        assert len(base64.b64encode(payload)) <= deployctl.MAX_BASE64
+
+
+def test_build_refuses_a_commit_off_origin_main(clone: Path, host: SimpleNamespace) -> None:
+    git(clone, "checkout", "-q", "-b", "side")
+    (clone / "side.txt").write_text("side\n")
+    git(clone, "add", "side.txt")
+    git(clone, "commit", "-q", "-m", "side")
+    git(clone, "tag", "origin/main", "side")
+    try:
+        with pytest.raises(deployctl.Refused, match="not an ancestor of origin/main"):
+            deployctl.build("side")
+        with pytest.raises(deployctl.Refused, match="rev-parse failed"):
+            deployctl.build("--output=/tmp/x")
+    finally:
+        git(clone, "checkout", "-q", "main")
+        git(clone, "tag", "-d", "origin/main")
+
+
+def test_setup_prints_the_contract_frame_which_runs_under_dash(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None})
+    script, notes, _ = dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit)
+    lines = script.splitlines()
+    _, parts, kit = deployctl.build(host.commit)
+    files = parts["setup"]
+    config = f'repo = "{REPO}"\nkit = "/opt/aztec-agent-mcp-host/kits/{kit}"'
+    digest = hashlib.sha256(config.encode()).hexdigest()
+    assert notes.endswith(
+        f"files setup installs:\n== /etc/aztec-agent-mcp-host/staging/config.toml sha256 {digest}\n{config}\n"
+    )
+    payload = deployctl.pack(files)
+    assert lines[:14] == [
+        "#!/bin/sh",
+        f"# target {ACCOUNT} eu-west-2 {INSTANCE} staging",
+        "set -eu",
+        "umask 077",
+        "exec 9>>/run/aztec-agent-mcp-host.lock",
+        """flock -n 9 || { echo 'RESULT {"result":"busy"}'; exit 75; }""",
+        "install -d -m 0700 /var/lib/aztec-agent-mcp-host/incoming",
+        "rm -rf /var/lib/aztec-agent-mcp-host/incoming/run.*",
+        """trap '[ -z "${d:-}" ] || rm -rf "$d"' EXIT""",
+        "trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM",
+        "d=$(mktemp -d /var/lib/aztec-agent-mcp-host/incoming/run.XXXXXX)",
+        """base64 -d > "$d/p.tgz" <<'PAYLOAD'""",
+        base64.b64encode(payload).decode(),
+        "PAYLOAD",
+    ]
+    assert lines[14:18] == [
+        f"""printf '%s  %s\\n' '{hashlib.sha256(payload).hexdigest()}' "$d/p.tgz" | sha256sum -c --quiet""",
+        "umask 022",
+        f"""/usr/bin/python3 -IB - "$d/p.tgz" {kit} {host.commit} <<'EXTRACT'""",
+        EXTRACTOR.splitlines()[0],
+    ]
+    relctl = f"/opt/aztec-agent-mcp-host/kits/{kit}/relctl.py"
+    assert lines[-3:] == [
+        "EXTRACT",
+        f"if [ ! -f {relctl} ] || [ -L {relctl} ]; then echo 'RESULT"
+        f' {{"result":"refused","reason":"kit {kit} is not installed: run setup first"}}\'; exit 1; fi',
+        f"/usr/bin/python3 -IB {relctl} setup --env staging --lock-fd 9 --expect-kit none --repo {REPO}",
+    ]
+    # The frame itself, on scratch paths, with the root-only kit lines replaced: it clears an earlier run's leftovers
+    # and its own directory on the way out.
+    (tmp_path / "incoming" / "run.killed").mkdir(parents=True)
+    local = script.replace("/var/lib/aztec-agent-mcp-host", str(tmp_path)).replace("/run/", f"{tmp_path}/")
+    local = local.rsplit("\n", 3)[0] + '\necho \'RESULT {"result":"ok"}\'\n'
+    ran = subprocess.run(["dash", "-c", local], capture_output=True, text=True, check=False)
+    assert ran.returncode == 0, ran.stderr
+    assert ran.stdout.splitlines() == [f"members {len(files)} {kit[:12]} {host.commit[:12]}", 'RESULT {"result":"ok"}']
+    assert list((tmp_path / "incoming").iterdir()) == []
+
+
+def test_setup_runs_the_kit_code_only_from_an_archived_commit_on_main(
+    clone: Path,
+    host: SimpleNamespace,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None})
+    mark = tmp_path / "ran"
+    hostile = f"from pathlib import Path\nPath({str(mark)!r}).write_text(__name__)\n"
+    git(clone, "checkout", "-q", "-b", "hostile")
+    try:
+        (clone / "deploy" / "relctl.py").write_text(hostile)
+        git(clone, "commit", "-q", "-am", "hostile")
+        off_main = git(clone, "rev-parse", "HEAD")
+        git(clone, "checkout", "-q", "main")
+        (clone / "deploy" / "relctl.py").write_text(hostile)
+        assert deployctl.main(["setup", "--env", "staging", "--commit", off_main]) == 2
+        assert "not an ancestor of origin/main" in capsys.readouterr().err
+        dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit)
+    finally:
+        git(clone, "checkout", "-q", "main", "--", "deploy/relctl.py")
+    assert not mark.exists()
+    assert host.sessions == []
+    # An apply re-renders only to compare digests, so it runs none of the commit's code.
+    monkeypatch.setattr(deployctl, "installs", lambda *_: pytest.fail("installs ran on apply"))
+    apply = ["setup", "--env", "staging", "--commit", host.commit, "--apply", "--target", "staging"]
+    assert deployctl.main([*apply, "--script-sha", "0" * 64]) == 2
+
+
+@pytest.mark.parametrize("extractor", ["EXTRACT\nreboot\n", "EXTRACT\0\nreboot\n", "print()"])
+def test_an_extractor_that_could_end_its_heredoc_is_refused(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, extractor: str
+) -> None:
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None})
+    real = deployctl.build
+
+    def build(commit: str) -> tuple[str, dict[str, dict[str, bytes]], str]:
+        rev, parts, kit = real(commit)
+        return rev, {**parts, "setup": {**parts["setup"], "kit_extract.py": extractor.encode()}}, kit
+
+    monkeypatch.setattr(deployctl, "build", build)
+    assert deployctl.main(["setup", "--env", "staging", "--commit", host.commit]) == 2
+    assert "NUL byte or line reading EXTRACT" in capsys.readouterr().err
+
+
+def test_deploy_and_teardown_carry_the_recorded_host_state(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    kit0, commit0 = deployctl.build(host.commit)[2], "d" * 40
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None})
+    assert deployctl.main(["deploy", "--env", "staging", "--commit", host.commit]) == 2
+    assert "no kit yet" in capsys.readouterr().err
+    record_state(host, {"kit": "e" * 64, "kit_commit": host.commit, "commit": None})
+    assert deployctl.main(["deploy", "--env", "staging", "--commit", host.commit]) == 2
+    assert "run setup first" in capsys.readouterr().err
+    record_state(host, {"kit": kit0, "kit_commit": host.commit, "commit": None})
+    deployed, _, _ = dry_run(capsys, "deploy", "--env", "staging", "--commit", host.commit)
+    script = deployed
+    payload = base64.b64decode(script.splitlines()[script.splitlines().index("PAYLOAD") - 1])
+    with tarfile.open(fileobj=io.BytesIO(gzip.decompress(payload))) as tar:
+        names = tar.getnames()
+    assert "requirements.host.txt" in names and not set(deployctl.KIT) & set(names)
+    assert script.splitlines()[-1] == (
+        f"/usr/bin/python3 -IB /opt/aztec-agent-mcp-host/kits/{kit0}/relctl.py deploy --env staging"
+        f' --commit {host.commit} --payload "$d/p.tgz" --lock-fd 9 --expect-kit {kit0} --expect-current none'
+    )
+    check = script.splitlines()[-2]
+    record_state(host, {"kit": kit0, "kit_commit": host.commit, "commit": commit0})
+    script, _, _ = dry_run(capsys, "teardown", "--env", "staging")
+    assert script.splitlines()[3:] == [
+        "umask 077",
+        "exec 9>>/run/aztec-agent-mcp-host.lock",
+        """flock -n 9 || { echo 'RESULT {"result":"busy"}'; exit 75; }""",
+        "umask 022",
+        check,
+        f"/usr/bin/python3 -IB /opt/aztec-agent-mcp-host/kits/{kit0}/relctl.py teardown --env staging --lock-fd 9"
+        f" --expect-kit {kit0} --expect-current {commit0}",
+    ]
+    status, _, _ = dry_run(capsys, "status", "--env", "production")
+    probe, _, _ = dry_run(capsys, "size-probe", "--env", "staging", "--commit", host.commit)
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None})
+    setup, _, _ = dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit)
+    assert len(probe) > max(len(setup), len(deployed))
+    assert status.splitlines()[3:] == [
+        "id caddy || true; ss -Hltn || true; sha256sum /etc/caddy/Caddyfile || true",
+        """awk '$1=="nameserver"{print "nameserver",$2}' /etc/resolv.conf || echo 'resolver: unavailable'""",
+        "systemctl show -p Id -p LoadState -p ActiveState -p SubState -p FragmentPath -p DropInPaths"
+        " aztec-agent-mcp.service aztec-agent-mcp-keys.service aztec-agent-mcp-keys.timer caddy.service || true",
+        """set -- /etc/caddy/aztec-agent-mcp*.caddy; if [ -e "$1" ] || [ -L "$1" ]; then""",
+        "  echo 'matching Caddy entry: present'; else echo 'matching Caddy entry: absent'; fi",
+        "k=$(readlink /opt/aztec-agent-mcp-host/production.kit || true)",
+        """if [ -z "$k" ] && [ ! -e /opt/aztec-agent-mcp-host/production.kit ]; then""",
+        "  if [ -d /opt/aztec-agent-mcp-host/kits ]; then echo 'kit directory: present';"
+        " else echo 'kit directory: absent'; fi",
+        """  echo 'RESULT {"result":"ok","kit":null}'""",
+        """elif expr "$k" : 'kits/[0-9a-f]\\{64\\}$' >/dev/null && [ -f "/opt/aztec-agent-mcp-host/$k/relctl.py" ]"""
+        """ && [ ! -L "/opt/aztec-agent-mcp-host/$k/relctl.py" ]; then""",
+        """  /usr/bin/python3 -IB "/opt/aztec-agent-mcp-host/$k/relctl.py" status --env production""",
+        "else",
+        """  echo 'RESULT {"result":"refused","reason":"kit pointer is invalid"}'""",
+        "fi",
+    ]  # no lock: relctl's status takes a shared one of its own
+    staging, _, _ = dry_run(capsys, "status", "--env", "staging")
+    assert " aztec-agent-mcp-staging.socket caddy.service || true" in staging
+    for frame in (script, status, probe):
+        assert subprocess.run(["dash", "-n", "-c", frame], check=False).returncode == 0
+
+
+def test_kit_code_runs_only_by_digest_path_from_a_pointer_in_relctls_own_form(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    status, _, _ = dry_run(capsys, "status", "--env", "staging")
+    branch = status[status.index("k=$(readlink") :]
+    branch = branch.replace("/opt/aztec-agent-mcp-host", str(tmp_path)).replace("/usr/bin/python3 -IB", "echo ran")
+    record_state(host, {"kit": "a" * 64, "kit_commit": host.commit, "commit": "d" * 40})
+    teardown, _, _ = dry_run(capsys, "teardown", "--env", "staging")
+    check = teardown.splitlines()[-2].replace("/opt/aztec-agent-mcp-host", str(tmp_path))
+    pointer, kits = tmp_path / "staging.kit", tmp_path / "kits"
+
+    def last(script: str) -> str:
+        """The script's last line of output; a check that lets the run go on prints `passed`."""
+        ran = subprocess.run(["dash", "-c", f"set -eu\n{script}\necho passed"], capture_output=True, text=True)
+        return [line for line in ran.stdout.splitlines() if line != "passed" or script is check][-1]
+
+    assert last(branch) == 'RESULT {"result":"ok","kit":null}'
+    assert "not installed" in last(check)
+    (kits / ("a" * 64)).mkdir(parents=True)
+    (kits / ("a" * 64) / "relctl.py").write_text("")
+    pointer.symlink_to(f"kits/{'a' * 64}")
+    assert last(branch) == f"ran {kits}/{'a' * 64}/relctl.py status --env staging"
+    assert last(check) == "passed"
+    invalid = 'RESULT {"result":"refused","reason":"kit pointer is invalid"}'
+    for target in (f"{kits}/{'a' * 64}", f"kits/{'b' * 64}", f"kits/{'a' * 64}/.", "kits"):
+        pointer.unlink()
+        pointer.symlink_to(target)
+        assert last(branch) == invalid, target
+    pointer.unlink()
+    pointer.mkdir()
+    assert last(branch) == invalid
+    pointer.rmdir()
+    pointer.symlink_to(f"kits/{'a' * 64}")
+    (kits / ("a" * 64) / "relctl.py").unlink()
+    (kits / ("a" * 64) / "relctl.py").symlink_to("/dev/null")
+    assert last(branch) == invalid and "not installed" in last(check)
+
+
+@pytest.mark.parametrize(
+    ("argv", "local", "state", "why"),
+    [
+        (["setup", "--env", "production", "--commit", "HEAD"], None, None, "staging only"),
+        (["deploy", "--env", "production", "--commit", "HEAD"], None, None, "staging only"),
+        (["status", "--env", "staging"], {"instance": "i-0 rm"}, None, "instance is missing or malformed"),
+        (["status", "--env", "staging"], {"region": "eu-west-2\nreboot"}, None, "region is missing or malformed"),
+        (["setup", "--env", "staging", "--commit", "HEAD"], {"repo": "-x/y"}, None, "owner/name"),
+        (["setup", "--env", "staging", "--commit", "HEAD"], {"repo": "x/.."}, None, "owner/name"),
+        (["setup", "--env", "staging", "--commit", "HEAD"], {"repo": "o_o/y"}, None, "owner/name"),
+        (["setup", "--env", "staging", "--commit", "HEAD"], {}, {"kit": "none; reboot"}, "no valid host state"),
+        (["deploy", "--env", "staging", "--commit", "HEAD"], {}, {"commit": "HEAD"}, "no valid host state"),
+        (["teardown", "--env", "staging"], {}, {"kit": None}, "no kit yet"),
+    ],
+)
+def test_nothing_unvalidated_reaches_a_script(
+    host: SimpleNamespace,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    local: dict[str, str] | None,
+    state: dict[str, str | None] | None,
+    why: str,
+) -> None:
+    write_local(deployctl.ROOT, **(local or {}))
+    record_state(host, {"kit": "e" * 64, "kit_commit": None, "commit": None, **(state or {})})
+    assert deployctl.main(argv) == 2
+    assert why in capsys.readouterr().err
+    assert host.ssm.sent == []
+
+
+def test_apply_sends_exactly_the_reviewed_bytes_to_the_named_target(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record_state(host, {"kit": deployctl.build(host.commit)[2], "kit_commit": host.commit, "commit": None})
+    script, _, digest = dry_run(capsys, "deploy", "--env", "staging", "--commit", host.commit)
+    apply = ["deploy", "--env", "staging", "--commit", host.commit, "--apply"]
+    for wrong in (
+        ["--target", "production", "--script-sha", digest],
+        ["--target", "staging", "--script-sha", "0" * 64],
+    ):
+        assert deployctl.main([*apply, *wrong]) == 2
+    assert host.ssm.sent == []
+    probes: list[str] = []
+
+    def post(url: str, **_: Any) -> SimpleNamespace:
+        probes.append(url)
+        return SimpleNamespace(status_code=401)
+
+    monkeypatch.setattr(httpx, "post", post)
+    secret, key = "xoxb-" + "9" * 20, "k" * 43
+    result = {"result": "deployed", "commit": host.commit}
+    host.ssm.invocations = [
+        {"Status": "InProgress"},
+        {"Status": "Success", "StandardOutputContent": f"{secret} FOO_t.{key}X\nRESULT {json.dumps(result)}\n"},
+    ]
+    assert deployctl.main([*apply, "--target", "staging", "--script-sha", digest]) == 0
+    assert host.ssm.sent == [
+        {
+            "InstanceIds": [INSTANCE],
+            "DocumentName": "AWS-RunShellScript",
+            "Parameters": {"commands": [script], "executionTimeout": ["900"]},
+        }
+    ]
+    assert probes == ["https://agents-mcp-staging.aztec.foundation/mcp"]
+    captured = capsys.readouterr()
+    assert secret not in captured.out + captured.err and key not in captured.out + captured.err
+    assert host.clients == ["sts", "ssm"]
+    assert json.loads((deployctl.CACHE / "last-command.json").read_text())["command"] == "c-1"
+
+
+def test_every_aws_client_ignores_endpoints_from_the_environment_and_config(
+    host: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Stand-in credentials end the lookup before it reaches instance metadata.
+    profile = "[profile test]\naws_access_key_id = test\naws_secret_access_key = test\n"
+    (tmp_path / "aws").write_text(profile + "endpoint_url = https://endpoint.invalid\n")
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "aws"))
+    monkeypatch.setenv("AWS_ENDPOINT_URL_SSO", "https://endpoint.invalid")
+    endpoints: list[str] = []
+
+    def start(**options: Any) -> Any:
+        real = boto3.Session(**options)  # builds clients offline; nothing is called
+        endpoints.extend(real.client(name).meta.endpoint_url for name in ("sts", "ssm", "sso"))
+        return host.session
+
+    monkeypatch.setattr(deployctl, "boto3", SimpleNamespace(Session=start))
+    deployctl.connect(deployctl.load_local(deployctl.ROOT / "deploy" / "local.toml"))
+    assert len(endpoints) == 3 and all(url.endswith(".eu-west-2.amazonaws.com") for url in endpoints), endpoints
+
+
+def test_an_applied_status_records_the_state_the_next_script_expects(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, _, digest = dry_run(capsys, "status", "--env", "staging")
+    apply = ["status", "--env", "staging", "--apply", "--target", "staging", "--script-sha", digest]
+    state = {"result": "ok", "kit": "e" * 64, "kit_commit": host.commit, "commit": "d" * 40, "busy": False}
+    for status, out in [("Failed", state), ("Success", {**state, "kit": "none"}), ("Success", [])]:
+        host.ssm.invocations = [{"Status": status, "StandardOutputContent": f"RESULT {json.dumps(out)}\n"}]
+        assert deployctl.main(apply) != 0
+        assert not (deployctl.CACHE / f"{INSTANCE}-staging.json").exists()
+    host.ssm.invocations = [{"Status": "Success", "StandardOutputContent": f"RESULT {json.dumps(state)}\n"}]
+    assert deployctl.main(apply) == 0
+    assert host.ssm.sent[-1]["Parameters"]["executionTimeout"] == ["30"]
+    assert deployctl.host_state({"instance": INSTANCE}, "staging") == {
+        k: state[k] for k in ("kit", "kit_commit", "commit")
+    }
+
+
+def test_a_profile_on_another_account_sends_nothing(host: SimpleNamespace, capsys: pytest.CaptureFixture[str]) -> None:
+    _, _, digest = dry_run(capsys, "status", "--env", "staging")
+    host.sts.get_caller_identity = lambda: {"Account": OTHER_ACCOUNT}
+    assert deployctl.main(["status", "--env", "staging", "--apply", "--target", "staging", "--script-sha", digest]) == 2
+    assert "account" in capsys.readouterr().err and host.ssm.sent == []
+
+
+def issue(*extra: str, label: str = "tester", user: str = USER) -> list[str]:
+    return ["issue", "--env", "staging", "--label", label, "--name", "Test Person", "--user-id", user, *extra]
+
+
+def test_issue_writes_a_fresh_key_and_its_owner_and_prints_paths_only(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert deployctl.main(issue()) == 0
+    assert host.ssm.puts == []
+    assert deployctl.main(issue("--apply", "--target", "staging")) == 0
+    key, owner = host.ssm.puts
+    assert key["Name"] == "/aztec-agent-mcp-staging/client-keys/tester" and key["Type"] == "SecureString"
+    assert key["Overwrite"] is False and re.fullmatch(r"tester\.[A-Za-z0-9_-]{43}", key["Value"])
+    assert owner == {
+        "Name": "/aztec-agent-mcp-staging/owners/tester",
+        "Type": "String",
+        "Value": json.dumps({"name": "Test Person", "user_id": USER}),
+        "Overwrite": False,
+    }
+    captured = capsys.readouterr()
+    assert key["Value"] not in captured.out + captured.err
+
+
+def test_issue_refuses_a_label_that_belongs_to_another_member(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host.ssm.owners["/aztec-agent-mcp-staging/owners/tester"] = json.dumps({"name": "Other", "user_id": OTHER_USER})
+    assert deployctl.main(issue("--apply", "--target", "staging")) == 2
+    assert "never changes hands" in capsys.readouterr().err and host.ssm.puts == []
+
+
+def test_issue_with_no_owner_writes_the_key_alone_and_never_drops_an_owner(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    alone = ["issue", "--env", "staging", "--label", "tester", "--no-owner"]
+    for mixed in (["--name", "Test Person"], ["--user-id", USER], ["--name", ""], []):
+        assert deployctl.main([*(alone if mixed else alone[:-1]), *mixed, "--apply", "--target", "staging"]) == 2
+    assert "or --no-owner" in capsys.readouterr().err and host.sessions == []
+    assert deployctl.main(alone) == 0
+    assert "(a new SecureString); owner: none" in capsys.readouterr().out
+    assert deployctl.main([*alone, "--apply", "--target", "staging"]) == 0
+    [key] = host.ssm.puts
+    assert key["Name"] == "/aztec-agent-mcp-staging/client-keys/tester" and key["Overwrite"] is False
+    host.ssm.puts.clear()
+    for held in (json.dumps({"name": "Test Person", "user_id": USER}), "null"):
+        host.ssm.owners["/aztec-agent-mcp-staging/owners/tester"] = held
+        assert deployctl.main([*alone, "--apply", "--target", "staging"]) == 2
+        assert "never changes hands" in capsys.readouterr().err and host.ssm.puts == []
+
+
+def test_issue_deletes_the_new_key_when_the_owner_write_fails_and_never_prints_it(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    host.ssm.fail_owner_put = True
+    assert deployctl.main(issue("--apply", "--target", "staging")) == 2
+    secret = host.ssm.puts[0]["Value"]
+    assert host.ssm.deleted == ["/aztec-agent-mcp-staging/client-keys/tester"]
+    captured = capsys.readouterr()
+    assert "ThrottlingException" in captured.err and "deleted again" in captured.err
+    assert secret not in captured.out + captured.err and secret.split(".")[1] not in captured.out + captured.err
+
+
+def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_value() -> None:
+    tree = ast.parse((ROOT / "deploy" / "deployctl.py").read_text())
+    reads = [
+        call
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr.startswith(("get_parameter", "get_parameters"))
+    ]
+    assert reads, "the owner read is expected"
+    for call in reads:
+        flag = {keyword.arg: keyword.value for keyword in call.keywords}.get("WithDecryption")
+        assert isinstance(flag, ast.Constant) and flag.value is False
+    options = {
+        node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and str(node.value).startswith("--")
+    }
+    assert not {"--value", "--key", "--secret", "--token"} & options
+    installs = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "installs")
+    used = {
+        node.slice.value
+        for node in ast.walk(installs)
+        if isinstance(node, ast.Subscript)
+        and isinstance(node.slice, ast.Constant)
+        and ast.unparse(node.value) == "module"
+    }
+    assert used == {"rendered", "Env"}
+    assert deployctl.code(FakeError("ParameterNotFound", "m")) == "ParameterNotFound"
+    assert deployctl.code(FakeError("xoxb-1 and more", "m")) == "FakeError"
+    assert deployctl.code(FakeError("t." + "k" * 43, "m")) == "FakeError"
+
+
+def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 385
+    ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
+    assert ignored.returncode == 0
+
+
+@pytest.mark.skipif(
+    not (ROOT / "deploy" / "kit_extract.py").exists(), reason="the host kit's extractor is not here yet"
+)
+def test_the_extractor_never_ends_its_own_heredoc() -> None:
+    assert "EXTRACT" not in (ROOT / "deploy" / "kit_extract.py").read_text().splitlines()

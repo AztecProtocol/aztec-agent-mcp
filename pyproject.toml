@@ -14,6 +14,8 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "boto3==1.44.17",
+    "packaging==26.4",
     "pytest==9.2.0",
     "ruff==0.17.6",
 ]
@@ -43,11 +45,13 @@ force-exclude = true
 select = ["E", "F", "W", "I", "UP", "B", "S", "SIM", "RUF", "ASYNC"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S101", "S105", "S603"]
+"tests/*" = ["S101", "S105", "S603", "S607"]
 # Fake Slack tokens, and a subprocess whose argv is fixed.
 "dev/*" = ["S105", "S603"]
 # uv, with fixed arguments and exception ids that must match an id pattern.
 "scripts/audit.py" = ["S603"]
+# git and uv, with arguments it validates first.
+"deploy/deployctl.py" = ["S603", "S607"]
 # Fixed https URL of the public endpoint.
 "deploy/verify.py" = ["S310"]
 "deploy/sync_keys.py" = ["SIM105"]
@@ -59,11 +63,6 @@ strict = true
 explicit_package_bases = true
 enable_error_code = ["ignore-without-code"]
 
-[[tool.mypy.overrides]]
-# The only exclusion: host scripts on the system Python, not yet typed; tests/test_repo.py lets it shrink, never grow,
-# and scripts/types-frozen.sh reports what they would need.
-module = ["deploy.sync_keys", "deploy.verify"]
-ignore_errors = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

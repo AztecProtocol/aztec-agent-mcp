@@ -26,6 +26,9 @@ keys/
 id_rsa*
 id_ed25519*
 
+# Account, instance and profile for deploy/deployctl.py
+deploy/local.toml
+
 # Local agent state and private plans
 .claude/
 implementations-plan/
