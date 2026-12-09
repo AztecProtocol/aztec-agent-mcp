@@ -2,7 +2,7 @@ from typing import Any
 
 import pytest
 
-from dev.fake_slack import BOT_ID, BOT_USER, REPO, FakeSlack
+from dev.fake_slack import BOT_ID, BOT_USER, EPOCH, REPO, FakeSlack
 from tests.conftest import Server
 from tests.support import HEADERS, HOSTILE, REACH, head, literal, ours, texts, update, work
 
@@ -80,6 +80,33 @@ async def test_a_hand_about_another_head_pages_both_owners_once_and_leaves_a_poi
     assert len(writes(fake)) == before
 
 
+async def test_a_waiting_head_raises_a_new_hand_about_another_head(server: Server, fake: FakeSlack) -> None:
+    mine, theirs = head(fake, "alice", "needs_person"), head(fake, "bob")
+    answer = await server.call("alice", "update_work", ts=mine, status="needs_person", note="Also yours?", about=theirs)
+    assert answer["status"] == "needs_person"
+    assert writes(fake) == ["chat.postMessage", "chat.postMessage"]
+    error = await server.error("alice", "update_work", ts=mine, status="needs_person", note="Again?", about=theirs)
+    assert error.startswith("already_raised")
+    assert len(writes(fake)) == 2
+
+
+async def test_a_cancelled_head_reopens_with_a_note_and_a_new_goal(server: Server, fake: FakeSlack) -> None:
+    ts = head(fake, "alice", "cancelled")
+    answer = await server.call("alice", "update_work", ts=ts, status="working", goal="Narrower", note="Back on it")
+    assert answer["status"] == "working"
+    head_read, record = await thread(server, ts)
+    assert (head_read["work"]["status"], head_read["work"]["goal"]) == ("working", "Narrower")
+    assert record["kind"] == "change" and record["text"].splitlines()[-1] == "Back on it"
+
+
+async def test_a_head_past_the_listing_window_still_updates(server: Server, fake: FakeSlack) -> None:
+    old = ours(fake, work("alice"), "[alice] alice work", ts=f"{EPOCH - 40 * 86_400}.000000")
+    new = head(fake, "alice")
+    answer = await server.call("alice", "update_work", ts=old, status="cancelled", note=f"Declared again as {new}")
+    assert answer["status"] == "cancelled"
+    assert all("oldest" not in call.params for call in fake.calls if call.method == "conversations.replies")
+
+
 async def test_a_hand_without_about_pages_only_the_callers_owner_and_not_twice(server: Server, fake: FakeSlack) -> None:
     ts = head(fake, "alice")
     await server.call("alice", "update_work", ts=ts, status="needs_person", note="Which API?")
@@ -123,6 +150,15 @@ async def test_two_heads_of_one_owner_are_mentioned_once(server: Server, fake: F
         ("alice", "mine", {"status": "needs_person", "note": "q", "about": "person"}, "about_not_open"),
         ("alice", "mine", {"status": "needs_person", "note": "q", "about": "carols"}, "no_owner"),
         ("carol", "carols", {"status": "needs_person", "note": "q"}, "no_owner"),
+        ("alice", "my-merged", {"status": "working"}, "closed: a merged head is final"),
+        ("alice", "my-merged", {"goal": "Later"}, "closed: a merged head is final"),
+        ("alice", "my-merged", {"status": "needs_person", "note": "q"}, "closed: a merged head is final"),
+        ("alice", "my-cancelled", {"status": "needs_person", "note": "q"}, "closed: a cancelled head"),
+        ("alice", "my-cancelled", {"pr": 7}, "closed: a cancelled head"),
+        ("alice", "my-cancelled", {"goal": "Later"}, "closed: a cancelled head"),
+        ("alice", "my-cancelled", {"status": "working", "pr": 7}, "closed: a cancelled head"),
+        ("alice", "my-cancelled", {"status": "merged"}, "closed: a cancelled head"),
+        ("bob", "my-cancelled", {"status": "working"}, "not_your_work"),
     ],
 )
 async def test_refused_updates_write_nothing(
@@ -134,6 +170,8 @@ async def test_refused_updates_write_nothing(
         "theirs": head(fake, "bob"),
         "carols": head(fake, "carol"),
         "merged": head(fake, "bob", "merged"),
+        "my-merged": head(fake, "alice", "merged"),
+        "my-cancelled": head(fake, "alice", "cancelled"),
         "reply": ours(fake, update("alice", "change", mine), thread_ts=mine),
         "work-reply": ours(fake, work("alice"), thread_ts=mine),
         "legacy": str(fake.add("[alice] old", user=BOT_USER, bot_id=BOT_ID)["ts"]),

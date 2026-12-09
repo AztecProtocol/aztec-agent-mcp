@@ -60,7 +60,8 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         """Change your own head (ts) and record the change in its thread: a status, a pull request number of the
         linked repository (alone it sets pr_open), or a new goal. status needs_person raises a hand: it needs a note
         (the question) and mentions your owner; with about (another label's open head) it also mentions that
-        head's owner and leaves a pointer in its thread, once per head."""
+        head's owner and leaves a pointer in its thread, once per head. A merged head is final; a cancelled one only
+        reopens, with status working (a note and a new goal may come with it)."""
         label = caller(context)
         hand = status == "needs_person"
         if status is None and pr is None and goal is None:
@@ -73,6 +74,8 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
             head = await load_head(ctx, ts)
             if head.work.label != label:
                 raise ToolError("not_your_work: only the label that declared this head may change it.")
+            if not head.open and not (head.work.status == "cancelled" and status == "working" and pr is None):
+                raise ToolError(CLOSED[head.work.status])
             mentioned: list[Owner] = []
             other = None
             if hand:
@@ -138,6 +141,12 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         if new.goal != old.goal:
             body += [line(f"Goal was: {old.goal}"), line(f"Goal now: {new.goal}")]
         return body
+
+
+CLOSED = {
+    "merged": "closed: a merged head is final; declare new work for what follows. Nothing changed.",
+    "cancelled": "closed: a cancelled head only reopens, with status working. Nothing changed.",
+}
 
 
 def no_owner(label: str) -> Owner:
