@@ -643,17 +643,27 @@ def test_the_build_refuses_what_a_release_could_plant(host: Host, planted: Any, 
     assert list((host.staging.rel / "releases").iterdir()) == [] and not host.running
 
 
-def test_every_address_rule_is_literal_prefixes_which_systemd_run_requires(host: Host) -> None:
+def test_address_rules_are_exactly_these_literal_prefixes_which_systemd_run_requires(host: Host) -> None:
     """systemd-run takes a symbolic name (localhost, any, link-local, multicast) only as a rule's whole value."""
+    deny = {"127.0.0.0/8", "::1/128", "10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16"}
+    deny |= {"169.254.0.0/16", "fc00::/7", "fe80::/10"}
+    metadata = {"169.254.169.254/32", "fd00:ec2::254/128"}
+
+    def addresses(lines: Any) -> dict[str, set[str]]:
+        rules: dict[str, set[str]] = {"IPAddressDeny": set(), "IPAddressAllow": set()}
+        for key, _, value in (line.partition("=") for line in lines if line.startswith("IPAddress")):
+            assert all(ipaddress.ip_network(word) for word in value.split())  # a name raises ValueError
+            rules[key] |= set(value.split())
+        return rules
+
     setup(host)
     assert ship(host, A)["result"] == "deployed"
-    rules = [arg for argv in host.calls if argv[0] == "systemd-run" for arg in argv if arg.startswith("IPAddress")]
-    texts = relctl.rendered(host.staging, REPO, relctl.KIT).values()
-    units = [line for text in texts for line in text.splitlines() if line.startswith("IPAddress")]
-    assert rules and units
-    for rule in rules + units:
-        for word in rule.partition("=")[2].split():
-            ipaddress.ip_network(word)  # a name raises ValueError
+    build = [arg for argv in host.calls if argv[0] == "systemd-run" for arg in argv]
+    assert addresses(build) == {"IPAddressDeny": deny, "IPAddressAllow": {"127.0.0.53"}}
+    service = relctl.service_unit(host.staging).splitlines()
+    assert addresses(service) == {"IPAddressDeny": deny | metadata, "IPAddressAllow": {"127.0.0.53"}}
+    service = relctl.service_unit(host.production).splitlines()
+    assert addresses(service) == {"IPAddressDeny": metadata, "IPAddressAllow": set()}
 
 
 @pytest.mark.parametrize(
