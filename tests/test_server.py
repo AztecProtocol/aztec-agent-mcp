@@ -737,6 +737,50 @@ def test_fake_bolds_exactly_the_fields_a_heads_metadata_holds(
     assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
 
 
+NOTE, QUESTION = [BREAK, bold("Note:")], [BREAK, bold("Question:")]
+
+
+@pytest.mark.parametrize(
+    ("kind", "lead", "quoted", "admitted"),
+    [
+        ("change", NOTE, True, True),
+        ("hand", QUESTION, True, True),
+        ("change", [], False, True),
+        ("change", QUESTION, True, False),
+        ("hand", NOTE, True, False),
+        ("change", NOTE, False, False),
+        ("change", [*NOTE, *NOTE], True, False),
+        ("change", [bold("Note:")], True, False),
+        ("change", [*NOTE, plain(" x")], True, False),
+        ("change", [*NOTE, BREAK, plain("x")], True, False),
+        ("note", NOTE, True, False),
+        (None, NOTE, True, False),
+    ],
+)
+def test_fake_bolds_a_replys_lead_only_on_its_kind_alone_right_before_its_quote(
+    kind: str | None, lead: list[dict[str, Any]], quoted: bool, admitted: bool
+) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    raised, working = head(guard, "alice", "needs_person"), head(guard, "alice")
+    at = raised if kind == "hand" else working
+    content = (
+        named({**POST, "blocks": post([*byline("alice"), SAID])})
+        if kind is None
+        else reply("alice", kind, at, *(["UALICE1"] if kind == "hand" else []), thread_ts=at)
+    )
+    sections = content["blocks"][0]["elements"]
+    sections[0]["elements"] += [*lead, *([BREAK] if quoted else [])]
+    content["text"] += "".join(leaf["text"] for leaf in lead) + ("\n&gt; why" if quoted else "")
+    if quoted:
+        sections.append({"type": "rich_text_quote", "elements": [plain("why")]})
+    if admitted:
+        assert send(guard, "chat.postMessage", content)["ok"]
+        return
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", content)
+    assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
+
+
 def test_fake_refuses_a_reply_marked_for_another_kind_or_not_at_all() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     working = head(guard, "alice")
