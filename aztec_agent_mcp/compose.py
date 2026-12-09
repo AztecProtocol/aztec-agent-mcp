@@ -71,8 +71,8 @@ def line(*parts: Inline | str) -> Line:
 
 
 def byline(label: str, kind: ReplyKind | None = None) -> tuple[Text, ...]:
-    """What starts every post: the label in bold, after its kind's marker when the server wrote the reply. Nothing
-    else is ever styled."""
+    """What starts every post: the label in bold, after its kind's marker when the server wrote the reply. Caller
+    text is never styled."""
     tag = Text(f"[{label}]", bold=True)
     if kind is None:
         return (tag,)
