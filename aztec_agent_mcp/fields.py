@@ -3,7 +3,7 @@
 import re
 from typing import Annotated
 
-from pydantic import AfterValidator, Field, Strict, StringConstraints
+from pydantic import AfterValidator, BeforeValidator, Field, Strict, StringConstraints
 
 from aztec_agent_mcp.keys import LABEL
 from aztec_agent_mcp.limits import LIMITS
@@ -14,20 +14,22 @@ Label = Annotated[str, StringConstraints(pattern=f"^{LABEL.pattern}$")]
 Number = Annotated[int, Strict(), Field(gt=0, lt=2**53)]
 Sha = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
 
-# git check-ref-format, less what no sensible branch needs: anything refused here is a name nobody should push.
-REF = re.compile(r"(?!.*(?:\.\.|//|@\{|/\.|\.lock/|\.lock$))[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}(?<![./])")
+# `git check-ref-format --branch` in printable ASCII, at most 200 characters; `@` alone is git's shorthand for the
+# current branch.
+REF = re.compile(r"(?![-/.])(?!HEAD$|@$)(?!.*(?:\.\.|//|/\.|@\{|\.lock/|[~^:?*\[\\]))[!-~]{1,200}(?<![./])(?<!\.lock)")
 
 
-def _one_line(value: str) -> str:
+# These run before trimming, so a separator or control character at either end is refused, not silently dropped.
+def _one_line(value: object) -> object:
     # isprintable() is False for control and format characters (bidi overrides and isolates, zero-width marks) and
     # for line and paragraph separators, so none can fake a line break or reorder what people see.
-    if not value.isprintable():
+    if isinstance(value, str) and not value.isprintable():
         raise ValueError("must be one line of printable text")
     return value
 
 
-def _lines(value: str) -> str:
-    if not all(line.isprintable() for line in value.split("\n")):
+def _lines(value: object) -> object:
+    if isinstance(value, str) and not all(line.isprintable() for line in value.split("\n")):
         raise ValueError("must be printable text; line breaks are the only control characters allowed")
     return value
 
@@ -42,11 +44,11 @@ def _trimmed(max_length: int) -> StringConstraints:
     return StringConstraints(strip_whitespace=True, min_length=1, max_length=max_length)
 
 
-Title = Annotated[str, _trimmed(LIMITS["title_max"]), AfterValidator(_one_line)]
-Goal = Annotated[str, _trimmed(LIMITS["goal_max"]), AfterValidator(_one_line)]
-Reason = Annotated[str, _trimmed(LIMITS["reason_max"]), AfterValidator(_one_line)]
-PartOf = Annotated[str, _trimmed(LIMITS["part_of_max"]), AfterValidator(_one_line)]
-Note = Annotated[str, _trimmed(LIMITS["note_max"]), AfterValidator(_lines)]
-UpdateText = Annotated[str, _trimmed(LIMITS["text_max"]), AfterValidator(_lines)]
-MessageText = Annotated[str, _trimmed(LIMITS["message_max"]), AfterValidator(_lines)]
+Title = Annotated[str, _trimmed(LIMITS["title_max"]), BeforeValidator(_one_line)]
+Goal = Annotated[str, _trimmed(LIMITS["goal_max"]), BeforeValidator(_one_line)]
+Reason = Annotated[str, _trimmed(LIMITS["reason_max"]), BeforeValidator(_one_line)]
+PartOf = Annotated[str, _trimmed(LIMITS["part_of_max"]), BeforeValidator(_one_line)]
+Note = Annotated[str, _trimmed(LIMITS["note_max"]), BeforeValidator(_lines)]
+UpdateText = Annotated[str, _trimmed(LIMITS["text_max"]), BeforeValidator(_lines)]
+MessageText = Annotated[str, _trimmed(LIMITS["message_max"]), BeforeValidator(_lines)]
 Branch = Annotated[str, AfterValidator(_ref)]

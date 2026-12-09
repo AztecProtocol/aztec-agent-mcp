@@ -55,9 +55,11 @@ def literal(text: str) -> str:
     return escape(text)
 
 
-def ours(fake: FakeSlack, metadata: dict[str, Any], text: str = "", thread_ts: str | None = None) -> str:
+def ours(
+    fake: FakeSlack, metadata: dict[str, Any], text: str = "", thread_ts: str | None = None, ts: str | None = None
+) -> str:
     """Plant a post this app's bot wrote, with the given metadata; returns its ts."""
-    message = fake.add(text, user=BOT_USER, thread_ts=thread_ts, bot_id=BOT_ID, app_id=APP_ID, metadata=metadata)
+    message = fake.add(text, user=BOT_USER, thread_ts=thread_ts, ts=ts, bot_id=BOT_ID, app_id=APP_ID, metadata=metadata)
     return str(message["ts"])
 
 

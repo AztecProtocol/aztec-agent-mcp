@@ -10,6 +10,7 @@ from tests.conftest import CHANNEL, THREAD, Server
 from tests.support import head, ours, update, work
 
 pytestmark = pytest.mark.anyio
+UNVERSIONED = {key: value for key, value in work("bob")["event_payload"].items() if key != "v"}
 
 
 async def newest(server: Server, label: str = "bob", **arguments: Any) -> dict[str, Any]:
@@ -48,6 +49,17 @@ async def test_a_person_reads_as_a_person_and_only_your_owner_is_yours(server: S
         ({"user": "UBOB1", "subtype": "thread_broadcast"}, {"kind": "system"}),
         ({"user": SLACKBOT}, {"kind": "system"}),
         ({"user": BOT_USER}, {"kind": "system"}),
+        ({"user": ""}, {"kind": "system"}),
+        ({"user": BOT_USER, "bot_id": BOT_ID, "metadata": work("bob", v=True)}, {"kind": "legacy", "bot_id": BOT_ID}),
+        ({"user": BOT_USER, "bot_id": BOT_ID, "metadata": work("bob", v=1.0)}, {"kind": "legacy", "bot_id": BOT_ID}),
+        (
+            {"user": BOT_USER, "bot_id": BOT_ID, "metadata": {**work("bob"), "event_payload": UNVERSIONED}},
+            {"kind": "legacy", "bot_id": BOT_ID},
+        ),
+        (
+            {"user": BOT_USER, "bot_id": BOT_ID, "metadata": update("bob", "hand", THREAD)},
+            {"kind": "legacy", "bot_id": BOT_ID},
+        ),
         ({"user": BOT_USER, "bot_id": BOT_ID}, {"kind": "legacy", "bot_id": BOT_ID}),
         (
             {"user": BOT_USER, "bot_id": BOT_ID, "metadata": work("bob", extra="x")},
@@ -83,6 +95,23 @@ async def test_work_metadata_on_a_reply_is_not_a_head(server: Server, fake: Fake
     assert [m["ts"] for m in thread] == [parent, reply]
     assert thread[1]["from"] == {"kind": "legacy", "bot_id": BOT_ID}
     assert "work" not in thread[1]
+
+
+async def test_an_update_reads_as_one_only_in_the_thread_it_names(server: Server, fake: FakeSlack) -> None:
+    mine, other = head(fake, "alice"), head(fake, "bob")
+    trusted = {
+        ours(fake, update("alice", "change", mine), thread_ts=mine): True,
+        ours(fake, update("alice", "pointer", mine, about_ts=other), thread_ts=other): True,
+        ours(fake, update("alice", "change", other), thread_ts=mine): False,
+        ours(fake, update("alice", "hand", mine, about_ts=other), thread_ts=other): False,
+        ours(fake, update("alice", "pointer", mine, about_ts=other), thread_ts=mine): False,
+        ours(fake, update("alice", "hand", mine, about_ts=mine), thread_ts=mine): False,
+    }
+    read = {}
+    for thread in (mine, other):
+        for post in (await server.call("carol", "read_messages", thread_ts=thread))["messages"][1:]:
+            read[post["ts"]] = post["from"]["kind"] == "agent" and "kind" in post
+    assert read == trusted
 
 
 async def test_heads_carry_their_work_and_replies_their_kind(server: Server, fake: FakeSlack) -> None:

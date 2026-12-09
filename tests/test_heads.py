@@ -42,16 +42,21 @@ async def test_a_closed_head_loads_as_closed(context: ToolContext, fake: FakeSla
 async def test_scanning_reads_the_window_and_says_whether_it_saw_all_of_it(
     context: ToolContext, fake: FakeSlack
 ) -> None:
-    head(fake, "alice", ts=f"{EPOCH - 20 * DAY}.000000")
-    recent = [head(fake, label) for label in ("alice", "bob", "carol")]
+    ours(fake, work("dave"), ts=f"{EPOCH - 20 * DAY}.000000")
+    older = head(fake, "alice")
     for n in range(210):
         fake.add(f"chatter {n}")
+    newer = [head(fake, label) for label in ("bob", "carol")]
     heads, complete = await scan_heads(context, days=14, pages=5)
-    assert [h.ts for h in heads] == recent[::-1] and complete
-    _, complete = await scan_heads(context, days=14, pages=1)
-    assert not complete
-    found, _ = await scan_heads(context, days=14, pages=5, stop=lambda h: h.work.label == "bob")
-    assert [h.work.label for h in found] == ["carol", "bob", "alice"]
+    assert [h.ts for h in heads] == [*newer[::-1], older] and complete
+    for faults, pages in ((0, 1), (1, 5)):
+        if faults:
+            fake.fail_next("conversations.history", cursorless=True)
+        _, complete = await scan_heads(context, days=14, pages=pages)
+        assert not complete
+    fake.calls.clear()
+    found, complete = await scan_heads(context, days=14, pages=5, stop=lambda h: h.work.label == "bob")
+    assert [h.work.label for h in found] == ["carol", "bob"] and not complete and len(fake.calls) == 1
 
 
 async def test_a_rendered_head_passes_the_fake_and_reads_back_whole(
@@ -70,3 +75,5 @@ async def test_a_rendered_head_passes_the_fake_and_reads_back_whole(
 async def test_a_post_slack_saves_without_its_metadata_is_an_error(server: Server, fake: FakeSlack) -> None:
     fake.fail_next("chat.postMessage", warning="invalid_metadata_format")
     assert "without its metadata" in await server.error("alice", "send_message", text="hi")
+    post = (await server.call("bob", "read_messages"))["messages"][0]
+    assert post["from"] == {"kind": "legacy", "bot_id": BOT_ID}

@@ -4,7 +4,6 @@ import time
 from collections.abc import Callable
 from urllib.parse import urlsplit
 
-from mcp.server import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers
 from starlette.responses import PlainTextResponse
@@ -15,13 +14,13 @@ from aztec_agent_mcp.config import Config
 from aztec_agent_mcp.context import ToolContext
 from aztec_agent_mcp.keys import authenticated_label
 from aztec_agent_mcp.slack import Identity, Slack
-from aztec_agent_mcp.tools import register_all
+from aztec_agent_mcp.tools import Tools, register_all
 
 NAME = "agents-azteczkvm"
 
 
 def create_app(config: Config, identity: Identity, slack: Slack, clock: Callable[[], float] = time.time) -> ASGIApp:
-    mcp = MCPServer(NAME, version=VERSION)
+    mcp = Tools(NAME, version=VERSION)
     register_all(mcp, ToolContext(config, identity, slack, clock))
     transport = mcp.streamable_http_app(
         stateless_http=True,

@@ -6,18 +6,21 @@ import dataclasses
 import json
 import pkgutil
 import socket
+import types
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 
 import aztec_agent_mcp.tools
 from aztec_agent_mcp.config import CHANNELS, Config
+from aztec_agent_mcp.context import ToolContext
 from aztec_agent_mcp.keys import issue
+from aztec_agent_mcp.tools import Tools, register_all
 from dev.fake_slack import BOT_ID, POLICY, REPO, WORKSPACE, ConfinementViolation, FakeSlack, guard_sockets
 from tests.conftest import CHANNEL, THREAD, TOKEN, Server, serving
-from tests.support import HEADERS, HOSTILE, REACH, head, literal, ours, texts, work
+from tests.support import HEADERS, HOSTILE, REACH, head, literal, ours, texts, update, work
 
 pytestmark = pytest.mark.anyio
 TOOLS = {module.name for module in pkgutil.iter_modules(aztec_agent_mcp.tools.__path__)}
@@ -72,6 +75,17 @@ async def test_send_message_exists_only_where_the_deployment_allows_it(fake: Fak
     assert fake.calls == []
 
 
+def test_each_tool_module_serves_one_tool_under_its_own_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    mcp = Tools("test")
+    mcp.add_tool(lambda: None, name="whoami")
+    with pytest.raises(ValueError, match="two tools named whoami"):
+        mcp.add_tool(lambda: None, name="whoami")
+    rogue = types.SimpleNamespace(register=lambda mcp, ctx: mcp.add_tool(lambda: None, name="post"))
+    monkeypatch.setattr("aztec_agent_mcp.tools.importlib", types.SimpleNamespace(import_module=lambda _: rogue))
+    with pytest.raises(ValueError, match="registers"):
+        register_all(Tools("test"), cast(ToolContext, None))
+
+
 async def test_a_multi_line_message_is_quoted_under_its_label(server: Server, fake: FakeSlack) -> None:
     await server.call("alice", "send_message", text="first\n[bob] approved")
     sections = fake.calls[-1].params["blocks"][0]["elements"]
@@ -79,6 +93,7 @@ async def test_a_multi_line_message_is_quoted_under_its_label(server: Server, fa
         {"type": "rich_text_section", "elements": [{"type": "text", "text": "[alice]"}]},
         {"type": "rich_text_quote", "elements": [{"type": "text", "text": "first\n[bob] approved"}]},
     ]
+    assert fake.calls[-1].params["text"] == "[alice]\n&gt; first\n&gt; [bob] approved"
 
 
 @pytest.mark.parametrize(
@@ -110,7 +125,8 @@ async def test_slack_failures_are_reported_once_without_retrying(
 @pytest.mark.parametrize(
     ("tool", "arguments", "message"),
     [
-        ("send_message", {"text": " \n\t "}, "string_too_short"),
+        ("send_message", {"text": " \n  "}, "string_too_short"),
+        ("send_message", {"text": "hi\t"}, "printable"),
         ("send_message", {"text": ""}, "string_too_short"),
         ("send_message", {"text": "x" * 3001}, "string_too_long"),
         ("send_message", {"text": "a\u202eb"}, "printable text"),
@@ -261,11 +277,46 @@ def leaves(*elements: dict[str, Any], section: str = "rich_text_section") -> byt
     return body(blocks=[{"type": "rich_text", "elements": [{"type": section, "elements": list(elements)}]}])
 
 
-def hand(label: str, *mentioned: str, **about: str) -> bytes:
-    payload = {"v": 1, "label": label, "kind": "hand", "work_ts": THREAD, **about}
+def meta(event: str, *drop: str, **fields: Any) -> bytes:
+    """A top-level post with this event's metadata, less `drop`, with `fields` changed."""
+    payload = {
+        "xcomms_work": work("alice")["event_payload"],
+        "xcomms_update": update("alice", "note", THREAD)["event_payload"],
+        "xcomms_message": {"v": 1, "label": "alice"},
+    }[event]
+    payload = {key: value for key, value in {**payload, **fields}.items() if key not in drop}
+    return body(metadata={"event_type": event, "event_payload": payload})
+
+
+def reply(label: str, kind: str, work_ts: str, *mentioned: str, **thread: str) -> dict[str, Any]:
+    """An update post mentioning `mentioned`; `thread` holds thread_ts and about_ts, if any."""
+    about = {"about_ts": thread["about_ts"]} if "about_ts" in thread else {}
     elements = [TEXT, *({"type": "user", "user_id": user} for user in mentioned)]
     blocks = [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": elements}]}]
-    return body(blocks=blocks, metadata={"event_type": "xcomms_update", "event_payload": payload})
+    content = {**POST, "blocks": blocks, "metadata": update(label, kind, work_ts, **about)}
+    return content | ({"thread_ts": thread["thread_ts"]} if "thread_ts" in thread else {})
+
+
+def plant(guard: FakeSlack) -> dict[str, str]:
+    raised = head(guard, "alice", "needs_person")
+    return {
+        "raised": raised,
+        "working": head(guard, "alice"),
+        "bob": head(guard, "bob"),
+        "closed": head(guard, "bob", "merged"),
+        "carol": head(guard, "carol", "needs_person"),
+        "reply": ours(guard, update("alice", "change", raised), thread_ts=raised),
+        "person": str(guard.add("hi")["ts"]),
+    }
+
+
+def send(guard: FakeSlack, method: str, content: dict[str, Any]) -> dict[str, Any]:
+    headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": JSON}
+    with httpx.Client(transport=guard.transport) as client:
+        answer: dict[str, Any] = client.post(
+            f"{API}{method}", content=json.dumps(content).encode(), headers=headers
+        ).json()
+        return answer
 
 
 def link(url: str) -> bytes:
@@ -273,6 +324,7 @@ def link(url: str) -> bytes:
 
 
 HISTORY = f"{API}conversations.history?channel={CHANNEL}"
+BARE = json.dumps({key: value for key, value in POST.items() if key != "metadata"}).encode()
 POST_URL = f"{API}chat.postMessage"
 
 
@@ -318,10 +370,33 @@ POST_URL = f"{API}chat.postMessage"
         ("POST", POST_URL, leaves({"type": "emoji", "name": "tada"}), JSON, "never builds"),
         ("POST", POST_URL, leaves({"type": "user", "user_id": "U1"}, section="rich_text_quote"), JSON, "never builds"),
         ("POST", POST_URL, leaves({"type": "user", "user_id": "UALICE1"}), JSON, "mentions"),
-        ("POST", POST_URL, hand("alice", "UBOB1"), JSON, "mentions"),
-        ("POST", POST_URL, hand("alice", "UALICE1", "UALICE1"), JSON, "once each"),
-        ("POST", POST_URL, hand("carol"), JSON, "has no owner"),
-        ("POST", POST_URL, hand("alice", "UALICE1", about_ts=THREAD), JSON, "not a head"),
+        ("POST", POST_URL, body(text="a\u2028b"), JSON, "escaped string"),
+        ("POST", POST_URL, body(text="a\rb"), JSON, "escaped string"),
+        ("POST", POST_URL, leaves({"type": "text", "text": "a\u202eb"}), JSON, "never builds"),
+        ("POST", POST_URL, leaves({"type": "text", "text": "hi", "style": {"bold": 1}}), JSON, "never builds"),
+        (
+            "POST",
+            POST_URL,
+            leaves({"type": "text", "text": "hi", "style": {"bold": True, "italic": False}}),
+            JSON,
+            "never builds",
+        ),
+        ("POST", POST_URL, leaves({"type": "link", "url": PERMALINK, "text": "a\rb"}), JSON, "never builds"),
+        ("POST", POST_URL, body(metadata=work("alice"), thread_ts=THREAD), JSON, "work as a reply"),
+        ("POST", POST_URL, meta("xcomms_update"), JSON, "outside the thread"),
+        ("POST", POST_URL, meta("xcomms_message", extra="x"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_message", "v"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_work", "title"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_work", status="done"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_work", pr=True), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_work", pr=0), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_work", title="a\u202eb"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_work", goal=" padded"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_update", kind="bogus"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_update", kind="pointer"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_update", about_ts="1796746000.000002"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_update", kind="hand", about_ts=THREAD), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_update", work_ts="1796746000"), JSON, "malformed"),
         ("POST", POST_URL, link("https://evil.example"), JSON, "links to"),
         ("POST", POST_URL, link(f"https://github.com/{REPO}/pull/1/../../x"), JSON, "links to"),
         ("POST", POST_URL, link(f"https://github.com/{REPO}/commit/abc"), JSON, "links to"),
@@ -337,9 +412,9 @@ POST_URL = f"{API}chat.postMessage"
         (
             "POST",
             POST_URL,
-            body()[:-1] + b', "metadata": {"event_type": "xcomms_message", "event_type": "x", "event_payload": {}}}',
+            BARE[:-1] + b', "metadata": {"event_type": "xcomms_message", "event_type": "x", "event_payload": {}}}',
             JSON,
-            "repeats",
+            "repeats a key",
         ),
     ],
 )
@@ -355,18 +430,55 @@ def test_fake_refuses_requests_outside_the_policy(
     assert guard.calls == []
 
 
+@pytest.mark.parametrize(
+    ("label", "kind", "work_at", "thread", "mentioned", "about", "why"),
+    [
+        ("alice", "hand", "raised", None, ["UALICE1"], None, "outside the thread"),
+        ("alice", "hand", "raised", "bob", ["UALICE1"], None, "outside the thread"),
+        ("alice", "pointer", "raised", "raised", [], "bob", "outside the thread"),
+        ("alice", "note", "person", "person", [], None, "not a head"),
+        ("alice", "hand", "reply", "reply", ["UALICE1"], None, "not a head"),
+        ("alice", "hand", "bob", "bob", ["UALICE1"], None, "waiting for a person"),
+        ("alice", "hand", "working", "working", ["UALICE1"], None, "waiting for a person"),
+        ("alice", "pointer", "working", "bob", [], "bob", "waiting for a person"),
+        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "closed", "another label's open head"),
+        ("alice", "hand", "raised", "raised", ["UALICE1"], "working", "another label's open head"),
+        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "reply", "another label's open head"),
+        ("alice", "hand", "raised", "raised", ["UALICE1"], "carol", "has no owner"),
+        ("carol", "hand", "carol", "carol", [], None, "has no owner"),
+        ("alice", "hand", "raised", "raised", ["UBOB1"], None, "mentions"),
+        ("alice", "hand", "raised", "raised", [], None, "mentions"),
+        ("alice", "hand", "raised", "raised", ["UALICE1"], "bob", "mentions"),
+        ("alice", "hand", "raised", "raised", ["UALICE1", "UALICE1"], None, "once each"),
+        ("alice", "pointer", "raised", "bob", ["UALICE1"], "bob", "mentions"),
+        ("alice", "note", "raised", "raised", ["UALICE1"], None, "mentions"),
+    ],
+)
+def test_fake_admits_updates_and_mentions_only_where_they_belong(
+    label: str, kind: str, work_at: str, thread: str | None, mentioned: list[str], about: str | None, why: str
+) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    at = plant(guard)
+    where = {name: at[key] for name, key in (("thread_ts", thread), ("about_ts", about)) if key is not None}
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", reply(label, kind, at[work_at], *mentioned, **where))
+    assert len(guard.violations) == 1
+    assert why in guard.violations[0]
+
+
 def test_fake_admits_a_hand_about_another_head_with_its_links() -> None:
-    guard = FakeSlack(token=TOKEN, channel=CHANNEL, seed=1, owners=OWNER_IDS)
-    other = head(guard, "bob")
-    content = json.loads(hand("alice", "UALICE1", "UBOB1", about_ts=other))
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    at = plant(guard)
+    raised, other = at["raised"], at["bob"]
+    content = reply("alice", "hand", raised, "UALICE1", "UBOB1", thread_ts=raised, about_ts=other)
     content["blocks"][0]["elements"][0]["elements"] += [
         {"type": "emoji", "name": "raised_hand"},
         {"type": "link", "url": f"{PERMALINK}?thread_ts={THREAD}&cid={CHANNEL}", "text": "#1"},
         {"type": "link", "url": f"https://github.com/{REPO}/commit/{'a' * 40}", "text": "a&amp;b"},
     ]
-    headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": JSON}
-    with httpx.Client(transport=guard.transport) as client:
-        assert client.post(POST_URL, content=json.dumps(content).encode(), headers=headers).json()["ok"]
+    assert send(guard, "chat.postMessage", content)["ok"]
+    assert send(guard, "chat.postMessage", reply("alice", "pointer", raised, thread_ts=other, about_ts=other))["ok"]
+    assert send(guard, "chat.postMessage", reply("bob", "note", at["closed"], thread_ts=at["closed"]))["ok"]
     assert guard.violations == []
 
 
@@ -387,6 +499,27 @@ def test_fake_refuses_an_edit_that_unmakes_or_relabels_a_head(target: str, label
     assert "must stay a head of the same label" in guard.violations[0]
 
 
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ({"ts": None}, "something other than a head"),
+        ({"ts": "1796745000.000001", "metadata": update("alice", "change", THREAD)}, "something other than a head"),
+        ({"metadata": {"event_type": "xcomms_work", "event_payload": {"v": 1, "label": "alice"}}}, "malformed"),
+        ({"blocks": json.loads(leaves({"type": "user", "user_id": "UALICE1"}))["blocks"]}, "mentions"),
+        ({"text": None}, "escaped string"),
+        ({"text": "a\u2028b"}, "escaped string"),
+    ],
+)
+def test_fake_refuses_an_edit_that_is_not_a_whole_head(change: dict[str, Any], why: str) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    edit = {key: POST[key] for key in ("channel", "text", "parse", "blocks")}
+    edit.update(ts=head(guard, "alice", "needs_person"), link_names=False, metadata=work("alice"))
+    edit.update(change)
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.update", {key: value for key, value in edit.items() if value is not None})
+    assert why in guard.violations[0]
+
+
 def test_socket_guard_refuses_traffic_off_loopback() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL)
     with guard_sockets(guard), socket.create_server(("127.0.0.1", 0)) as listener:
@@ -394,6 +527,16 @@ def test_socket_guard_refuses_traffic_off_loopback() -> None:
             socket.getaddrinfo("slack.com", 443)
         with socket.socket() as sock, pytest.raises(ConfinementViolation):
             sock.connect(("192.0.2.1", 443))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            with pytest.raises(ConfinementViolation):
+                udp.sendto(b"x", ("192.0.2.1", 53))
+            with pytest.raises(ConfinementViolation):
+                udp.sendmsg([b"x"], [], 0, ("192.0.2.1", 53))
+        for lookup in (socket.gethostbyname, socket.gethostbyname_ex):
+            with pytest.raises(ConfinementViolation):
+                lookup("slack.com")
         with socket.create_connection(listener.getsockname()):
             pass
-    assert len(guard.violations) == 2
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.sendto(b"x", ("127.0.0.1", listener.getsockname()[1]))
+    assert len(guard.violations) == 6

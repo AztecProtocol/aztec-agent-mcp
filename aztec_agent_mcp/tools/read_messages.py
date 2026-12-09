@@ -5,6 +5,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
+from aztec_agent_mcp.compose import words
 from aztec_agent_mcp.context import ToolContext, caller
 from aztec_agent_mcp.fields import Ts
 from aztec_agent_mcp.limits import LIMITS
@@ -29,15 +30,10 @@ def author(origin: Provenance, owner: Owner | None) -> dict[str, Any]:
 
 
 def text_of(message: Mapping[str, Any], origin: Provenance) -> str:
-    """An agent's own words: this app wrote the `[label]` prefix and the escaping, so both come off. Anything else
-    is returned as Slack stored it."""
+    """An agent's own words, without the label, quoting and escaping this app added; anything else as Slack
+    stored it."""
     text = str(message.get("text", ""))
-    if origin.kind != "agent":
-        return text
-    prefix = f"[{origin.label}]"
-    if text.startswith(prefix) and text[len(prefix) : len(prefix) + 1] in (" ", "\n"):
-        text = text[len(prefix) + 1 :]
-    return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    return words(str(origin.label), text) if origin.kind == "agent" else text
 
 
 def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
@@ -70,7 +66,9 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
             origin = provenance(message, ctx.identity)
             owner = None
             if origin.label is not None:
-                owner = owners.setdefault(origin.label, ctx.owner(origin.label))
+                if origin.label not in owners:
+                    owners[origin.label] = ctx.owner(origin.label)
+                owner = owners[origin.label]
             item = {key: message[key] for key in PASSED_THROUGH if key in message}
             item["text"] = text_of(message, origin)
             item["from"] = author(origin, owner)

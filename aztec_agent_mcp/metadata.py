@@ -51,6 +51,8 @@ class Update(Payload):
             raise ValueError("a pointer names the head it points from and the one it lives under")
         if self.about_ts is not None and self.kind not in ("hand", "pointer"):
             raise ValueError("only a hand or a pointer is about another head")
+        if self.about_ts == self.work_ts:
+            raise ValueError("a hand or a pointer is about another head than its own")
         return self
 
 
@@ -70,7 +72,11 @@ def parse(metadata: object) -> Payload | None:
     model = EVENTS.get(event_type) if isinstance(event_type, str) else None
     if model is None:
         return None
+    payload = metadata.get("event_payload")
+    # Pydantic reads a missing, true or 1.0 `v` as 1; this app writes only the integer.
+    if not isinstance(payload, dict) or type(payload.get("v")) is not int or payload["v"] != 1:
+        return None
     try:
-        return model.model_validate(metadata.get("event_payload"))
+        return model.model_validate(payload)
     except ValidationError:
         return None

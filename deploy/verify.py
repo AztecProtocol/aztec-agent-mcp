@@ -11,7 +11,6 @@ from pathlib import Path
 
 import boto3
 
-# The deployment's own config: its public origin, and whether send_message is served.
 CONFIG = tomllib.loads(Path(sys.argv[1] if len(sys.argv) > 1 else "/etc/aztec-agent-mcp/config.toml").read_text())
 URL = CONFIG["public_origin"] + "/mcp"
 HOST = URL.split("/")[2]

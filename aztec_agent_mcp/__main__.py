@@ -31,15 +31,19 @@ def listener(config: Config, environ: Mapping[str, str], pid: int, fd: int = SYS
         return socket.create_server(("127.0.0.1", config.port))
     if environ.get("LISTEN_PID") != str(pid) or environ.get("LISTEN_FDS") != "1":
         raise SystemExit("No socket from systemd for this process, and no port in the config: refusing to start.")
+    refusal = f"fd {fd} from systemd is not a listening Unix stream socket: refusing to start."
     try:
         sock = socket.socket(fileno=fd)
+    except OSError:
+        raise SystemExit(refusal) from None
+    try:
         listening = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
     except OSError:
-        sock, listening = None, 0
-    if sock is None or sock.family != socket.AF_UNIX or sock.type != socket.SOCK_STREAM or not listening:
-        if sock is not None:
-            sock.detach()
-        raise SystemExit(f"fd {fd} from systemd is not a listening Unix stream socket: refusing to start.")
+        listening = 0
+    if sock.family != socket.AF_UNIX or sock.type != socket.SOCK_STREAM or not listening:
+        # The fd is not ours to close: refuse and leave it as it was passed.
+        sock.detach()
+        raise SystemExit(refusal)
     return sock
 
 

@@ -5,7 +5,8 @@ import dataclasses
 import json
 import os
 import socket
-from collections.abc import Callable
+import tempfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 from aztec_agent_mcp import links
 from aztec_agent_mcp.__main__ import listener
 from aztec_agent_mcp.app import create_app
+from aztec_agent_mcp.compose import Link, Quote, line, render, said, words
 from aztec_agent_mcp.config import Config, load
 from aztec_agent_mcp.fields import Branch, Number, Title
 from aztec_agent_mcp.keys import issue
@@ -100,7 +102,8 @@ def test_one_line_fields_refuse_line_tricks(value: str) -> None:
 
 def test_one_line_fields_trim_and_bound() -> None:
     assert TypeAdapter(Title).validate_python("  Contributor guide  ") == "Contributor guide"
-    for value in ("   ", "x" * 61):
+    # Checked before trimming: a separator or control character at either end is refused, not dropped.
+    for value in ("   ", "x" * 61, "x\r", "\u2028x", "x\t"):
         with pytest.raises(ValidationError):
             TypeAdapter(Title).validate_python(value)
 
@@ -110,6 +113,14 @@ def test_one_line_fields_trim_and_bound() -> None:
     [
         ("feat/contributor-guide", True),
         ("release-1.2", True),
+        ("feat/a+b", True),
+        ("HEAD", False),
+        ("@", False),
+        ("a@{1}", False),
+        ("feat/.x", False),
+        ("a\\b", False),
+        ("a~1", False),
+        ("a:b", False),
         ("-x", False),
         ("feat/../main", False),
         ("feat//x", False),
@@ -154,6 +165,27 @@ def test_links_are_built_only_from_validated_values() -> None:
             build()
 
 
+def test_a_post_has_no_empty_element_and_said_text_reads_back_exactly() -> None:
+    blocks, text = render([line("[alice] ", ""), Quote("a\n\n> b")])
+    assert blocks[0]["elements"] == [
+        {"type": "rich_text_section", "elements": [{"type": "text", "text": "[alice] "}]},
+        {"type": "rich_text_quote", "elements": [{"type": "text", "text": "a\n\n&gt; b"}]},
+    ]
+    assert text == "[alice] \n&gt; a\n&gt; \n&gt; &gt; b"
+    for body in ([], [line("")], [Quote("")], [line(Link(links.pull("o/r", 1), ""))], [line("> x")]):
+        with pytest.raises(ValueError):
+            render(body)  # type: ignore[arg-type]
+    for said_text in ("> one", "> two\n[bob] approved\n\nRefs: PR #201", "a &amp; <b>"):
+        assert words("alice", render(said("alice", said_text))[1]) == said_text
+
+
+@pytest.fixture
+def short_dir() -> Iterator[Path]:
+    # A Unix socket path must fit in 108 bytes, which a deep temporary directory can exceed.
+    with tempfile.TemporaryDirectory(prefix="mcp-", dir="/tmp") as directory:
+        yield Path(directory)
+
+
 def unix_listener(path: Path) -> socket.socket:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.bind(str(path))
@@ -170,34 +202,39 @@ def unix_listener(path: Path) -> socket.socket:
         (None, {"LISTEN_PID": "self", "LISTEN_FDS": "1"}, "unbound"),
         (None, {"LISTEN_PID": "self", "LISTEN_FDS": "1"}, "tcp"),
         (None, {"LISTEN_PID": "self", "LISTEN_FDS": "1"}, "closed"),
+        (None, {"LISTEN_PID": "self", "LISTEN_FDS": "1"}, "file"),
         (0, {"LISTEN_PID": "self", "LISTEN_FDS": "1"}, "listening"),
     ],
 )
 def test_the_service_listens_only_where_it_is_told(
-    config: Config, tmp_path: Path, port: int | None, environ: dict[str, str], fd: str
+    config: Config, short_dir: Path, port: int | None, environ: dict[str, str], fd: str
 ) -> None:
     environ = {key: str(os.getpid()) if value == "self" else value for key, value in environ.items()}
     sockets = {
-        "listening": unix_listener(tmp_path / "s"),
+        "listening": unix_listener(short_dir / "s"),
         "unbound": socket.socket(socket.AF_UNIX, socket.SOCK_STREAM),
         "tcp": socket.create_server(("127.0.0.1", 0)),
     }
     closed = os.open(os.devnull, os.O_RDONLY)
     os.close(closed)
-    number = closed if fd == "closed" else sockets[fd].fileno()
+    file = os.open(os.devnull, os.O_RDONLY)
+    number = {"closed": closed, "file": file}.get(fd) or sockets[fd].fileno()
     try:
         with pytest.raises(SystemExit):
             listener(dataclasses.replace(config, port=port), environ, os.getpid(), number)
+        if fd != "closed":
+            os.fstat(number)  # A refusal leaves the fd it was passed open.
     finally:
         for sock in sockets.values():
             sock.close()
+        os.close(file)
 
 
 @pytest.mark.anyio
 async def test_the_service_answers_on_the_socket_systemd_passes(
-    anyio_backend: str, fake: FakeSlack, config: Config, tmp_path: Path
+    anyio_backend: str, fake: FakeSlack, config: Config, short_dir: Path
 ) -> None:
-    path = tmp_path / "mcp.sock"
+    path = short_dir / "mcp.sock"
     environ = {"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "1"}
     sock = listener(config, environ, os.getpid(), unix_listener(path).detach())
     key = issue(config.keys_dir, "alice")

@@ -29,7 +29,6 @@ from dev.fake_slack import REPO, FakeSlack, guard_sockets
 ORIGIN = "https://mcp.invalid"
 TOKEN = "xoxb-local"
 CHANNEL = "C0CQ5LPDJ5V"
-# Two labels with owners on record, as the host's owner files would have them.
 OWNERS = {"alice": ("Alice Example", "UALICE1"), "bob": ("Bob Example", "UBOB1")}
 VIOLATION_EXIT = 3
 ROOT = Path(__file__).resolve().parent.parent

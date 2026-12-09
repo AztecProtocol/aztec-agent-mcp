@@ -15,7 +15,7 @@ The server exists instead of a general Slack integration, so its reach is the pr
 
 A change that widens any line above (a method, a channel, a caller-chosen target, another place that mentions, another kind of link, formatting) is a design change: stop and get an explicit decision before writing it. More channels are an entry in `CHANNELS`, never a value a caller supplies.
 
-The fence is tested. `dev/fake_slack.py` refuses, and fails the test for, any request outside its `POLICY`, any socket that leaves loopback, and any write that is not exactly what the composer builds: an element of another type, an unescaped string, a mention outside a hand or of anyone but that hand's owners, a link elsewhere, metadata not this app's, an edit that would unmake or relabel a head. `tests/test_server.py` pins `POLICY` and `CHANNELS` as literals; changing either is the design change, made visible. `tests/support.py` holds the hostile input every tool's tests send through every text field.
+The fence is tested. `dev/fake_slack.py` refuses, and fails the test for, any request outside its `POLICY`, any socket that leaves loopback, and any write that is not exactly what the composer builds: an element of another type, an unescaped or unprintable string, a mention outside a hand or of anyone but that hand's owners, a link elsewhere, metadata not this app's or not in its exact shape, an update outside the thread it names, an edit that would unmake or relabel a head. `tests/test_server.py` pins `POLICY` and `CHANNELS` as literals; changing either is the design change, made visible. `tests/support.py` holds the hostile input every tool's tests send through every text field.
 
 ## What production runs
 

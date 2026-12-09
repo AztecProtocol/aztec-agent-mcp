@@ -3,8 +3,10 @@
 The server exists so agents reach one channel and nothing else in the workspace. The fake enforces that on every
 request: `POLICY` lists the only methods, verbs and parameters allowed, and `channel` is the only channel. Every
 write is checked in full: one `rich_text` block of the four element types the server builds, every string escaped,
-`user` elements only in a raised hand and exactly for the owners that hand concerns, links only to this channel or the
-configured repository, and metadata of this app's three event types. An edit must keep a head a head of the same
+printable text, links only to this channel or the configured repository, and metadata of this app's three event
+types in exactly their shapes. Work is posted only at the top level and an update only in the thread it names.
+`user` elements appear only in a hand raised in the thread of its label's head waiting for a person, about at most
+one open head of another label, and mention exactly those heads' owners. An edit must keep a head a head of the same
 label. Anything else is recorded in `violations` and raised as `ConfinementViolation`. The server reports an
 unexpected exception as a tool error, so callers must also assert `violations == []` afterwards.
 
@@ -24,7 +26,8 @@ https://docs.slack.dev/apis/web-api/rate-limits/
 Choices the docs leave open, not checked against real Slack: history lists newest first and leaves thread replies
 out; replies starts with the parent, which counts toward `limit` and is dropped by `oldest` like any reply, and a
 reply's ts reads its whole thread; posting to an unknown `thread_ts` fails with `thread_not_found`, and posting to a
-reply's ts joins that reply's thread; metadata comes back exactly as sent; cursors are opaque offsets.
+reply's ts joins that reply's thread; metadata comes back exactly as sent, and a write answered with a metadata
+warning is stored without it; cursors are opaque offsets.
 """
 
 import base64
@@ -49,10 +52,23 @@ SEED_USER = "UHUMAN"
 WORKSPACE = "https://fake-workspace.slack.com"
 REPO = "example-org/example-repo"
 EPOCH = 1796746000
-EVENTS = frozenset({"xcomms_work", "xcomms_update", "xcomms_message"})
+# Each event's payload keys, required then optional.
+EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "xcomms_work": (
+        frozenset({"v", "label", "title", "status", "goal", "reason"}),
+        frozenset({"part_of", "branch", "pr"}),
+    ),
+    "xcomms_update": (frozenset({"v", "label", "kind", "work_ts"}), frozenset({"about_ts"})),
+    "xcomms_message": (frozenset({"v", "label"}), frozenset()),
+}
+WORDS = frozenset({"title", "goal", "reason", "part_of", "branch"})
+STATUS = frozenset({"working", "pr_open", "needs_person", "merged", "cancelled"})
+OPEN = frozenset({"working", "pr_open", "needs_person"})
+KINDS = frozenset({"note", "notice", "answer", "change", "hand", "pointer"})
 EMOJI = frozenset({"arrow_forward", "twisted_rightwards_arrows", "raised_hand", "white_check_mark", "x"})
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 TS = r"[0-9]{10,}\.[0-9]{6}"
+STAMP = re.compile(TS)
 
 
 class ConfinementViolation(AssertionError):
@@ -118,6 +134,7 @@ class _Fault:
     error: str | None
     exc: Exception | None
     warning: str | None
+    cursorless: bool
 
 
 class _Rejected(Exception):
@@ -211,17 +228,18 @@ class FakeSlack:
         error: str | None = None,
         exc: Exception | None = None,
         warning: str | None = None,
+        cursorless: bool = False,
     ) -> None:
-        """Fail the next allowed call to `method`: transport exception, HTTP status, `ok: false` error, or a
-        `warning` on an answer that is otherwise a success."""
-        self._faults[method].append(_Fault(status, retry_after, error, exc, warning))
+        """Fail the next allowed call to `method`: transport exception, HTTP status, `ok: false` error, or an
+        answer that is otherwise a success but carries a `warning`, or (`cursorless`) `has_more` with no cursor."""
+        self._faults[method].append(_Fault(status, retry_after, error, exc, warning, cursorless))
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         method, params = self._check(request)
         authorization = request.headers.get("authorization", "")
         self.calls.append(Call(method, params, authorization))
         fault = self._faults[method].popleft() if self._faults[method] else None
-        if fault is not None and fault.warning is None:
+        if fault is not None and fault.warning is None and not fault.cursorless:
             if fault.exc is not None:
                 raise fault.exc
             if fault.status is not None:
@@ -234,8 +252,13 @@ class FakeSlack:
             body = self._handlers[method](params)
         except _Rejected as rejected:
             body = {"ok": False, "error": rejected.error}
-        if fault is not None:
+        if fault is not None and fault.cursorless:
+            body["response_metadata"] = {"next_cursor": ""}
+        elif fault is not None:
             body["warning"] = fault.warning
+            if body["ok"] and method in ("chat.postMessage", "chat.update"):
+                self.messages[body["ts"]].pop("metadata", None)
+                body["message"].pop("metadata", None)
         return httpx.Response(200, json=body)
 
     def violation(self, why: str) -> NoReturn:
@@ -277,9 +300,8 @@ class FakeSlack:
             if isinstance(value, list) and name not in rule.composed:
                 self.violation(f"{method} body nests objects or arrays in {name}")
         for name in rule.escaped:
-            value = params.get(name, "")
-            if not isinstance(value, str) or UNESCAPED.search(value):
-                self.violation(f"{method} sends {name} that is not an escaped string")
+            if not self._escaped(params.get(name)):
+                self.violation(f"{method} sends {name} that is not an escaped string of printable lines")
         if missing := rule.composed - set(params):
             self.violation(f"{method} must send {sorted(missing)}")
         limit = params.get("limit")
@@ -314,10 +336,8 @@ class FakeSlack:
         users, urls = self._check_blocks(method, params["blocks"])
         event, payload = self._check_metadata(method, params["metadata"])
         expected: set[str] = set()
-        if event == "xcomms_update" and payload.get("kind") == "hand":
-            expected.add(self._owner_id(method, payload["label"]))
-            if "about_ts" in payload:
-                expected.add(self._owner_id(method, self._head_label(method, payload["about_ts"])))
+        if method == "chat.postMessage":
+            expected = self._check_post(params.get("thread_ts"), event, payload)
         if len(users) != len(set(users)) or set(users) != expected:
             self.violation(f"{method} mentions {users}, where only {sorted(expected)} may be, once each")
         for url in urls:
@@ -348,7 +368,9 @@ class FakeSlack:
                 kind = leaf.get("type") if isinstance(leaf, dict) else None
                 keys = leaf.keys() if isinstance(leaf, dict) else set()
                 if kind == "text" and keys <= {"type", "text", "style"} and self._escaped(leaf.get("text")):
-                    if "style" not in leaf or (not quote and leaf["style"] == {"bold": True}):
+                    style = leaf.get("style")
+                    bold = isinstance(style, dict) and style.keys() == {"bold"} and style["bold"] is True
+                    if "style" not in leaf or (not quote and bold):
                         continue
                 elif quote:
                     pass
@@ -365,7 +387,9 @@ class FakeSlack:
 
     @staticmethod
     def _escaped(text: Any) -> bool:
-        return isinstance(text, str) and bool(text) and not UNESCAPED.search(text)
+        if not isinstance(text, str) or not text or UNESCAPED.search(text):
+            return False
+        return all(line.isprintable() for line in text.split("\n"))
 
     def _check_metadata(self, method: str, metadata: Any) -> tuple[str, dict[str, Any]]:
         if (
@@ -382,21 +406,71 @@ class FakeSlack:
             or type(version) is not int
             or version != 1
             or not (isinstance(label, str) and LABEL.fullmatch(label))
+            or not self._shaped(str(metadata["event_type"]), payload)
         ):
             self.violation(f"{method} metadata payload is malformed: {payload!r}")
         return str(metadata["event_type"]), payload
 
+    @staticmethod
+    def _shaped(event: str, payload: dict[str, Any]) -> bool:
+        required, optional = EVENTS[event]
+        if not required <= payload.keys() <= required | optional:
+            return False
+        for key in payload.keys() & WORDS:
+            value = payload[key]
+            if not (isinstance(value, str) and value and value.strip() == value and value.isprintable()):
+                return False
+        if event == "xcomms_work":
+            pr = payload.get("pr", 1)
+            return payload["status"] in STATUS and type(pr) is int and pr > 0
+        if event == "xcomms_update":
+            kind, work, about = payload["kind"], payload["work_ts"], payload.get("about_ts")
+            stamps = all(isinstance(ts, str) and STAMP.fullmatch(ts) for ts in (work, about or work))
+            pair = kind in ("hand", "pointer") if about is not None else kind != "pointer"
+            return stamps and kind in KINDS and pair and about != work
+        return True
+
     def _owner_id(self, method: str, label: str) -> str:
         return self.owners.get(label) or self.violation(f"{method} raises a hand for {label!r}, who has no owner")
 
-    def _head_label(self, method: str, ts: str) -> str:
-        message = self.messages.get(ts, {})
+    def _head(self, ts: str) -> dict[str, Any] | None:
+        """The work payload of the head at `ts`, if this app wrote one there."""
+        message = self.messages.get(ts)
+        if message is None or message.get("bot_id") != BOT_ID or message.get("thread_ts", ts) != ts:
+            return None
         metadata = message.get("metadata") or {}
-        if message.get("bot_id") != BOT_ID or metadata.get("event_type") != "xcomms_work":
-            self.violation(f"{method} raises a hand about {ts}, which is not a head")
-        return str(metadata["event_payload"]["label"])
+        payload = metadata.get("event_payload")
+        return payload if metadata.get("event_type") == "xcomms_work" and isinstance(payload, dict) else None
+
+    def _check_post(self, thread_ts: Any, event: str, payload: dict[str, Any]) -> set[str]:
+        """Refuses a post outside where its event belongs; returns the members a hand must mention."""
+        method = "chat.postMessage"
+        if event == "xcomms_work" and thread_ts is not None:
+            self.violation(f"{method} posts work as a reply in {thread_ts!r}")
+        if event != "xcomms_update":
+            return set()
+        kind, label, about = payload["kind"], payload["label"], payload.get("about_ts")
+        if thread_ts != (about if kind == "pointer" else payload["work_ts"]):
+            self.violation(f"{method} posts a {kind} outside the thread it names, in {thread_ts!r}")
+        source = self._head(payload["work_ts"])
+        if source is None:
+            self.violation(f"{method} posts a {kind} about {payload['work_ts']}, which is not a head")
+        if kind not in ("hand", "pointer"):
+            return set()
+        if source["label"] != label or source["status"] != "needs_person":
+            self.violation(f"{method} posts a {kind} for {payload['work_ts']}, not {label}'s head waiting for a person")
+        owners = {self._owner_id(method, label)}
+        if about is not None:
+            other = self._head(about)
+            if other is None or other["label"] == label or other["status"] not in OPEN:
+                self.violation(f"{method} posts a {kind} about {about}, which is not another label's open head")
+            owners.add(self._owner_id(method, str(other["label"])))
+        # The hand mentions; the pointer beside it only links to it.
+        return owners if kind == "hand" else set()
 
     def _check_edit(self, params: dict[str, Any]) -> None:
+        if not isinstance(params.get("ts"), str) or params["metadata"]["event_type"] != "xcomms_work":
+            self.violation(f"chat.update rewrites {params.get('ts')!r} as something other than a head")
         target = self.messages.get(params["ts"])
         if target is None or target.get("bot_id") != BOT_ID:
             return  # Slack's own answer, from the handler.
@@ -506,8 +580,9 @@ class FakeSlack:
 
 @contextlib.contextmanager
 def guard_sockets(fake: FakeSlack) -> Iterator[None]:
-    """Refuse, and record on `fake`, any IP connection or name lookup that leaves loopback."""
-    real = socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo
+    """Refuse, and record on `fake`, any IP traffic or name lookup that leaves loopback."""
+    sends = {name: getattr(socket.socket, name) for name in ("connect", "connect_ex", "sendto", "sendmsg")}
+    lookups = {name: getattr(socket, name) for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex")}
 
     def local(host: Any) -> bool:
         if isinstance(host, bytes):
@@ -521,23 +596,34 @@ def guard_sockets(fake: FakeSlack) -> Iterator[None]:
 
     def check(sock: socket.SocketType, address: Any) -> None:
         if sock.family in (socket.AF_INET, socket.AF_INET6) and not local(address[0]):
-            fake.violation(f"network connection to {address!r}")
+            fake.violation(f"network traffic to {address!r}")
 
-    def connect(sock: socket.SocketType, address: Any) -> None:
-        check(sock, address)
-        return real[0](sock, address)
+    def guarded_send(name: str) -> Any:
+        def send(sock: socket.SocketType, *args: Any) -> Any:
+            # connect takes only an address, sendto takes it last, sendmsg fourth and only if given.
+            address = (args[3] if len(args) > 3 else None) if name == "sendmsg" else args[-1]
+            if address is not None:
+                check(sock, address)
+            return sends[name](sock, *args)
 
-    def connect_ex(sock: socket.SocketType, address: Any) -> int:
-        check(sock, address)
-        return real[1](sock, address)
+        return send
 
-    def getaddrinfo(host: Any, *args: Any, **kwargs: Any) -> Any:
-        if not local(host):
-            fake.violation(f"name lookup of {host!r}")
-        return real[2](host, *args, **kwargs)
+    def guarded_lookup(name: str) -> Any:
+        def lookup(host: Any, *args: Any, **kwargs: Any) -> Any:
+            if not local(host):
+                fake.violation(f"name lookup of {host!r}")
+            return lookups[name](host, *args, **kwargs)
 
-    socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo = connect, connect_ex, getaddrinfo  # type: ignore[method-assign]
+        return lookup
+
+    for name in sends:
+        setattr(socket.socket, name, guarded_send(name))
+    for name in lookups:
+        setattr(socket, name, guarded_lookup(name))
     try:
         yield
     finally:
-        socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo = real  # type: ignore[method-assign]
+        for name, real in sends.items():
+            setattr(socket.socket, name, real)
+        for name, real in lookups.items():
+            setattr(socket, name, real)

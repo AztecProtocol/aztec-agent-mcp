@@ -128,7 +128,8 @@ class Slack:
             messages.extend(page)
             cursor = data.get("response_metadata", {}).get("next_cursor") or None
             if cursor is None:
-                return Scan(messages, complete=True)
+                # `has_more` with no cursor leaves the rest out of reach, so the window was not all seen.
+                return Scan(messages, complete=not data.get("has_more"))
             if stop is not None and any(stop(message) for message in page):
                 break
         return Scan(messages, complete=False)

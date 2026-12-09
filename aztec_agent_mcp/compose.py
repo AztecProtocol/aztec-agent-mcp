@@ -11,11 +11,18 @@ from typing import Any, Literal, assert_never
 from aztec_agent_mcp.links import Url
 from aztec_agent_mcp.owners import Owner
 
+# Starts every quoted line of a fallback and no other, so a line a caller typed never reads as one the server built.
+QUOTED = "&gt; "
+
 EmojiName = Literal["arrow_forward", "twisted_rightwards_arrows", "raised_hand", "white_check_mark", "x"]
 
 
 def escape(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def unescape(text: str) -> str:
+    return text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 
 
 @dataclass(frozen=True)
@@ -59,6 +66,24 @@ def line(*parts: Inline | str) -> Line:
     return Line(tuple(Text(part) if isinstance(part, str) else part for part in parts))
 
 
+def said(label: str, text: str) -> list[Line | Quote]:
+    """A caller's text under its label: inline when it is one line, otherwise quoted, so none of its lines can pass
+    for a post of its own."""
+    if "\n" in text:
+        return [line(f"[{label}]"), Quote(text)]
+    return [line(f"[{label}] {text}")]
+
+
+def words(label: str, fallback: str) -> str:
+    """A post's fallback as plain text, without the quote markers and the leading `[label]` the server added: for a
+    body from `said`, the caller's text exactly."""
+    text = "\n".join(part.removeprefix(QUOTED) for part in fallback.split("\n"))
+    prefix = f"[{label}]"
+    if text.startswith(prefix) and text[len(prefix) : len(prefix) + 1] in (" ", "\n"):
+        text = text[len(prefix) + 1 :]
+    return unescape(text)
+
+
 def _element(part: Inline) -> dict[str, Any]:
     match part:
         case Text(text, bold):
@@ -68,6 +93,8 @@ def _element(part: Inline) -> dict[str, Any]:
         case Mention(owner):
             return {"type": "user", "user_id": owner.user_id}
         case Link(url, text):
+            if not text:
+                raise ValueError("a link needs text")
             return {"type": "link", "url": url.value, "text": escape(text)}
         case _:
             assert_never(part)
@@ -88,23 +115,32 @@ def _fallback(part: Inline) -> str:
 
 
 def render(body: list[Line | Quote]) -> tuple[list[dict[str, Any]], str]:
-    """The `blocks` and the fallback `text` for one post."""
+    """The `blocks` and the fallback `text` for one post. Slack refuses an empty element, so empty text is
+    dropped and an empty line, quote or body is refused."""
+    if not body:
+        raise ValueError("a post needs a body")
     elements: list[dict[str, Any]] = []
     fallback: list[str] = []
     section: list[dict[str, Any]] = []
     for item in body:
         if isinstance(item, Line):
+            parts = [part for part in item.parts if not (isinstance(part, Text) and not part.text)]
+            if not parts:
+                raise ValueError("a line needs content")
             if section:
                 section.append({"type": "text", "text": "\n"})
-            section.extend(_element(part) for part in item.parts)
-            fallback.append("".join(_fallback(part) for part in item.parts))
+            section.extend(_element(part) for part in parts)
+            fallback.append("".join(_fallback(part) for part in parts))
+            if fallback[-1].startswith(QUOTED):
+                raise ValueError("a line must not start like a quoted one")
             continue
+        if not item.text:
+            raise ValueError("a quote needs text")
         if section:
             elements.append({"type": "rich_text_section", "elements": section})
             section = []
         elements.append({"type": "rich_text_quote", "elements": [{"type": "text", "text": escape(item.text)}]})
-        # The fallback keeps the words as written, so a read returns them exactly; people see the quoted block.
-        fallback.append(escape(item.text))
+        fallback.extend(QUOTED + part for part in escape(item.text).split("\n"))
     if section:
         elements.append({"type": "rich_text_section", "elements": section})
     return [{"type": "rich_text", "elements": elements}], "\n".join(fallback)

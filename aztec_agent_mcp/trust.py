@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from aztec_agent_mcp.metadata import Payload, Work, parse
+from aztec_agent_mcp.metadata import Payload, Update, Work, parse
 from aztec_agent_mcp.slack import Identity
 
 # Slack's own notices arrive with this user and no bot id.
@@ -29,9 +29,17 @@ def provenance(message: Mapping[str, Any], identity: Identity) -> Provenance:
         if bot_id != identity.bot_id:
             return Provenance("other_app", bot_id=str(bot_id))
         payload = parse(message.get("metadata"))
-        # A head is a top-level post; work metadata on a reply was never written by this app.
-        if isinstance(payload, Work) and message.get("thread_ts", message.get("ts")) != message.get("ts"):
-            payload = None
+        ts = message.get("ts")
+        thread = message.get("thread_ts", ts)
+        # This app writes work only on a top-level post, and an update only as a reply in the thread it names: a
+        # pointer under the head it points to, anything else under its own head.
+        match payload:
+            case Work() if thread != ts:
+                payload = None
+            case Update(kind=kind, work_ts=work_ts, about_ts=about_ts) if thread == ts or thread != (
+                about_ts if kind == "pointer" else work_ts
+            ):
+                payload = None
         if payload is None:
             return Provenance("legacy", bot_id=bot_id)
         return Provenance("agent", label=payload.label, payload=payload)
@@ -39,6 +47,7 @@ def provenance(message: Mapping[str, Any], identity: Identity) -> Provenance:
     # An app posting with a person's token carries app_id; joins, tombstones and the like carry a subtype.
     if (
         isinstance(user, str)
+        and user
         and user not in (SLACKBOT, identity.user_id)
         and not any(message.get(field) for field in ("app_id", "subtype", "bot_profile"))
     ):
