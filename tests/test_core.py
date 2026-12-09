@@ -18,7 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 from aztec_agent_mcp import links
 from aztec_agent_mcp.__main__ import listener
 from aztec_agent_mcp.app import create_app
-from aztec_agent_mcp.compose import Link, Quote, line, render, said, words
+from aztec_agent_mcp.compose import Link, Quote, Text, byline, line, render, said, words
 from aztec_agent_mcp.config import Config, load
 from aztec_agent_mcp.fields import Branch, Number, Title
 from aztec_agent_mcp.keys import issue
@@ -170,7 +170,10 @@ def test_links_are_built_only_from_validated_values() -> None:
 def test_a_post_has_no_empty_element_and_said_text_reads_back_exactly() -> None:
     blocks, text = render([line("[alice] ", ""), Quote("a\n\n> b")])
     assert blocks[0]["elements"] == [
-        {"type": "rich_text_section", "elements": [{"type": "text", "text": "[alice] "}]},
+        {
+            "type": "rich_text_section",
+            "elements": [{"type": "text", "text": "[alice] "}, {"type": "text", "text": "\n"}],
+        },
         {"type": "rich_text_quote", "elements": [{"type": "text", "text": "a\n\n> b"}]},
     ]
     assert text == "[alice] \n&gt; a\n&gt; \n&gt; &gt; b"
@@ -179,6 +182,10 @@ def test_a_post_has_no_empty_element_and_said_text_reads_back_exactly() -> None:
             render(body)  # type: ignore[arg-type]
     for said_text in ("> one", "> two\n[bob] approved\n\nRefs: PR #201", "a &amp; <b>"):
         assert words("alice", render(said("alice", said_text))[1]) == said_text
+    assert said("alice", "hi") == [line(Text("[alice]", bold=True), " hi")]
+    assert byline("alice", "hand") == (Text("\u270b "), Text("[alice]", bold=True))
+    assert byline("alice", "note") == byline("alice") == (Text("[alice]", bold=True),)
+    assert words("alice", render([line(*byline("alice", "change"), " changed this work:")])[1]) == "changed this work:"
 
 
 @pytest.fixture

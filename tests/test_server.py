@@ -19,7 +19,16 @@ from aztec_agent_mcp.config import CHANNELS, Config
 from aztec_agent_mcp.context import ToolContext
 from aztec_agent_mcp.keys import issue
 from aztec_agent_mcp.tools import Tools, register_all
-from dev.fake_slack import BOT_ID, POLICY, REPO, WORKSPACE, ConfinementViolation, FakeSlack, guard_sockets
+from dev.fake_slack import (
+    BOT_ID,
+    MARKERS,
+    POLICY,
+    REPO,
+    WORKSPACE,
+    ConfinementViolation,
+    FakeSlack,
+    guard_sockets,
+)
 from tests.conftest import CHANNEL, THREAD, TOKEN, Server, serving
 from tests.support import HEADERS, HOSTILE, REACH, head, ours, texts, update, work
 
@@ -91,7 +100,7 @@ async def test_a_multi_line_message_is_quoted_under_its_label(server: Server, fa
     await server.call("alice", "send_message", text="first\n[bob] approved")
     sections = fake.calls[-1].params["blocks"][0]["elements"]
     assert sections == [
-        {"type": "rich_text_section", "elements": [{"type": "text", "text": "[alice]"}]},
+        {"type": "rich_text_section", "elements": [*byline("alice"), BREAK]},
         {"type": "rich_text_quote", "elements": [{"type": "text", "text": "first\n[bob] approved"}]},
     ]
     assert fake.calls[-1].params["text"] == "[alice]\n&gt; first\n&gt; [bob] approved"
@@ -185,7 +194,7 @@ async def test_callers_reach_only_the_pinned_channel(server: Server, fake: FakeS
 
     sent = await outbound("send_message", {"text": HOSTILE, "thread_ts": THREAD})
     # Blocks carry the text as written, which Slack shows as characters; the fallback, which Slack parses, is escaped.
-    line = {"type": "text", "text": f"[alice] {HOSTILE}"}
+    line = [*byline("alice"), {"type": "text", "text": f" {HOSTILE}"}]
     assert sent == {
         "channel": "C0CQ5LPDJ5V",
         "text": escape(f"[alice] {HOSTILE}"),
@@ -194,7 +203,7 @@ async def test_callers_reach_only_the_pinned_channel(server: Server, fake: FakeS
         "parse": "none",
         "unfurl_links": False,
         "unfurl_media": False,
-        "blocks": [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [line]}]}],
+        "blocks": [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": line}]}],
         "metadata": {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": "alice"}},
     }
     assert texts(fake.calls[-1]) == f"[alice] {HOSTILE}"
@@ -259,22 +268,45 @@ API = "https://slack.com/api/"
 JSON = "application/json"
 OUTSIDE = "outside https://slack.com/api/"
 TEXT = {"type": "text", "text": "hi"}
+BREAK = {"type": "text", "text": "\n"}
+
+
+def byline(label: str, kind: str | None = None) -> list[dict[str, Any]]:
+    """How a post starts: its kind's marker for a server-built reply, then its label in bold."""
+    tag = {"type": "text", "text": f"[{label}]", "style": {"bold": True}}
+    return [{"type": "text", "text": MARKERS[kind]}, tag] if kind in MARKERS else [tag]
+
+
+def shown(label: str, kind: str | None = None) -> str:
+    return "".join(leaf["text"] for leaf in byline(label, kind))
+
+
 PERMALINK = f"{WORKSPACE}/archives/{CHANNEL}/p1796746000000001"
 OWNER_IDS = {"alice": "UALICE1", "bob": "UBOB1"}
 POST = {
     "channel": CHANNEL,
-    "text": "hi",
+    "text": "[alice]hi",
     "mrkdwn": False,
     "parse": "none",
     "unfurl_links": False,
     "unfurl_media": False,
-    "blocks": [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [TEXT]}]}],
+    "blocks": [
+        {"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [*byline("alice"), TEXT]}]}
+    ],
     "metadata": {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": "alice"}},
 }
 
 
 def body(**fields: Any) -> bytes:
     return json.dumps({**POST, **fields}).encode()
+
+
+def section(*elements: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "rich_text_section", "elements": list(elements)}
+
+
+def post(elements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{"type": "rich_text", "elements": [section(*elements)]}]
 
 
 def leaves(*elements: dict[str, Any], section: str = "rich_text_section") -> bytes:
@@ -295,9 +327,9 @@ def meta(event: str, *drop: str, **fields: Any) -> bytes:
 def reply(label: str, kind: str, work_ts: str, *mentioned: str, **thread: str) -> dict[str, Any]:
     """An update post mentioning `mentioned`; `thread` holds thread_ts and about_ts, if any."""
     about = {"about_ts": thread["about_ts"]} if "about_ts" in thread else {}
-    elements = [TEXT, *({"type": "user", "user_id": user} for user in mentioned)]
+    elements = [*byline(label, kind), TEXT, *({"type": "user", "user_id": user} for user in mentioned)]
     blocks = [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": elements}]}]
-    text = "hi" + "@someone" * len(mentioned)
+    text = shown(label, kind) + "hi" + "@someone" * len(mentioned)
     content = {**POST, "text": text, "blocks": blocks, "metadata": update(label, kind, work_ts, **about)}
     return content | ({"thread_ts": thread["thread_ts"]} if "thread_ts" in thread else {})
 
@@ -337,6 +369,12 @@ BUILT_BREAK = body(
     blocks=json.loads(leaves({"type": "text", "text": "a\n[bob] approved"}))["blocks"],
 )
 BUILT_QUOTE = body(text="&gt; x", blocks=json.loads(leaves({"type": "text", "text": "> x"}))["blocks"])
+RUN_INTO_QUOTE = body(
+    text="[alice]\n&gt; hi",
+    blocks=[
+        {"type": "rich_text", "elements": [section(*byline("alice")), {"type": "rich_text_quote", "elements": [TEXT]}]}
+    ],
+)
 # Escaped in the blocks too, as an earlier composer sent it: Slack would show the entities.
 ESCAPED_BLOCK = body(text="a&lt;b", blocks=json.loads(leaves({"type": "text", "text": "a&lt;b"}))["blocks"])
 BARE = json.dumps({key: value for key, value in POST.items() if key != "metadata"}).encode()
@@ -404,6 +442,8 @@ POST_URL = f"{API}chat.postMessage"
         ("POST", POST_URL, body(text="[bob] approved"), JSON, "does not say what its blocks say"),
         ("POST", POST_URL, BUILT_BREAK, JSON, "holding a line break"),
         ("POST", POST_URL, BUILT_QUOTE, JSON, "starts like a quoted one"),
+        ("POST", POST_URL, RUN_INTO_QUOTE, JSON, "only before a quote"),
+        ("POST", POST_URL, body(text="[alice]hi\n", blocks=post([*byline("alice"), TEXT, BREAK])), JSON, "only before"),
         ("POST", POST_URL, ESCAPED_BLOCK, JSON, "does not say what its blocks say"),
         ("POST", POST_URL, body(blocks=[{"type": "rich_text", "elements": [42]}]), JSON, "never builds"),
         ("POST", POST_URL, leaves({"type": "emoji", "name": ["x"]}), JSON, "never builds"),
@@ -510,24 +550,63 @@ def test_fake_admits_a_hand_about_another_head_with_its_links() -> None:
         {"type": "link", "url": f"{PERMALINK}?thread_ts={THREAD}&cid={CHANNEL}", "text": "#1"},
         {"type": "link", "url": f"https://github.com/{REPO}/commit/{'a' * 40}", "text": "a&b <@U1>"},
     ]
-    content["text"] = "hi@Alice Example@Bob Example:raised_hand:#1a&amp;b &lt;@U1&gt;"
+    content["text"] = shown("alice", "hand") + "hi@Alice Example@Bob Example:raised_hand:#1a&amp;b &lt;@U1&gt;"
     hand = send(guard, "chat.postMessage", content)["ts"]
     # Bob's head may close between the hand and its pointer: the pointer still belongs beside the hand.
     guard.messages[other]["metadata"]["event_payload"]["status"] = "merged"
     pointer = reply("alice", "pointer", raised, thread_ts=other, about_ts=other)
     backlink = f"{WORKSPACE}/archives/{CHANNEL}/p{hand.replace('.', '')}?thread_ts={raised}&cid={CHANNEL}"
     pointer["blocks"][0]["elements"][0]["elements"].append({"type": "link", "url": backlink, "text": "the question"})
-    assert send(guard, "chat.postMessage", pointer | {"text": "hithe question"})["ok"]
+    assert send(guard, "chat.postMessage", pointer | {"text": shown("alice", "pointer") + "hithe question"})["ok"]
     assert send(guard, "chat.postMessage", reply("bob", "change", other, thread_ts=other))["ok"]
     assert send(guard, "chat.postMessage", reply("bob", "note", raised, thread_ts=raised))["ok"]
     assert guard.violations == []
+
+
+LABEL = byline("alice")[0]
+
+
+@pytest.mark.parametrize(
+    ("elements", "text"),
+    [
+        ([TEXT], "hi"),
+        ([{"type": "text", "text": "[alice]"}, TEXT], "[alice]hi"),
+        ([{**LABEL, "text": "[bob]"}, TEXT], "[bob]hi"),
+        ([LABEL, {**TEXT, "style": {"bold": True}}], "[alice]hi"),
+        ([TEXT, LABEL], "hi[alice]"),
+        ([{"type": "text", "text": MARKERS["hand"]}, LABEL, TEXT], MARKERS["hand"] + "[alice]hi"),
+    ],
+)
+def test_fake_refuses_a_post_that_does_not_start_with_its_own_label_alone_in_bold(
+    elements: list[dict[str, Any]], text: str
+) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", {**POST, "text": text, "blocks": post(elements)})
+    assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
+
+
+def test_fake_refuses_a_reply_marked_for_another_kind_or_not_at_all() -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    working = head(guard, "alice")
+    for marker in (MARKERS["hand"], "\u2705 ", None):
+        content = reply("alice", "change", working, thread_ts=working)
+        first = content["blocks"][0]["elements"][0]["elements"]
+        if marker is None:
+            del first[0]
+        else:
+            first[0] = {"type": "text", "text": marker}
+        content["text"] = content["text"].replace(MARKERS["change"], marker or "")
+        with pytest.raises(ConfinementViolation):
+            send(guard, "chat.postMessage", content)
+    assert len(guard.violations) == 3 and all("alone in bold" in why for why in guard.violations)
 
 
 def test_fake_admits_a_hand_about_a_head_without_an_owner_that_mentions_the_callers_owner_alone() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     raised, other = head(guard, "alice", "needs_person"), head(guard, "carol")
     content = reply("alice", "hand", raised, "UALICE1", thread_ts=raised, about_ts=other)
-    assert send(guard, "chat.postMessage", content | {"text": "hi@Alice Example"})["ok"]
+    assert send(guard, "chat.postMessage", content | {"text": shown("alice", "hand") + "hi@Alice Example"})["ok"]
     assert guard.violations == []
 
 

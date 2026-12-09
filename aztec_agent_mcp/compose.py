@@ -14,6 +14,8 @@ from aztec_agent_mcp.owners import Owner
 
 # Starts every quoted line of a fallback and no other, so a line a caller typed never reads as one the server built.
 QUOTED = "&gt; "
+# Starts each reply the server writes for a caller, by kind; a caller's own post has none.
+MARKERS = {"change": "\U0001f501", "hand": "\u270b", "pointer": "\U0001f449"}
 
 EmojiName = Literal["arrow_forward", "twisted_rightwards_arrows", "raised_hand", "white_check_mark", "x"]
 
@@ -67,12 +69,19 @@ def line(*parts: Inline | str) -> Line:
     return Line(tuple(Text(part) if isinstance(part, str) else part for part in parts))
 
 
+def byline(label: str, kind: str | None = None) -> tuple[Text, ...]:
+    """What starts every post: the label in bold, after its kind's marker when the server wrote the reply. Nothing
+    else is ever styled."""
+    tag = Text(f"[{label}]", bold=True)
+    return (Text(f"{MARKERS[kind]} "), tag) if kind in MARKERS else (tag,)
+
+
 def said(label: str, text: str) -> list[Line | Quote]:
     """A caller's text under its label: inline when it is one line, otherwise quoted, so none of its lines can pass
     for a post of its own."""
     if "\n" in text:
-        return [line(f"[{label}]"), Quote(text)]
-    return [line(f"[{label}] {text}")]
+        return [line(*byline(label)), Quote(text)]
+    return [line(*byline(label), f" {text}")]
 
 
 def words(label: str, fallback: str) -> str:
@@ -80,6 +89,9 @@ def words(label: str, fallback: str) -> str:
     body from `said`, the caller's text exactly."""
     text = "\n".join(part.removeprefix(QUOTED) for part in fallback.split("\n"))
     prefix = f"[{label}]"
+    for marker in MARKERS.values():
+        if text.startswith(f"{marker} {prefix}"):
+            text = text[len(marker) + 1 :]
     if text.startswith(prefix) and text[len(prefix) : len(prefix) + 1] in (" ", "\n"):
         text = text[len(prefix) + 1 :]
     return unescape(text)
@@ -138,6 +150,8 @@ def render(body: list[Line | Quote]) -> tuple[list[dict[str, Any]], str]:
         if not item.text:
             raise ValueError("a quote needs text")
         if section:
+            # Slack runs a section into the quote after it unless the section ends its own line.
+            section.append({"type": "text", "text": "\n"})
             elements.append({"type": "rich_text_section", "elements": section})
             section = []
         elements.append({"type": "rich_text_quote", "elements": [{"type": "text", "text": item.text}]})

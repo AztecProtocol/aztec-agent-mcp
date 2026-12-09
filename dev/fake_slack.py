@@ -68,6 +68,9 @@ WORDS = {"title": 60, "goal": 140, "reason": 200, "part_of": 80, "branch": 200}
 STATUS = frozenset({"working", "pr_open", "needs_person", "merged", "cancelled"})
 KINDS = frozenset({"note", "notice", "answer", "change", "hand", "pointer"})
 EMOJI = frozenset({"arrow_forward", "twisted_rightwards_arrows", "raised_hand", "white_check_mark", "x"})
+# The only text before a post's label: the marker of a reply the server writes for a caller, by its kind.
+MARKERS = {"change": "\U0001f501 ", "hand": "\u270b ", "pointer": "\U0001f449 "}
+BREAK = {"type": "text", "text": "\n"}
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 TS = r"[0-9]{10,}\.[0-9]{6}"
 STAMP = re.compile(TS)
@@ -422,6 +425,17 @@ class FakeSlack:
         if method == "chat.update":
             self._check_edit(params)
         self._check_fallback(method, params["blocks"][0]["elements"], params["text"])
+        self._check_byline(method, params["blocks"][0]["elements"], event, payload)
+
+    def _check_byline(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
+        """A post starts with its own label in bold, after its kind's marker if it has one, and styles nothing else."""
+        marker = MARKERS.get(payload.get("kind", "")) if event == "xcomms_update" else None
+        label = {"type": "text", "text": f"[{payload['label']}]", "style": {"bold": True}}
+        start = [{"type": "text", "text": marker}, label] if marker else [label]
+        first = sections[0]["elements"] if sections[0]["type"] == "rich_text_section" else []
+        styled = [leaf for section in sections for leaf in section["elements"] if "style" in leaf]
+        if first[: len(start)] != start or styled != [label]:
+            self.violation(f"{method} does not start with {start!r} alone in bold: {sections!r}")
 
     def _check_blocks(self, method: str, blocks: Any) -> tuple[list[str], list[str]]:
         """The users mentioned and the URLs linked; anything the composer never builds is a violation."""
@@ -470,13 +484,17 @@ class FakeSlack:
         """The fallback says what the blocks say: each built line as its parts read, a mention as `@` and a name, and
         each quoted line marked with `&gt; `, which no built line may start with."""
         lines: list[str] = []
-        for section in sections:
+        for n, section in enumerate(sections):
             if section["type"] == "rich_text_quote":
                 quoted = "".join(leaf["text"] for leaf in section["elements"]).split("\n")
                 lines += [re.escape("&gt; " + _entities(line)) for line in quoted]
                 continue
+            # Slack runs a section into a quote that follows it, so such a section, and only such, ends its line.
+            ends = sections[n + 1]["type"] == "rich_text_quote" if n + 1 < len(sections) else False
+            if ends != (section["elements"][-1] == BREAK) or section["elements"] == [BREAK]:
+                self.violation(f"{method} breaks a line at the end of a section only before a quote: {section!r}")
             built = [""]
-            for leaf in section["elements"]:
+            for leaf in section["elements"][:-1] if ends else section["elements"]:
                 if leaf["type"] == "text" and "\n" in leaf["text"]:
                     if leaf["text"] != "\n":
                         self.violation(f"{method} builds a line holding a line break: {leaf['text']!r}")

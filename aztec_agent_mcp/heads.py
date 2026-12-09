@@ -7,7 +7,7 @@ from typing import Any
 from mcp.server.mcpserver.exceptions import ToolError
 
 from aztec_agent_mcp import links
-from aztec_agent_mcp.compose import Emoji, EmojiName, Line, Link, Quote, Text, line
+from aztec_agent_mcp.compose import Emoji, EmojiName, Line, Link, Quote, byline, line
 from aztec_agent_mcp.context import ToolContext
 from aztec_agent_mcp.metadata import OPEN, Work
 from aztec_agent_mcp.slack import Identity, SlackError
@@ -76,7 +76,7 @@ async def scan_heads(
 def render_head(work: Work, repo: str) -> list[Line | Quote]:
     emoji, name = STATUS[work.status]
     body = [
-        line(f"[{work.label}] ", Text(work.title, bold=True)),
+        line(*byline(work.label), f" {work.title}"),
         line("Status: ", Emoji(emoji), f" · {name}"),
         line(f"Goal: {work.goal}"),
         line(f"Reason: {work.reason}"),

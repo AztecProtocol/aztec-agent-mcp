@@ -19,6 +19,10 @@ def text(value: str) -> dict[str, Any]:
     return {"type": "text", "text": value}
 
 
+def bold(value: str) -> dict[str, Any]:
+    return {"type": "text", "text": value, "style": {"bold": True}}
+
+
 def link(url: str, value: str) -> dict[str, Any]:
     return {"type": "link", "url": url, "text": value}
 
@@ -51,7 +55,7 @@ async def test_text_stays_literal_and_refs_become_the_links_the_server_builds(se
             {
                 "type": "rich_text",
                 "elements": [
-                    section(text("[alice]")),
+                    section(bold("[alice]"), text("\n")),
                     {"type": "rich_text_quote", "elements": [text(body)]},
                     section(
                         text("Refs: "),
@@ -77,7 +81,8 @@ async def test_text_stays_literal_and_refs_become_the_links_the_server_builds(se
     await server.call("alice", "post_update", ts=mine, text=note, refs=[{"issue": 5}, {"run": 9}, {"commit": SHA}])
     assert fake.calls[-1].params["blocks"][0]["elements"] == [
         section(
-            text(f"[alice] {note}"),
+            bold("[alice]"),
+            text(f" {note}"),
             text("\n"),
             text("Refs: "),
             link(f"https://github.com/{REPO}/issues/5", "issue #5"),
@@ -90,7 +95,7 @@ async def test_text_stays_literal_and_refs_become_the_links_the_server_builds(se
     assert fake.calls[-1].params["metadata"]["event_payload"]["kind"] == "note"
 
     await server.call("alice", "post_update", ts=mine, text="yes, ready", kind="answer")
-    assert fake.calls[-1].params["blocks"][0]["elements"] == [section(text("[alice] yes, ready"))]
+    assert fake.calls[-1].params["blocks"][0]["elements"] == [section(bold("[alice]"), text(" yes, ready"))]
     assert fake.calls[-1].params["metadata"]["event_payload"]["kind"] == "answer"
 
 

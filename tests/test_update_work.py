@@ -42,6 +42,23 @@ async def test_a_pr_number_sets_pr_open_links_it_and_records_the_change(server: 
     )
 
 
+async def test_each_reply_starts_with_its_kind_and_label_and_a_note_starts_its_own_line(
+    server: Server, fake: FakeSlack
+) -> None:
+    mine, theirs = head(fake, "alice"), head(fake, "bob")
+    await server.call("alice", "update_work", ts=mine, status="needs_person", note="Same file?", about=theirs)
+    await server.call("alice", "update_work", ts=mine, status="cancelled", note="Cancelled to test")
+    hand, pointer, change = (call.params for call in fake.calls if call.method == "chat.postMessage")
+    label = {"type": "text", "text": "[alice]", "style": {"bold": True}}
+    for params, marker in ((hand, "\u270b "), (pointer, "\U0001f449 "), (change, "\U0001f501 ")):
+        assert params["blocks"][0]["elements"][0]["elements"][:2] == [{"type": "text", "text": marker}, label]
+        assert params["text"].startswith(f"{marker}[alice] ")
+    status, note = change["blocks"][0]["elements"]
+    assert status["elements"][-1] == {"type": "text", "text": "\n"}
+    assert note == {"type": "rich_text_quote", "elements": [{"type": "text", "text": "Cancelled to test"}]}
+    assert change["text"].splitlines()[-1] == "&gt; Cancelled to test"
+
+
 async def test_a_new_goal_is_recorded_with_the_old_one(server: Server, fake: FakeSlack) -> None:
     ts = head(fake, "alice")
     await server.call("alice", "update_work", ts=ts, goal="A sharper goal", note="Scope cut after review")
