@@ -21,15 +21,19 @@ The server exists instead of a general Slack integration, so its reach is the pr
 ## The loop
 
 ```sh
-scripts/check.sh                       # the verdict: uv sync, ruff, format, pytest, smoke
+scripts/check.sh                       # the verdict: uv sync, ruff, format, mypy, pytest, smoke
 uv run python -m dev.serve             # manual run against the fake Slack
 scripts/lint-actions.sh                # after touching .github/ or scripts/
 scripts/scan-commits.sh main..HEAD     # before handing work over
+scripts/audit.py                       # after changing uv.lock: every locked package against OSV
+scripts/types-frozen.sh                # what strict mypy would flag in the host copies; never fails
 ```
 
 - Tests run the real `create_app` in process with the fake injected as its HTTP client; `dev/smoke.py` runs it over real HTTP with the official MCP client. Neither needs a secret or the network.
 - The fake follows Slack's documented response shapes, cited in its docstring; its module docstring also lists the behaviours the docs leave open. Keep both true when adding a handler, and add a handler only together with a `POLICY` entry, which is the design change above.
 - The smoke and `dev.serve` own their port (bound once, port 0), their process group and their directory under `.run-state/`; they never kill by name and are safe beside other runs.
+- Typing is mypy `strict` everywhere but the host copies, exempted by name in the one `[[tool.mypy.overrides]]` entry of `pyproject.toml`; `tests/test_repo.py` lets that list shrink, never grow.
+- `scripts/audit.py` fails on any known vulnerability in `uv.lock`, every group and platform. To accept one, add it to `audit-exceptions.toml` with its id, a reason and an expiry at most 90 days ahead; past the expiry it fails again.
 
 ## Never
 
@@ -39,4 +43,4 @@ scripts/scan-commits.sh main..HEAD     # before handing work over
 
 ## CI
 
-`server.yml` (jobs `check`, `host-install`, `status`), `gitleaks.yml` (`scan`) and `actionlint.yml` (`actionlint`) run on every pull request, on pushes to `main` and on demand. The required checks are `status`, `scan` and `actionlint`. Actions are pinned by commit, downloaded tools by sha256, and every job has only `contents: read`.
+`server.yml` (jobs `check`, `host-install`, `status`), `gitleaks.yml` (`scan`), `actionlint.yml` (`actionlint`) and `audit.yml` (`audit`, also weekly) run on every pull request, on pushes to `main` and on demand; `pr-title.yml` (`title`) requires a conventional-commit pull request title, which the squash merge makes the commit subject. The required checks are `status`, `scan` and `actionlint`. Actions are pinned by commit, downloaded tools by sha256, and every job has only `contents: read`.
