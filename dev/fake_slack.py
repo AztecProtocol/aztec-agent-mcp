@@ -3,7 +3,7 @@
 The server exists so agents reach one channel and nothing else in the workspace. The fake enforces that on every
 request: `POLICY` lists the only methods, verbs and parameters allowed, and `channel` is the only channel. Every
 write is checked in full: one `rich_text` block of the four element types the server builds, printable text as
-written, starting with the post's own label, the only bold text, after its kind's marker on a reply the server writes,
+written, starting with the post's own label after its kind's marker on a reply, bold there and on a head's field labels,
 links only to this channel or the configured repository, and metadata of this app's three event types in exactly
 their shapes, and a fallback `text` that says what the blocks say, entity-escaped. Work is posted only at the
 top level and an update only in the thread of a head: a change or hand under its own label's head, a pointer
@@ -72,6 +72,9 @@ EMOJI = frozenset({"arrow_forward", "twisted_rightwards_arrows", "raised_hand", 
 # The only text before a post's label: the marker of a reply the server writes for a caller, by its kind.
 MARKERS = {"change": "\U0001f501 ", "hand": "\u270b ", "pointer": "\U0001f449 "}
 BREAK = {"type": "text", "text": "\n"}
+# A head's field labels in order, each shown exactly when its metadata holds the field: besides a post's own label,
+# the only bold text the server writes.
+FIELDS = {"Goal:": "goal", "Reason:": "reason", "Part of:": "part_of", "PR:": "pr"}
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 TS = r"[0-9]{10,}\.[0-9]{6}"
 STAMP = re.compile(TS)
@@ -123,6 +126,14 @@ POLICY: dict[str, Rule] = {
     ),
 }
 UNESCAPED = re.compile(r"[<>]|&(?!(?:amp|lt|gt);)")
+
+
+def _spaced(leaves: list[Any], n: int) -> bool:
+    """Whether leaves[n] is plain text set apart from what precedes it by a leading space."""
+    leaf = leaves[n] if n < len(leaves) else None
+    if not isinstance(leaf, dict) or leaf.keys() != {"type", "text"}:
+        return False
+    return leaf["type"] == "text" and str(leaf["text"]).startswith(" ")
 
 
 def _printable(text: Any) -> bool:
@@ -429,15 +440,21 @@ class FakeSlack:
         self._check_byline(method, params["blocks"][0]["elements"], event, payload)
 
     def _check_byline(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
-        """A post starts with its own label in bold, after its kind's marker if it has one, and styles nothing else."""
+        """A post starts with its own label in bold, after its kind's marker if it has one, and styles nothing else but
+        a head's field labels, exactly those its metadata holds, each starting its line before a plain value."""
         marker = MARKERS.get(payload.get("kind", "")) if event == "xcomms_update" else None
         label = {"type": "text", "text": f"[{payload['label']}]", "style": {"bold": True}}
         start = [{"type": "text", "text": marker}, label] if marker else [label]
         first = sections[0]["elements"] if sections[0]["type"] == "rich_text_section" else []
-        styled = [leaf for section in sections for leaf in section["elements"] if "style" in leaf]
-        after = first[len(start)] if len(first) > len(start) else {}
-        apart = after == BREAK or (after.get("type") == "text" and str(after.get("text", "")).startswith(" "))
-        if first[: len(start)] != start or styled != [label] or not apart:
+        apart = len(first) > len(start) and (first[len(start)] == BREAK or _spaced(first, len(start)))
+        styled = [n for n, leaf in enumerate(first) if "style" in leaf][1:]
+        held = [name for name, key in FIELDS.items() if event == "xcomms_work" and payload.get(key) is not None]
+        fields = [first[n] for n in styled] == [
+            {"type": "text", "text": name, "style": {"bold": True}} for name in held
+        ]
+        fields = fields and all(first[n - 1] == BREAK and _spaced(first, n + 1) for n in styled)
+        elsewhere = any("style" in leaf for section in sections[1:] for leaf in section["elements"])
+        if first[: len(start)] != start or not apart or not fields or elsewhere:
             self.violation(f"{method} does not start with {start!r} alone in bold and set apart: {sections!r}")
 
     def _check_blocks(self, method: str, blocks: Any) -> tuple[list[str], list[str]]:

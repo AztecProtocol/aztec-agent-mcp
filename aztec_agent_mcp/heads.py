@@ -7,7 +7,7 @@ from typing import Any
 from mcp.server.mcpserver.exceptions import ToolError
 
 from aztec_agent_mcp import links
-from aztec_agent_mcp.compose import Emoji, EmojiName, Line, Link, Quote, byline, line
+from aztec_agent_mcp.compose import Emoji, EmojiName, Line, Link, Quote, Text, byline, line
 from aztec_agent_mcp.context import ToolContext
 from aztec_agent_mcp.metadata import OPEN, Work
 from aztec_agent_mcp.slack import Identity, SlackError
@@ -73,16 +73,21 @@ async def scan_heads(
     return heads, scan.complete
 
 
+def field(name: str, value: str | Link) -> Line:
+    """A head's line: a bold field label of the server's own, then the value, never styled."""
+    return line(Text(name, bold=True), *((f" {value}",) if isinstance(value, str) else (" ", value)))
+
+
 def render_head(work: Work, repo: str) -> list[Line | Quote]:
     emoji, name = STATUS[work.status]
     body = [
         line(*byline(work.label), f" {work.title}"),
         line("Status: ", Emoji(emoji), f" · {name}"),
-        line(f"Goal: {work.goal}"),
-        line(f"Reason: {work.reason}"),
+        field("Goal:", work.goal),
+        field("Reason:", work.reason),
     ]
     if work.part_of is not None:
-        body.append(line(f"Part of: {work.part_of}"))
+        body.append(field("Part of:", work.part_of))
     if work.pr is not None:
-        body.append(line("PR: ", Link(links.pull(repo, work.pr), f"#{work.pr}")))
+        body.append(field("PR:", Link(links.pull(repo, work.pr), f"#{work.pr}")))
     return list(body)
