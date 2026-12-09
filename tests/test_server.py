@@ -1008,56 +1008,105 @@ def test_fake_bolds_a_replys_lead_only_on_its_kind_alone_right_before_its_quote(
 
 QUOTE = {"type": "rich_text_quote", "elements": [plain("why")]}
 PULL = {"type": "link", "url": f"https://github.com/{REPO}/pull/1", "text": "PR #1"}
+ISSUE = {"type": "link", "url": f"https://github.com/{REPO}/issues/2", "text": "issue #2"}
+RUN = {"type": "link", "url": f"https://github.com/{REPO}/actions/runs/3", "text": "run 3"}
 COMMIT = {"type": "link", "url": f"https://github.com/{REPO}/commit/{'a' * 40}", "text": "commit aaaaaaaaaaaa"}
-REFS = section(plain("Refs: "), PULL, plain(" · "), COMMIT)
+POST_REF = {"type": "link", "url": PERMALINK, "text": "post 1796746000.000001"}
+HAND = [SAID, {"type": "user", "user_id": "UALICE1"}]
+SHAPE_WHY = "as its tool builds one"
+
+
+def refs(*links: dict[str, Any]) -> list[dict[str, Any]]:
+    """A refs line of `links` as post_update writes it."""
+    return [plain("Refs: "), *(leaf for n, ref in enumerate(links) for leaf in [*([plain(" · ")] if n else []), ref])]
+
+
+def said(sections: list[dict[str, Any]]) -> str:
+    """The fallback that says what `sections` say."""
+    lines: list[str] = []
+    for part in sections:
+        shown = "".join(
+            leaf.get("text", "@someone" if leaf["type"] == "user" else f":{leaf.get('name')}:")
+            for leaf in part["elements"]
+        ).removesuffix("\n")
+        quoted = part["type"] == "rich_text_quote"
+        lines += [f"&gt; {line}" for line in shown.split("\n")] if quoted else [shown]
+    return "\n".join(lines)
 
 
 @pytest.mark.parametrize(
-    ("kind", "after", "admitted"),
+    ("kind", "first", "rest", "admitted"),
     [
-        ("note", [], True),
-        ("note", [REFS], True),
-        ("notice", [REFS], True),
-        ("answer", [section(plain("Refs: "), PULL)], True),
-        ("change", [section(plain("Extra"))], False),
-        ("change", [REFS], False),
-        ("hand", [REFS], False),
-        (None, [REFS], False),
-        ("note", [section(plain("Extra"))], False),
-        ("note", [REFS, REFS], False),
-        ("note", [QUOTE], False),
-        ("note", [QUOTE, REFS], False),
-        ("note", [section(plain("Refs:"), PULL)], False),
-        ("note", [section(plain("Refs: "), PULL, plain(", "), COMMIT)], False),
-        ("note", [section(plain("Refs: "), PULL, plain(" · "))], False),
-        ("note", [section(plain("Refs: "), PULL, plain(" · "), plain("x"))], False),
+        (None, [SAID], [], True),
+        (None, [BREAK], [QUOTE], True),
+        ("note", [SAID], [], True),
+        ("note", [SAID, BREAK, *refs(PULL, ISSUE, RUN)], [], True),
+        ("notice", [BREAK], [QUOTE], True),
+        ("answer", [BREAK], [QUOTE, section(*refs(COMMIT, POST_REF))], True),
+        ("change", [SAID], [], True),
+        ("change", [SAID, *NOTE, BREAK], [QUOTE], True),
+        ("hand", [*HAND, *QUESTION, BREAK], [QUOTE], True),
+        (None, [SAID], [section(*refs(PULL))], False),
+        (None, [SAID], [section(plain("Extra"))], False),
+        (None, [SAID], [section(plain("Extra"), BREAK), QUOTE], False),
+        (None, [SAID, BREAK, *refs(PULL)], [], False),
+        (None, [BREAK], [QUOTE, section(*refs(PULL))], False),
+        ("note", [SAID, plain(" more")], [], False),
+        ("note", [SAID, BREAK, plain("Extra")], [], False),
+        ("note", [SAID, BREAK, *refs(PULL), BREAK, *refs(COMMIT)], [], False),
+        ("note", [SAID, BREAK], [QUOTE], False),
+        ("note", [BREAK], [QUOTE, section(plain("Extra"))], False),
+        ("note", [BREAK], [QUOTE, section(*refs(PULL)), section(*refs(COMMIT))], False),
+        ("note", [BREAK], [QUOTE, QUOTE], False),
+        ("note", [BREAK], [QUOTE, QUOTE, section(*refs(PULL))], False),
+        ("note", [SAID, BREAK, *refs(PULL, ISSUE, RUN, COMMIT)], [], False),
+        ("answer", [BREAK], [QUOTE, section(*refs(PULL, ISSUE, RUN, COMMIT))], False),
+        ("note", [SAID, BREAK, *refs({**PULL, "text": "Approved"})], [], False),
+        ("note", [SAID, BREAK, *refs({**ISSUE, "text": "PR #2"})], [], False),
+        ("note", [SAID, BREAK, *refs({**RUN, "text": "run 4"})], [], False),
+        ("note", [SAID, BREAK, *refs({**COMMIT, "text": f"commit {'a' * 40}"})], [], False),
+        ("note", [SAID, BREAK, *refs({**POST_REF, "text": "the post"})], [], False),
+        ("note", [SAID, BREAK, plain("Refs: ")], [], False),
+        ("note", [SAID, BREAK, plain("Refs:"), PULL], [], False),
+        ("note", [SAID, BREAK, plain("Refs: "), PULL, plain(", "), COMMIT], [], False),
+        ("note", [SAID, BREAK, *refs(PULL), plain(" · ")], [], False),
+        ("note", [SAID, BREAK, *refs(PULL), plain(" · "), plain("x")], [], False),
+        ("change", [SAID], [section(plain("Extra"))], False),
+        ("change", [SAID, BREAK], [QUOTE], False),
+        ("change", [SAID, *NOTE, BREAK], [QUOTE, section(*refs(PULL))], False),
+        ("hand", [*HAND, *QUESTION, BREAK], [QUOTE, section(*refs(PULL))], False),
     ],
 )
-def test_fake_ends_a_post_at_its_quote_but_for_a_notes_refs_line(
-    kind: str | None, after: list[dict[str, Any]], admitted: bool
+def test_fake_holds_a_post_to_a_shape_its_tool_builds_for_its_kind(
+    kind: str | None, first: list[dict[str, Any]], rest: list[dict[str, Any]], admitted: bool
 ) -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     raised, working = head(guard, "alice", "needs_person"), head(guard, "alice")
     at = raised if kind == "hand" else working
-    content = (
-        named({**POST, "blocks": post([*byline("alice"), SAID])})
-        if kind is None
-        else reply("alice", kind, at, *(["UALICE1"] if kind == "hand" else []), thread_ts=at)
-    )
-    lead = {"change": NOTE, "hand": QUESTION}.get(kind or "", [])
-    sections = content["blocks"][0]["elements"]
-    sections[0]["elements"] += [*lead, BREAK]
-    sections += [QUOTE, *after]
-    content["text"] += "".join(leaf["text"] for leaf in lead) + "\n&gt; why"
-    for part in after:
-        quoted = part["type"] == "rich_text_quote"
-        content["text"] += "\n" + ("&gt; " if quoted else "") + "".join(leaf["text"] for leaf in part["elements"])
+    sections = [section(*byline("alice", kind), *first), *rest]
+    content = named(POST) if kind is None else reply("alice", kind, at, thread_ts=at)
+    content |= {"blocks": [{"type": "rich_text", "elements": sections}], "text": said(sections)}
     if admitted:
         assert send(guard, "chat.postMessage", content)["ok"]
         return
     with pytest.raises(ConfinementViolation):
         send(guard, "chat.postMessage", content)
-    assert len(guard.violations) == 1 and "after its quote" in guard.violations[0]
+    assert len(guard.violations) == 1 and SHAPE_WHY in guard.violations[0]
+
+
+def test_fake_refuses_a_pointer_with_a_quote() -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    raised, other = head(guard, "alice", "needs_person"), head(guard, "bob")
+    hand = reply("alice", "hand", raised, "UALICE1", "UBOB1", thread_ts=raised, about_ts=other)
+    at = send(guard, "chat.postMessage", hand)["ts"]
+    backlink = f"{WORKSPACE}/archives/{CHANNEL}/p{at.replace('.', '')}?thread_ts={raised}&cid={CHANNEL}"
+    question = {"type": "link", "url": backlink, "text": "the question"}
+    sections = [section(*byline("alice", "pointer"), SAID, BREAK, question, BREAK), QUOTE]
+    pointer = reply("alice", "pointer", raised, thread_ts=other, about_ts=other)
+    pointer |= {"blocks": [{"type": "rich_text", "elements": sections}], "text": said(sections)}
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", pointer)
+    assert len(guard.violations) == 1 and SHAPE_WHY in guard.violations[0]
 
 
 def test_fake_refuses_a_reply_marked_for_another_kind_or_not_at_all() -> None:
