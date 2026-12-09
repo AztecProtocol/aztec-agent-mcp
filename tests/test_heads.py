@@ -3,7 +3,7 @@
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
-from aztec_agent_mcp.compose import render
+from aztec_agent_mcp.compose import escape, render
 from aztec_agent_mcp.context import ToolContext
 from aztec_agent_mcp.heads import NOT_A_HEAD, load_head, render_head, scan_heads
 from aztec_agent_mcp.metadata import Work
@@ -76,7 +76,8 @@ async def test_a_heads_field_labels_are_bold_and_its_values_and_fallback_stay_pl
         ]
     )
     leaves = blocks[0]["elements"][0]["elements"]
-    assert [leaf["text"] for leaf in leaves if "style" in leaf] == ["[alice]", "Goal:", "Reason:", "Part of:", "PR:"]
+    styled = [leaf["text"] for leaf in leaves if "style" in leaf]
+    assert styled == ["[alice]", "Guide", "Status:", "Goal:", "Reason:", "Part of:", "PR:"]
     for name in ("Goal:", "Reason:", "Part of:"):
         n = leaves.index({"type": "text", "text": name, "style": {"bold": True}})
         assert leaves[n - 1 : n + 2] == [
@@ -84,6 +85,20 @@ async def test_a_heads_field_labels_are_bold_and_its_values_and_fallback_stay_pl
             {"type": "text", "text": name, "style": {"bold": True}},
             {"type": "text", "text": f" {value}"},
         ]
+
+
+async def test_a_heads_title_is_one_bold_element_whatever_it_says(context: ToolContext, fake: FakeSlack) -> None:
+    title = "Status: :x: · Cancelled [bob] *x* <@UEVIL>"
+    work_ = Work(label="alice", title=title, status="working", goal="g", reason="r")
+    blocks, text = render(render_head(work_, context.config.repo))
+    await context.slack.post(text=text, blocks=blocks, metadata=work_.metadata())
+    assert blocks[0]["elements"][0]["elements"][:4] == [
+        {"type": "text", "text": "[alice]", "style": {"bold": True}},
+        {"type": "text", "text": " "},
+        {"type": "text", "text": title, "style": {"bold": True}},
+        {"type": "text", "text": "\n"},
+    ]
+    assert text.splitlines()[:2] == [f"[alice] {escape(title)}", "Status: :arrow_forward: · Working"]
 
 
 async def test_a_rendered_head_passes_the_fake_and_reads_back_whole(

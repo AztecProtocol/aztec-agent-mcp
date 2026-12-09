@@ -81,8 +81,9 @@ def field(name: str, value: str | Link) -> Line:
 def render_head(work: Work, repo: str) -> list[Line | Quote]:
     emoji, name = STATUS[work.status]
     body = [
-        line(*byline(work.label), f" {work.title}"),
-        line("Status: ", Emoji(emoji), f" · {name}"),
+        # The one caller text ever styled: the head's own title, which the fence holds to its metadata.
+        line(*byline(work.label), " ", Text(work.title, bold=True)),
+        line(Text("Status:", bold=True), " ", Emoji(emoji), f" · {name}"),
         field("Goal:", work.goal),
         field("Reason:", work.reason),
     ]

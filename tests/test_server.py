@@ -673,6 +673,15 @@ def plain(text: str) -> dict[str, Any]:
     return {"type": "text", "text": text}
 
 
+def drawn(elements: list[dict[str, Any]]) -> str:
+    """The fallback of one built section: each leaf as it reads."""
+    return "".join(leaf.get("text", f":{leaf.get('name')}:") for leaf in elements)
+
+
+TITLE = [plain(" "), bold("alice work")]
+STATUS = [BREAK, bold("Status:"), plain(" "), {"type": "emoji", "name": "arrow_forward"}, plain(" · Working")]
+
+
 @pytest.mark.parametrize(
     ("metadata", "rest"),
     [
@@ -689,15 +698,8 @@ def test_fake_bolds_only_a_heads_own_field_labels_each_starting_its_line(
     metadata: dict[str, Any], rest: list[dict[str, Any]]
 ) -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
-    elements = [*byline("alice"), plain(" Guide"), *rest]
-    content = named(
-        {
-            **POST,
-            "metadata": metadata,
-            "text": "".join(leaf["text"] for leaf in elements),
-            "blocks": post(elements),
-        }
-    )
+    elements = [*byline("alice"), *(TITLE + STATUS if metadata["event_type"] == "xcomms_work" else [SAID]), *rest]
+    content = named({**POST, "metadata": metadata, "text": drawn(elements), "blocks": post(elements)})
     with pytest.raises(ConfinementViolation):
         send(guard, "chat.postMessage", content)
     assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
@@ -720,20 +722,57 @@ def test_fake_bolds_exactly_the_fields_a_heads_metadata_holds(
     metadata: dict[str, Any], fields: list[dict[str, Any]], admitted: bool
 ) -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
-    elements = [*byline("alice"), plain(" alice work"), *fields]
-    content = named(
-        {
-            **POST,
-            "metadata": metadata,
-            "text": "".join(leaf["text"] for leaf in elements),
-            "blocks": post(elements),
-        }
-    )
+    elements = [*byline("alice"), *TITLE, *STATUS, *fields]
+    content = named({**POST, "metadata": metadata, "text": drawn(elements), "blocks": post(elements)})
     if admitted:
         assert send(guard, "chat.postMessage", content)["ok"]
         return
     with pytest.raises(ConfinementViolation):
         send(guard, "chat.postMessage", content)
+    assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
+
+
+@pytest.mark.parametrize(
+    ("metadata", "line", "status", "admitted"),
+    [
+        (work("alice"), TITLE, STATUS, True),
+        (work("alice"), [plain(" alice work")], STATUS, False),
+        (work("alice"), [plain(" "), bold("bob work")], STATUS, False),
+        (work("alice"), [bold(" alice work")], STATUS, False),
+        (work("alice"), [plain(" "), bold("alice"), plain(" work")], STATUS, False),
+        (work("alice"), [*TITLE, plain(" and more")], STATUS, False),
+        (work("alice"), TITLE, [BREAK, plain("Status: "), *STATUS[3:]], False),
+        (work("alice"), TITLE, [*STATUS[:4], bold(" · Working")], False),
+        (POST["metadata"], TITLE, [], False),
+    ],
+)
+def test_fake_bolds_a_heads_title_only_as_its_metadata_says_and_its_status_label(
+    metadata: dict[str, Any], line: list[dict[str, Any]], status: list[dict[str, Any]], admitted: bool
+) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    fields = HEAD_FIELDS if metadata["event_type"] == "xcomms_work" else []
+    elements = [*byline("alice"), *line, *status, *fields]
+    content = named({**POST, "metadata": metadata, "text": drawn(elements), "blocks": post(elements)})
+    if admitted:
+        assert send(guard, "chat.postMessage", content)["ok"]
+        return
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", content)
+    assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
+
+
+def test_fake_holds_an_edited_heads_title_to_the_new_metadata() -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    ts = head(guard, "alice")
+    for title, admitted in (("alice work", False), ("a new title", True)):
+        elements = [*byline("alice"), plain(" "), bold(title), *STATUS, *HEAD_FIELDS]
+        edit = {"channel": CHANNEL, "ts": ts, "text": drawn(elements), "parse": "none", "link_names": False}
+        edit |= {"blocks": post(elements), "metadata": work("alice", title="a new title")}
+        if admitted:
+            assert send(guard, "chat.update", edit)["ok"]
+            continue
+        with pytest.raises(ConfinementViolation):
+            send(guard, "chat.update", edit)
     assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
 
 
@@ -804,10 +843,12 @@ def test_fake_refuses_a_marker_anywhere_but_first_on_a_reply_of_its_kind(event: 
     content = {
         "caller": named(POST),
         "reply": reply("alice", "change", working, thread_ts=working),
-        "head": named({**POST, "metadata": work("alice"), "blocks": post([*byline("alice"), SAID, *HEAD_FIELDS])}),
+        "head": named(
+            {**POST, "metadata": work("alice"), "blocks": post([*byline("alice"), *TITLE, *STATUS, *HEAD_FIELDS])}
+        ),
     }[event]
     if event == "head":
-        content["text"] = "[alice] hi\nGoal: a goal\nReason: why"
+        content["text"] = drawn(content["blocks"][0]["elements"][0]["elements"])
     content["blocks"][0]["elements"][0]["elements"].append({"type": "emoji", "name": marker})
     content["text"] += f":{marker}:"
     with pytest.raises(ConfinementViolation):
