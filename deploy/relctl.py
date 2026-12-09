@@ -459,13 +459,13 @@ def sealed(release: Path) -> bool:
     return release.is_dir() and not release.is_symlink() and done.is_file() and release.stat().st_uid == OWNER[0]
 
 
-def deploy(env: Env, commit: str, payload: Path | None) -> str:
+def deploy(env: Env, commit: str, payload: Path | None, restart: bool = False) -> str:
     """Build `commit` unless it is sealed here, then switch to it. Redeploying the previous commit is the rollback."""
     snap, adopting = snapshot(env), legacy_serves(env)
     release = env.rel / "releases" / commit
     if adopting and snap.current not in (None, commit):
         raise Refused("refused", f"production is moving to {snap.current}: deploy it again, or run restore-legacy")
-    if not adopting and snap.current == commit and sealed(release) and snap.units == app_units(env):
+    if not (adopting or restart) and snap.current == commit and sealed(release) and snap.units == app_units(env):
         with contextlib.suppress(Refused):  # `current` names C, but another process may serve: switch again below
             verify(env, "local")
             verify(env, "public")
@@ -764,6 +764,7 @@ def main(argv: list[str] | None = None, root: Path = Path("/")) -> int:
     parser.add_argument("--lock-fd", type=int)
     parser.add_argument("--expect-kit")
     parser.add_argument("--expect-current")
+    parser.add_argument("--restart", action="store_true", help="deploy: switch even to the release that runs")
     args = parser.parse_args(argv)
     if args.action == "build":
         build(args.dest)
@@ -785,7 +786,7 @@ def main(argv: list[str] | None = None, root: Path = Path("/")) -> int:
         if args.action == "setup":
             out["result"] = setup(env, args.repo)
         elif args.action == "deploy":
-            out["result"] = deploy(env, args.commit, args.payload)
+            out["result"] = deploy(env, args.commit, args.payload, args.restart)
         elif args.action == "teardown":
             out["result"] = teardown(env)
         elif args.action == "restore-legacy":

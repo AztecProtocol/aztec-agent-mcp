@@ -235,7 +235,8 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
     commit, parts, kit = build(args.commit)
     if args.action != "setup":
         deploy = frame(head, parts["deploy"])
-        deploy += relctl(kit, "deploy", env, "--commit", commit, "--payload", '"$d/p.tgz"', *bound)
+        restart = ["--restart"] * args.restart  # the commit that runs, switched to again: restarted, commissioned
+        deploy += relctl(kit, "deploy", env, "--commit", commit, "--payload", '"$d/p.tgz"', *bound, *restart)
     if args.action == "deploy":
         if kit != state["kit"]:
             raise Refused(f"{env} runs kit {state['kit']}, {commit[:12]} carries kit {kit}: run setup first")
@@ -416,6 +417,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--script-sha", help="with --apply: the sha256 the dry-run printed")
     p.add_argument("--apply", action="store_true", help="send the script instead of printing it")
     p.add_argument("--no-owner", action="store_true", help="issue: a key no member owns")
+    p.add_argument("--restart", action="store_true", help="deploy: switch even to the release that runs")
     for flag in ("--commit", "--label", "--name", "--user-id"):
         p.add_argument(flag, help="build, size-probe, setup, deploy" if flag == "--commit" else "issue, own")
     args = p.parse_args(argv)

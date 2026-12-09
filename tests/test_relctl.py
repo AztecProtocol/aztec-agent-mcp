@@ -871,6 +871,21 @@ def test_production_s_token_is_replaced_once_legacy_neither_runs_nor_starts(host
     assert token.stat().st_ino != inode and "xoxb-" not in host.printed  # replaced whole, never printed
 
 
+def test_a_restart_switches_to_the_release_that_runs_once_its_token_passes(host: Host) -> None:
+    adopted(host)
+    restarts = [("systemctl", "restart", f"{PRODUCTION}.service")]
+    calls = len(host.calls)
+    assert ship(host, A, env="production")["result"] == "unchanged" and host.calls[calls:].count(restarts[0]) == 0
+    calls = len(host.calls)
+    result = ship(host, A, "--restart", env="production")
+    assert (result["result"], result["commit"], result["previous"]) == ("deployed", A, None)
+    assert [c for c in host.calls[calls:] if c in restarts] == restarts and host.served()
+    assert [check["name"] for check in result["checks"]] == ["verify-local", "verify-public"]
+    host.fail.add("slack")  # a token Slack refuses stops it before the service that works is touched
+    calls = len(host.calls)
+    assert ship(host, A, "--restart", env="production")["result"] == "refused" and restarts[0] not in host.calls[calls:]
+
+
 KEPT = {  # why a stored token does not replace the one there, as the check reads
     "unreadable": "TimeoutError",
     "refused": "slack: invalid_auth",
