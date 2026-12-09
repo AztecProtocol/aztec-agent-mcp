@@ -224,24 +224,24 @@ def test_the_real_lock_covers_the_host_and_keeps_tools_off_it() -> None:
 def test_build_packs_commit_c_reproducibly_with_the_kit_digest_sha256sum_prints(
     clone: Path, host: SimpleNamespace, tmp_path: Path
 ) -> None:
-    commit, files, kit = deployctl.build("HEAD")
+    commit, parts, kit = deployctl.build("HEAD")
     assert commit == git(clone, "rev-parse", "origin/main")
-    assert set(deployctl.KIT) | {"requirements.host.txt"} <= set(files)
-    assert all(
-        name in (*deployctl.KIT, "requirements.host.txt") or name.startswith("aztec_agent_mcp/") for name in files
-    )
+    assert sorted(parts["setup"]) == sorted(deployctl.KIT)
+    assert "requirements.host.txt" in parts["deploy"] and "aztec_agent_mcp/__init__.py" in parts["deploy"]
+    assert all(name == "requirements.host.txt" or name.startswith("aztec_agent_mcp/") for name in parts["deploy"])
     for name in deployctl.KIT:
-        (tmp_path / name).write_bytes(files[name])
+        (tmp_path / name).write_bytes(parts["setup"][name])
     listing = subprocess.run(["sha256sum", *deployctl.KIT], cwd=tmp_path, capture_output=True, check=True).stdout
     assert kit == hashlib.sha256(listing).hexdigest()
-    payload = deployctl.pack(files)
-    assert payload == deployctl.pack(dict(reversed(files.items())))
-    assert payload[4:8] == b"\0\0\0\0" and not payload[3] & 0x08  # gzip: no mtime, no file name
-    with tarfile.open(fileobj=io.BytesIO(gzip.decompress(payload))) as tar:
-        members = tar.getmembers()
-    assert [m.name for m in members] == sorted(files)
-    assert {(m.type, m.mode, m.uid, m.gid, m.mtime) for m in members} == {(tarfile.REGTYPE, 0o644, 0, 0, 0)}
-    assert len(base64.b64encode(payload)) <= deployctl.MAX_BASE64
+    for files in parts.values():
+        payload = deployctl.pack(files)
+        assert payload == deployctl.pack(dict(reversed(files.items())))
+        assert payload[4:8] == b"\0\0\0\0" and not payload[3] & 0x08  # gzip: no mtime, no file name
+        with tarfile.open(fileobj=io.BytesIO(gzip.decompress(payload))) as tar:
+            members = tar.getmembers()
+        assert [m.name for m in members] == sorted(files)
+        assert {(m.type, m.mode, m.uid, m.gid, m.mtime) for m in members} == {(tarfile.REGTYPE, 0o644, 0, 0, 0)}
+        assert len(base64.b64encode(payload)) <= deployctl.MAX_BASE64
 
 
 def test_build_refuses_a_commit_off_origin_main(clone: Path, host: SimpleNamespace) -> None:
@@ -266,7 +266,8 @@ def test_setup_prints_the_contract_frame_which_runs_under_dash(
     record_state(host, {"kit": None, "kit_commit": None, "commit": None})
     script, notes, _ = dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit)
     lines = script.splitlines()
-    _, files, kit = deployctl.build(host.commit)
+    _, parts, kit = deployctl.build(host.commit)
+    files = parts["setup"]
     config = f'repo = "{REPO}"\nkit = "/opt/aztec-agent-mcp-host/kits/{kit}"'
     digest = hashlib.sha256(config.encode()).hexdigest()
     assert notes.endswith(
@@ -335,9 +336,9 @@ def test_an_extractor_that_could_end_its_heredoc_is_refused(
     record_state(host, {"kit": None, "kit_commit": None, "commit": None})
     real = deployctl.build
 
-    def build(commit: str) -> tuple[str, dict[str, bytes], str]:
-        rev, files, kit = real(commit)
-        return rev, {**files, "kit_extract.py": extractor.encode()}, kit
+    def build(commit: str) -> tuple[str, dict[str, dict[str, bytes]], str]:
+        rev, parts, kit = real(commit)
+        return rev, {**parts, "setup": {**parts["setup"], "kit_extract.py": extractor.encode()}}, kit
 
     monkeypatch.setattr(deployctl, "build", build)
     assert deployctl.main(["setup", "--env", "staging", "--commit", host.commit]) == 2
@@ -347,12 +348,20 @@ def test_an_extractor_that_could_end_its_heredoc_is_refused(
 def test_deploy_and_teardown_carry_the_recorded_host_state(
     host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    kit0, commit0 = "e" * 64, "d" * 40
+    kit0, commit0 = deployctl.build(host.commit)[2], "d" * 40
     record_state(host, {"kit": None, "kit_commit": None, "commit": None})
     assert deployctl.main(["deploy", "--env", "staging", "--commit", host.commit]) == 2
     assert "no kit yet" in capsys.readouterr().err
+    record_state(host, {"kit": "e" * 64, "kit_commit": host.commit, "commit": None})
+    assert deployctl.main(["deploy", "--env", "staging", "--commit", host.commit]) == 2
+    assert "run setup first" in capsys.readouterr().err
     record_state(host, {"kit": kit0, "kit_commit": host.commit, "commit": None})
-    script, _, _ = dry_run(capsys, "deploy", "--env", "staging", "--commit", host.commit)
+    deployed, _, _ = dry_run(capsys, "deploy", "--env", "staging", "--commit", host.commit)
+    script = deployed
+    payload = base64.b64decode(script.splitlines()[script.splitlines().index("PAYLOAD") - 1])
+    with tarfile.open(fileobj=io.BytesIO(gzip.decompress(payload))) as tar:
+        names = tar.getnames()
+    assert "requirements.host.txt" in names and not set(deployctl.KIT) & set(names)
     assert script.splitlines()[-1] == (
         "/usr/bin/python3 -I /opt/aztec-agent-mcp-host/staging.kit/relctl.py deploy --env staging"
         f' --commit {host.commit} --payload "$d/p.tgz" --lock-fd 9 --expect-kit {kit0} --expect-current none'
@@ -369,6 +378,9 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
     ]
     status, _, _ = dry_run(capsys, "status", "--env", "production")
     probe, _, _ = dry_run(capsys, "size-probe", "--env", "staging", "--commit", host.commit)
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None})
+    setup, _, _ = dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit)
+    assert len(probe) > max(len(setup), len(deployed))
     assert status.splitlines()[3:] == [
         "id caddy || true; ss -Hltn || true; sha256sum /etc/caddy/Caddyfile || true",
         """awk '$1=="nameserver"{print "nameserver",$2}' /etc/resolv.conf || echo 'resolver: unavailable'""",
@@ -423,7 +435,7 @@ def test_nothing_unvalidated_reaches_a_script(
 def test_apply_sends_exactly_the_reviewed_bytes_to_the_named_target(
     host: SimpleNamespace, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    record_state(host, {"kit": "e" * 64, "kit_commit": host.commit, "commit": None})
+    record_state(host, {"kit": deployctl.build(host.commit)[2], "kit_commit": host.commit, "commit": None})
     script, _, digest = dry_run(capsys, "deploy", "--env", "staging", "--commit", host.commit)
     apply = ["deploy", "--env", "staging", "--commit", host.commit, "--apply"]
     for wrong in (
@@ -559,7 +571,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 350
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 360
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 

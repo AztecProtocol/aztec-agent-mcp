@@ -101,8 +101,8 @@ def load_local(path: Path) -> dict[str, Any]:
     return cfg
 
 
-def build(commit: str) -> tuple[str, dict[str, bytes], str]:
-    """Commit C, its payload files read only through git, and K: the sha256 of what `sha256sum <the kit>` prints."""
+def build(commit: str) -> tuple[str, dict[str, dict[str, bytes]], str]:
+    """C; setup's payload (the kit) and deploy's (the release), read through git; K: sha256 of `sha256sum <kit>`."""
     run("git", "fetch", "--quiet", "origin")
     rev = run("git", "rev-parse", "--verify", "--end-of-options", f"{commit}^{{commit}}").decode().strip()
     if not STATE["commit"].fullmatch(rev):
@@ -124,7 +124,8 @@ def build(commit: str) -> tuple[str, dict[str, bytes], str]:
     if missing := [name for name in KIT if name not in files]:
         raise Refused(f"commit {rev[:12]} lacks deploy/{', deploy/'.join(missing)}")
     files["requirements.host.txt"] = host_requirements(requirements, lock).encode()
-    return rev, files, sha("".join(f"{sha(files[name])}  {name}\n" for name in KIT).encode())
+    kit_files = {name: files.pop(name) for name in KIT}
+    return rev, {"setup": kit_files, "deploy": files}, sha("".join(f"{sha(kit_files[n])}  {n}\n" for n in KIT).encode())
 
 
 def host_requirements(export: str, lock: dict[str, Any]) -> str:
@@ -170,6 +171,16 @@ def relctl(where: str, action: str, env: str, *args: str) -> str:
     return " ".join([f"/usr/bin/python3 -I {OPT}/{where}/relctl.py", action, "--env", env, *args])
 
 
+def frame(head: list[str], files: dict[str, bytes]) -> list[str]:
+    """Lines that hold the host lock on fd 9 and leave `files` packed, verified, at $d/p.tgz with umask 022."""
+    if len(encoded := base64.b64encode(payload := pack(files)).decode()) > MAX_BASE64:
+        raise Refused(f"the payload is {len(encoded)} base64 characters, over the {MAX_BASE64} cap")
+    framed = [*head, "umask 077", "install -d -m 0700 /var/lib/aztec-agent-mcp-host/incoming", *LOCK]
+    framed += ["d=$(mktemp -d /var/lib/aztec-agent-mcp-host/incoming/run.XXXXXX)", """trap 'rm -rf "$d"' EXIT"""]
+    framed += ["""base64 -d > "$d/p.tgz" <<'PAYLOAD'""", encoded, "PAYLOAD"]
+    return [*framed, f"""printf '%s  %s\\n' '{sha(payload)}' "$d/p.tgz" | sha256sum -c --quiet""", "umask 022"]
+
+
 def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], str]:
     """The lines of the script for one host action, and the notes reviewers read beside it."""
     env = args.env
@@ -187,32 +198,29 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
         raise Refused(f"{env} has no kit yet: run setup --env {env} first")
     if args.action == "teardown":
         return [*head, "umask 077", *LOCK, "umask 022", relctl("staging.kit", "teardown", env, *expect)], ""
-    commit, files, kit = build(args.commit)
-    if len(encoded := base64.b64encode(payload := pack(files)).decode()) > MAX_BASE64:
-        raise Refused(f"the payload is {len(encoded)} base64 characters, over the {MAX_BASE64} cap")
-    framed = [*head, "umask 077", "install -d -m 0700 /var/lib/aztec-agent-mcp-host/incoming", *LOCK]
-    framed += ["d=$(mktemp -d /var/lib/aztec-agent-mcp-host/incoming/run.XXXXXX)", """trap 'rm -rf "$d"' EXIT"""]
-    framed += ["""base64 -d > "$d/p.tgz" <<'PAYLOAD'""", encoded, "PAYLOAD"]
-    framed += [f"""printf '%s  %s\\n' '{sha(payload)}' "$d/p.tgz" | sha256sum -c --quiet""", "umask 022"]
+    commit, parts, kit = build(args.commit)
+    if args.action != "setup":
+        bound = [*expect, "--expect-current", state["commit"] or "none"]
+        deploy = frame(head, parts["deploy"])
+        deploy.append(relctl(f"{env}.kit", "deploy", env, "--commit", commit, "--payload", '"$d/p.tgz"', *bound))
     if args.action == "deploy":
-        expect += ["--expect-current", state["commit"] or "none"]
+        if kit != state["kit"]:
+            raise Refused(f"{env} runs kit {state['kit']}, {commit[:12]} carries kit {kit}: run setup first")
         since = [f"{state['commit']}..{commit}"] if state["commit"] else ["-1", commit]
-        notes = "commits since the running one:\n" + run("git", "log", "--oneline", *since).decode()
-        notes += f"kit drift: {env} runs {state['kit']}, this commit carries {kit}\n" if kit != state["kit"] else ""
-        deploy = relctl(f"{env}.kit", "deploy", env, "--commit", commit, "--payload", '"$d/p.tgz"', *expect)
-        return [*framed, deploy], notes
-    extractor = files["kit_extract.py"].decode()
+        return deploy, "commits since the running one:\n" + run("git", "log", "--oneline", *since).decode()
+    extractor = parts["setup"]["kit_extract.py"].decode()
     if "\0" in extractor or "EXTRACT" in extractor.split("\n") or not extractor.endswith("\n"):
         raise Refused("deploy/kit_extract.py must end with a newline and hold no NUL byte or line reading EXTRACT")
     if (repo := cfg["repo"].get(env, f"{'a' * 39}/{'a' * 100}" if args.action == "size-probe" else None)) is None:
         raise Refused(f"local.toml has no [repo] {env}")
-    setup = [f"""/usr/bin/python3 -I - "$d/p.tgz" {kit} {commit} <<'EXTRACT'""", extractor + "EXTRACT"]
+    setup = frame(head, parts["setup"])
+    setup += [f"""/usr/bin/python3 -I - "$d/p.tgz" {kit} {commit} <<'EXTRACT'""", extractor + "EXTRACT"]
     setup.append(relctl(f"kits/{kit}", "setup", env, *expect, "--repo", repo))
     if args.action == "setup":
         diff = run("git", "diff", state["kit_commit"] or EMPTY_TREE, commit, "--", *(f"deploy/{k}" for k in KIT))
         notes = f"kit {kit}; root code changed since the installed kit:\n{diff.decode()}files setup installs:\n"
-        return [*framed, *setup], notes + installs(files["relctl.py"], repo, kit)
-    largest = len("\n".join([*framed, *setup])) + 1
+        return setup, notes + installs(parts["setup"]["relctl.py"], repo, kit)
+    largest = max(len("\n".join(setup)), len("\n".join(deploy))) + 1
     return [*head, ": <<'PAYLOAD'", "A" * largest, "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""], ""
 
 
@@ -237,8 +245,8 @@ def connect(cfg: dict[str, Any]) -> Any:
 def send(cfg: dict[str, Any], env: str, action: str, script: str) -> int:
     ssm, limit = connect(cfg), "30" if action in ("status", "size-probe") else "900"
     parameters = {"commands": [script], "executionTimeout": [limit]}
-    sent = ssm.send_command(InstanceIds=[cfg["instance"]], DocumentName="AWS-RunShellScript", Parameters=parameters)
-    command = sent["Command"]["CommandId"]
+    command = ssm.send_command(InstanceIds=[cfg["instance"]], DocumentName="AWS-RunShellScript", Parameters=parameters)
+    command = command["Command"]["CommandId"]
     record = {"command": command, "instance": cfg["instance"], "env": env, "action": action}
     (CACHE / "last-command.json").write_text(json.dumps({**record, "script": sha(script.encode())}) + "\n")
     deadline, invocation = time.monotonic() + 20 * 60, {"Status": "Pending"}
@@ -317,11 +325,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.commit is None and args.action in ("build", "size-probe", "setup", "deploy"):
             raise Refused(f"{args.action} needs --commit")
         if args.action == "build":
-            commit, files, kit = build(args.commit)
-            size = len(base64.b64encode(payload := pack(files)))
-            print(f"commit {commit} kit {kit}\npayload {sha(payload)} {len(payload)} bytes, base64 {size}/{MAX_BASE64}")
-            print("".join(f"  {sha(files[name])}  {len(files[name]):>7}  {name}\n" for name in sorted(files)), end="")
-            return 0 if size <= MAX_BASE64 else 1
+            commit, parts, kit = build(args.commit)
+            sizes = {action: len(base64.b64encode(pack(files))) for action, files in parts.items()}
+            print(f"commit {commit} kit {kit}\nbase64 characters per payload, cap {MAX_BASE64}: {sizes}")
+            listing = [f"  {sha(d)}  {len(d):>7}  {a}: {n}" for a, p in parts.items() for n, d in sorted(p.items())]
+            print("\n".join(listing))
+            return 0 if max(sizes.values()) <= MAX_BASE64 else 1
         if args.env is None:
             raise Refused(f"{args.action} needs --env")
         if args.env == "production" and args.action in ("setup", "deploy", "teardown"):
@@ -329,8 +338,8 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_local(ROOT / "deploy" / "local.toml")
         if args.action == "issue":
             return issue(cfg, args)
-        parts, notes = render(cfg, args)
-        digest = sha((script := "\n".join(parts) + "\n").encode())
+        body, notes = render(cfg, args)
+        digest = sha((script := "\n".join(body) + "\n").encode())
         if not args.apply:
             print(f"{script}---\n{notes}script sha256 {digest}")
             return 0
