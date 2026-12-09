@@ -42,8 +42,8 @@ DROPIN = "[Service]\nOOMScoreAdjust=-500\n"
 INTERPRETER = "/usr/bin/python3.12"
 OWNER = (0, 0)
 BUILDS = ("systemctl", "list-units", "--state=active,activating,deactivating", "--no-legend", "amcp-build-*")
-PRIVATE = "10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 fc00::/7 fe80::/10"
-STAGING_LIMITS = f"""IPAddressDeny=localhost {PRIVATE}
+DENIED = "127.0.0.0/8 ::1/128 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 fc00::/7 fe80::/10"
+STAGING_LIMITS = f"""IPAddressDeny={DENIED}
 IPAddressAllow=127.0.0.53
 InaccessiblePaths=-/etc/aztec-agent-mcp -/srv/aztec-agent-mcp -/opt/aztec-agent-mcp -/run/aztec-agent-mcp
 InaccessiblePaths=-/var/lib/caddy -/var/lib/aztec-agent-mcp-host -/opt/aztec-agent-mcp-host
@@ -404,7 +404,7 @@ def build_release(env: Env, commit: str, payload: Path) -> None:
         "ProtectProc=invisible",
         f"InaccessiblePaths=-{env.cfg} -{p.cfg} -{p.rel} -/opt/aztec-agent-mcp",
         "InaccessiblePaths=-/var/lib/caddy -/var/lib/aztec-agent-mcp-host",
-        f"IPAddressDeny=localhost {PRIVATE}",
+        f"IPAddressDeny={DENIED}",
         "IPAddressAllow=127.0.0.53",
         "MemoryHigh=256M",
         "MemoryMax=300M",

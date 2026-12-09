@@ -11,6 +11,7 @@ import gzip
 import hashlib
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 import stat
@@ -399,6 +400,19 @@ def test_the_build_refuses_what_a_release_could_plant(host: Host, planted: Any, 
     result = ship(host, A, planted=(planted,))
     assert (result["result"], result["commit"]) == ("failed", None) and reason in result["reason"]
     assert list((host.staging.rel / "releases").iterdir()) == [] and not host.running
+
+
+def test_every_address_rule_is_literal_prefixes_which_systemd_run_requires(host: Host) -> None:
+    """systemd-run takes a symbolic name (localhost, any, link-local, multicast) only as a rule's whole value."""
+    setup(host)
+    assert ship(host, A)["result"] == "deployed"
+    rules = [arg for argv in host.calls if argv[0] == "systemd-run" for arg in argv if arg.startswith("IPAddress")]
+    texts = relctl.rendered(host.staging, REPO, relctl.KIT).values()
+    units = [line for text in texts for line in text.splitlines() if line.startswith("IPAddress")]
+    assert rules and units
+    for rule in rules + units:
+        for word in rule.partition("=")[2].split():
+            ipaddress.ip_network(word)  # a name raises ValueError
 
 
 @pytest.mark.parametrize(
