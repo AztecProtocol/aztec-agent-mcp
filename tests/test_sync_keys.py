@@ -144,6 +144,13 @@ def test_a_label_s_first_owner_never_inherits_a_digest_issued_before_it(
     assert host.files() == {"owners/agent-b.json": owner_file("Owner", "UOWNER")}
 
 
+def test_an_owner_given_later_keeps_the_label_s_key(host: Host, capsys: pytest.CaptureFixture[str]) -> None:
+    assert host.refresh(StubSSM(keys=[{"alpha": key("alpha")}])) == 0
+    assert host.refresh(StubSSM(keys=[{"alpha": key("alpha")}], owners=[{"alpha": owner("Alpha", "UALPHA")}])) == 0
+    assert host.files() == {"keys/alpha": digest("alpha"), "owners/alpha.json": owner_file("Alpha", "UALPHA")}
+    assert capsys.readouterr().err == ""
+
+
 def test_a_label_never_changes_hands(host: Host, capsys: pytest.CaptureFixture[str]) -> None:
     (host.keys / "alpha").write_text(digest("alpha"))
     kept = {"alpha.json": owner_file("Alpha", "UALPHA"), "retired.json": owner_file("Retired", "URETIRED")}
