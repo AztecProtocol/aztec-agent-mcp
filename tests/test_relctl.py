@@ -409,6 +409,9 @@ def test_production_adopts_releases_beside_legacy_and_can_return_to_it(host: Hos
         "inactive/disabled",
     )
     assert host.act("deploy", "--env", "production", "--commit", A)["result"] == "unchanged"
+    unit = (host.production.units / f"{PRODUCTION}.service").read_text()
+    assert f"Requires={PRODUCTION}.socket\nAfter={PRODUCTION}.socket network-online.target\n" in unit
+    assert f"LoadCredential=slack-bot-token:{host.production.cfg}/slack-bot-token\n" in unit
     for _ in range(2):  # the second finds `current` already gone and converges all the same
         assert host.act("restore-legacy", "--env", "production")["result"] == "ok"
         status = host.act("status", "--env", "production", lock=False)
@@ -420,6 +423,17 @@ def test_production_adopts_releases_beside_legacy_and_can_return_to_it(host: Hos
         )
     assert (host.production.rel / "releases" / A / ".complete").is_file()
     assert host.act("deploy", "--env", "production", "--commit", A)["result"] == "deployed"  # the kept release, again
+
+
+def test_restore_legacy_waits_for_the_host_lock_and_the_reviewed_release(host: Host) -> None:
+    host.seed_legacy()
+    setup(host, "production")
+    ship(host, A, env="production")
+    with open(host.root / "run/aztec-agent-mcp-host.lock") as held:
+        relctl.fcntl.flock(held, relctl.fcntl.LOCK_EX)
+        assert host.act("restore-legacy", "--env", "production", lock=False)["result"] == "busy"
+    assert host.act("restore-legacy", "--env", "production", "--expect-current", B)["result"] == "stale"
+    assert host.act("status", "--env", "production", lock=False)["mode"] == "release"
 
 
 @pytest.mark.parametrize("action", ["setup", "deploy", "restore-legacy"])
