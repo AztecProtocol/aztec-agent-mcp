@@ -8,6 +8,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from http.client import HTTPMessage
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -95,7 +96,7 @@ class World:
     parameters: list[dict[str, str]]
     error: Exception | None = None
     ss: str = SS
-    scopes: str = SCOPES
+    scopes: str | list[str] = SCOPES  # a list sends one header field per item
     history: dict[str, Any] = field(default_factory=lambda: {"ok": False, "error": "not_in_channel"})
     ssm_calls: list[dict[str, Any]] = field(default_factory=list)
     output: str = ""
@@ -129,7 +130,10 @@ class World:
     def urlopen(self, request: Request, timeout: float) -> SimpleNamespace:
         assert request.get_header("Authorization") == "Bearer " + TOKEN
         if request.full_url == "https://slack.com/api/auth.test":
-            return SimpleNamespace(status=200, headers={"x-oauth-scopes": self.scopes}, read=lambda _: b"{}")
+            granted = HTTPMessage()
+            for value in [self.scopes] if isinstance(self.scopes, str) else self.scopes:
+                granted["x-oauth-scopes"] = value
+            return SimpleNamespace(status=200, headers=granted, read=lambda _: b"{}")
         assert request.full_url == "https://slack.com/api/conversations.history?channel=C0CQ5LPDJ5V&limit=1"
         return SimpleNamespace(status=200, headers={}, read=lambda _: json.dumps(self.history).encode())
 
@@ -182,10 +186,11 @@ def commission(world: World, capsys: pytest.CaptureFixture[str], *argv: str) -> 
         ("chat:write,channels:history", "off"),
         ("channels:history, chat:write", "off"),
         ("chat:write.customize,channels:history,chat:write", "on"),
+        (["channels:history", "chat:write,\tchat:write.customize"], "on"),
     ],
 )
 def test_a_healthy_staging_release_passes_every_local_check(
-    world: World, capsys: pytest.CaptureFixture[str], scopes: str, names: str
+    world: World, capsys: pytest.CaptureFixture[str], scopes: str | list[str], names: str
 ) -> None:
     world.scopes = scopes
     for env in ("aztec-agent-mcp", "aztec-agent-mcp-staging"):  # a mirror's temporary file is never a digest
@@ -232,6 +237,10 @@ def repoint(world: World) -> None:
         pytest.param(
             lambda w: setattr(w, "scopes", SCOPES + ",chat:write.customized"), "token", "1 unexpected", id="near-miss"
         ),
+        pytest.param(
+            lambda w: setattr(w, "scopes", SCOPES + ",\u00a0chat:write.customize"), "token", "1 unexpected", id="nbsp"
+        ),
+        pytest.param(lambda w: setattr(w, "scopes", [SCOPES, "reactions:read"]), "token", "1 unexpected", id="field-2"),
         pytest.param(lambda w: setattr(w, "history", {"ok": True}), "token", "answered ok", id="production-readable"),
         pytest.param(lambda w: setattr(w, "ss", SS.replace("pid=1,", "pid=2,", 1)), "ready", "PID 1", id="holders"),
         pytest.param(repoint, "ready", "does not run fedcba", id="current-moved-without-a-restart"),

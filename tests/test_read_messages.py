@@ -52,8 +52,8 @@ async def test_each_post_is_named_after_its_own_label_and_reads_as_this_apps(ser
     for label, ts in zip(LABELS, (post["ts"] for post in sent), strict=True):
         stored = fake.messages[ts]
         assert stored["bot_id"] == BOT_ID
-        assert (stored.get("subtype"), stored.get("username")) == (
-            ("bot_message", f"{label} · agent") if named else (None, None)
+        assert (stored.get("subtype"), stored.get("username"), stored.get("user")) == (
+            ("bot_message", f"{label} · agent", None) if named else (None, None, BOT_USER)
         )
         read = (await server.call("carol", "read_messages", thread_ts=ts))["messages"][0]
         assert read["from"]["kind"] == "agent"

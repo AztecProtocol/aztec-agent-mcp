@@ -285,16 +285,23 @@ WORKSPACE_URL = "https://example.slack.com/"
         ("channels:history,chat:write", False),
         ("chat:write.customized,chat:write.customize.extra,xchat:write.customize", False),
         ("chat:write chat:write.customize", False),
+        ("chat:write,\tchat:write.customize\t", True),
+        (("channels:history", "chat:write,chat:write.customize"), True),
+        ("chat:write,\u00a0chat:write.customize".encode("latin-1"), False),
+        ("chat:write,\u2003chat:write.customize".encode(), False),
         ("", False),
         (None, False),
     ],
 )
 async def test_names_are_on_only_when_the_token_lists_the_scope_exactly(
-    anyio_backend: str, header: str | None, named: bool
+    anyio_backend: str, header: str | bytes | tuple[str, ...] | None, named: bool
 ) -> None:
+    values = [] if header is None else [header] if isinstance(header, str | bytes) else list(header)
+    fields = [(b"x-oauth-scopes", value if isinstance(value, bytes) else value.encode()) for value in values]
+
     def answer(request: httpx.Request) -> httpx.Response:
         body = {"ok": True, "bot_id": "BTEST", "user_id": "UTEST", "url": WORKSPACE_URL}
-        return httpx.Response(200, json=body, headers={} if header is None else {"x-oauth-scopes": header})
+        return httpx.Response(200, json=body, headers=fields)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as upstream:
         assert (await identify(TOKEN, upstream)).named is named

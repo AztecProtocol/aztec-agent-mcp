@@ -127,7 +127,7 @@ def checks(args: argparse.Namespace, host: Host) -> Iterator[str]:
         channel, token = args.production_channel, (cfg / "slack-bot-token").read_text().strip()
         bearer = {"Authorization": "Bearer " + token}
         granted = host.urlopen(Request("https://slack.com/api/auth.test", headers=bearer), timeout=20).headers
-        scopes = sorted({scope.strip() for scope in granted.get("x-oauth-scopes", "").split(",")})
+        scopes = sorted({s.strip(" \t") for s in ",".join(granted.get_all("x-oauth-scopes", [])).split(",")})
         shown = f"{sorted(set(scopes) & ALLOWED)} and {len(set(scopes) - ALLOWED)} unexpected"
         naming = "on" if "chat:write.customize" in scopes else "off"
         need(REQUIRED <= set(scopes) <= ALLOWED, f"token scopes {shown}")  # all of REQUIRED, nothing outside ALLOWED

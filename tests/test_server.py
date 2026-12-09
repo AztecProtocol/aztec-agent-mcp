@@ -543,6 +543,15 @@ def test_fake_refuses_requests_outside_the_policy(
     assert guard.calls == []
 
 
+def test_fake_reports_its_scopes_on_auth_test_and_keeps_a_planted_fault() -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, seed=1, scopes=frozenset({"chat:write"}))
+    guard.fail_next("auth.test", warning="superfluous_charset")
+    with httpx.Client(transport=guard.transport) as client:
+        answer = client.get(f"{API}auth.test", headers={"Authorization": f"Bearer {TOKEN}"})
+    assert answer.headers.get_list("x-oauth-scopes") == ["chat:write"]
+    assert answer.json()["ok"] is True and answer.json()["warning"] == "superfluous_charset"
+
+
 def test_fake_refuses_a_named_post_from_a_token_without_the_scope() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, seed=1, owners=OWNER_IDS, scopes=frozenset({"chat:write"}))
     headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": JSON}

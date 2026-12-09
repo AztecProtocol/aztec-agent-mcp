@@ -34,8 +34,9 @@ out; replies starts with the parent, which counts toward `limit` and is dropped 
 reply's ts reads its whole thread; posting to an unknown `thread_ts` fails with `thread_not_found`, and posting to a
 reply's ts joins that reply's thread; metadata comes back exactly as sent, and a write answered with a metadata
 warning is stored without it; cursors are opaque offsets. A post that names its sender reads back with
-`subtype: bot_message`, `username` and `icons: {"emoji": ...}` beside `bot_id`, as chat.postMessage's example shows
-the first two, and an edit keeps that name and icon. Without `chat:write.customize`, Slack is reported to accept the
+`subtype: bot_message`, `username` and `icons: {"emoji": ...}` beside `bot_id`, and without `user`: chat.postMessage's
+example shows the subtype, the username and no user, and is the only shape the docs give; the icons shape, and that
+an edit keeps the name and icon, are guesses. Without `chat:write.customize`, Slack is reported to accept the
 two fields and ignore them, without an error, and the fake stores such a post unnamed; the fence refuses sending
 them at all from a token without the scope, and requires them on every post from a token with it.
 """
@@ -354,8 +355,6 @@ class FakeSlack:
             body = self._handlers[method](params)
         except _Rejected as rejected:
             body = {"ok": False, "error": rejected.error}
-        if method == "auth.test":
-            return httpx.Response(200, json=body, headers={"x-oauth-scopes": ",".join(sorted(self.scopes))})
         if fault is not None and fault.cursorless:
             body.update(has_more=True, response_metadata={"next_cursor": ""})
         elif fault is not None and fault.warning is not None:
@@ -363,7 +362,8 @@ class FakeSlack:
             if body["ok"] and method in ("chat.postMessage", "chat.update") and "metadata" in fault.warning:
                 self.messages[body["ts"]].pop("metadata", None)
                 body["message"].pop("metadata", None)
-        return httpx.Response(200, json=body)
+        granted = {"x-oauth-scopes": ",".join(sorted(self.scopes))} if method == "auth.test" else {}
+        return httpx.Response(200, json=body, headers=granted)
 
     def violation(self, why: str) -> NoReturn:
         self.violations.append(why)
@@ -725,7 +725,7 @@ class FakeSlack:
             }
         message = self.add(
             params["text"],
-            user=BOT_USER,
+            user=None if sender else BOT_USER,
             thread_ts=thread_ts,
             bot_id=BOT_ID,
             app_id=APP_ID,

@@ -90,7 +90,7 @@ async def identify(token: str, client: httpx.AsyncClient) -> Identity:
     if not isinstance(url, str) or not WORKSPACE.fullmatch(url):
         raise ValueError("auth.test returned an unexpected workspace address")
     # No header, or one without the scope, means unnamed posts; a scope removed later is seen only at a restart.
-    scopes = {scope.strip() for scope in headers.get("x-oauth-scopes", "").split(",")}
+    scopes = {scope.strip(" \t") for scope in headers.get("x-oauth-scopes", "").split(",")}
     return Identity(bot_id, user_id, url.rstrip("/"), CUSTOMIZE in scopes)
 
 
