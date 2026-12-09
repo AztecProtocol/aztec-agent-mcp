@@ -298,16 +298,17 @@ def reply(label: str, kind: str, work_ts: str, *mentioned: str, **thread: str) -
 
 
 def plant(guard: FakeSlack) -> dict[str, str]:
-    raised = head(guard, "alice", "needs_person")
-    return {
-        "raised": raised,
-        "working": head(guard, "alice"),
-        "bob": head(guard, "bob"),
-        "closed": head(guard, "bob", "merged"),
-        "carol": head(guard, "carol", "needs_person"),
-        "reply": ours(guard, update("alice", "change", raised), thread_ts=raised),
-        "person": str(guard.add("hi")["ts"]),
-    }
+    """Heads of every kind, and alice's hand about bob's head already raised."""
+    at = {"raised": head(guard, "alice", "needs_person"), "working": head(guard, "alice"), "bob": head(guard, "bob")}
+    at["closed"] = head(guard, "bob", "merged")
+    at["carol"] = head(guard, "carol", "needs_person")
+    at["partial"] = ours(
+        guard, {"event_type": "xcomms_work", "event_payload": {"v": 1, "label": "bob", "status": "working"}}
+    )
+    at["reply"] = ours(guard, update("alice", "change", at["raised"]), thread_ts=at["raised"])
+    ours(guard, update("alice", "hand", at["raised"], about_ts=at["bob"]), thread_ts=at["raised"])
+    at["person"] = str(guard.add("hi")["ts"])
+    return at
 
 
 def send(guard: FakeSlack, method: str, content: dict[str, Any]) -> dict[str, Any]:
@@ -383,6 +384,12 @@ POST_URL = f"{API}chat.postMessage"
         ),
         ("POST", POST_URL, leaves({"type": "link", "url": PERMALINK, "text": "a\rb"}), JSON, "never builds"),
         ("POST", POST_URL, body(metadata=work("alice"), thread_ts=THREAD), JSON, "work as a reply"),
+        ("POST", POST_URL, leaves(TEXT, section="rich_text_quote"), JSON, "mark exactly the quoted lines"),
+        ("POST", POST_URL, body(text="&gt; hi"), JSON, "mark exactly the quoted lines"),
+        ("POST", POST_URL, body(text="hi\nthere"), JSON, "mark exactly the quoted lines"),
+        ("POST", POST_URL, body(blocks=[{"type": "rich_text", "elements": [42]}]), JSON, "never builds"),
+        ("POST", POST_URL, leaves({"type": "emoji", "name": ["x"]}), JSON, "never builds"),
+        ("POST", POST_URL, body(metadata={"event_type": [], "event_payload": {}}), JSON, "metadata is not"),
         ("POST", POST_URL, meta("xcomms_update"), JSON, "outside the thread"),
         ("POST", POST_URL, meta("xcomms_message", extra="x"), JSON, "malformed"),
         ("POST", POST_URL, meta("xcomms_message", "v"), JSON, "malformed"),
@@ -397,6 +404,7 @@ POST_URL = f"{API}chat.postMessage"
         ("POST", POST_URL, meta("xcomms_update", about_ts="1796746000.000002"), JSON, "malformed"),
         ("POST", POST_URL, meta("xcomms_update", kind="hand", about_ts=THREAD), JSON, "malformed"),
         ("POST", POST_URL, meta("xcomms_update", work_ts="1796746000"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_update", kind="hand", about_ts=""), JSON, "malformed"),
         ("POST", POST_URL, link("https://evil.example"), JSON, "links to"),
         ("POST", POST_URL, link(f"https://github.com/{REPO}/pull/1/../../x"), JSON, "links to"),
         ("POST", POST_URL, link(f"https://github.com/{REPO}/commit/abc"), JSON, "links to"),
@@ -438,9 +446,13 @@ def test_fake_refuses_requests_outside_the_policy(
         ("alice", "pointer", "raised", "raised", [], "bob", "outside the thread"),
         ("alice", "note", "person", "person", [], None, "not a head"),
         ("alice", "hand", "reply", "reply", ["UALICE1"], None, "not a head"),
-        ("alice", "hand", "bob", "bob", ["UALICE1"], None, "waiting for a person"),
+        ("alice", "hand", "bob", "bob", ["UALICE1"], None, "another label's head"),
+        ("alice", "change", "bob", "bob", [], None, "another label's head"),
+        ("alice", "note", "closed", "closed", [], None, "closed head"),
+        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "partial", "another label's open head"),
+        ("alice", "pointer", "raised", "carol", [], "carol", "beside no hand"),
         ("alice", "hand", "working", "working", ["UALICE1"], None, "waiting for a person"),
-        ("alice", "pointer", "working", "bob", [], "bob", "waiting for a person"),
+        ("alice", "pointer", "working", "bob", [], "bob", "beside no hand"),
         ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "closed", "another label's open head"),
         ("alice", "hand", "raised", "raised", ["UALICE1"], "working", "another label's open head"),
         ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "reply", "another label's open head"),
@@ -468,8 +480,7 @@ def test_fake_admits_updates_and_mentions_only_where_they_belong(
 
 def test_fake_admits_a_hand_about_another_head_with_its_links() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
-    at = plant(guard)
-    raised, other = at["raised"], at["bob"]
+    raised, other = head(guard, "alice", "needs_person"), head(guard, "bob")
     content = reply("alice", "hand", raised, "UALICE1", "UBOB1", thread_ts=raised, about_ts=other)
     content["blocks"][0]["elements"][0]["elements"] += [
         {"type": "emoji", "name": "raised_hand"},
@@ -477,8 +488,11 @@ def test_fake_admits_a_hand_about_another_head_with_its_links() -> None:
         {"type": "link", "url": f"https://github.com/{REPO}/commit/{'a' * 40}", "text": "a&amp;b"},
     ]
     assert send(guard, "chat.postMessage", content)["ok"]
+    # Bob's head may close between the hand and its pointer: the pointer still belongs beside the hand.
+    guard.messages[other]["metadata"]["event_payload"]["status"] = "merged"
     assert send(guard, "chat.postMessage", reply("alice", "pointer", raised, thread_ts=other, about_ts=other))["ok"]
-    assert send(guard, "chat.postMessage", reply("bob", "note", at["closed"], thread_ts=at["closed"]))["ok"]
+    assert send(guard, "chat.postMessage", reply("bob", "change", other, thread_ts=other))["ok"]
+    assert send(guard, "chat.postMessage", reply("bob", "note", raised, thread_ts=raised))["ok"]
     assert guard.violations == []
 
 
@@ -508,6 +522,9 @@ def test_fake_refuses_an_edit_that_unmakes_or_relabels_a_head(target: str, label
         ({"blocks": json.loads(leaves({"type": "user", "user_id": "UALICE1"}))["blocks"]}, "mentions"),
         ({"text": None}, "escaped string"),
         ({"text": "a\u2028b"}, "escaped string"),
+        ({"metadata": work("alice", goal="x" * 141)}, "malformed"),
+        ({"metadata": work("alice", branch="bad..name")}, "malformed"),
+        ({"metadata": work("alice", pr=2**53)}, "malformed"),
     ],
 )
 def test_fake_refuses_an_edit_that_is_not_a_whole_head(change: dict[str, Any], why: str) -> None:
@@ -535,8 +552,12 @@ def test_socket_guard_refuses_traffic_off_loopback() -> None:
         for lookup in (socket.gethostbyname, socket.gethostbyname_ex):
             with pytest.raises(ConfinementViolation):
                 lookup("slack.com")
+        with pytest.raises(ConfinementViolation):
+            socket.gethostbyaddr("192.0.2.1")
+        with pytest.raises(ConfinementViolation):
+            socket.getnameinfo(("192.0.2.1", 443), 0)
         with socket.create_connection(listener.getsockname()):
             pass
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
             udp.sendto(b"x", ("127.0.0.1", listener.getsockname()[1]))
-    assert len(guard.violations) == 6
+    assert len(guard.violations) == 8

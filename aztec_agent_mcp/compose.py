@@ -131,8 +131,8 @@ def render(body: list[Line | Quote]) -> tuple[list[dict[str, Any]], str]:
                 section.append({"type": "text", "text": "\n"})
             section.extend(_element(part) for part in parts)
             fallback.append("".join(_fallback(part) for part in parts))
-            if fallback[-1].startswith(QUOTED):
-                raise ValueError("a line must not start like a quoted one")
+            if fallback[-1].startswith(QUOTED) or "\n" in fallback[-1]:
+                raise ValueError("a line is one line, and must not start like a quoted one")
             continue
         if not item.text:
             raise ValueError("a quote needs text")

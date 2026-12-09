@@ -14,9 +14,8 @@ Label = Annotated[str, StringConstraints(pattern=f"^{LABEL.pattern}$")]
 Number = Annotated[int, Strict(), Field(gt=0, lt=2**53)]
 Sha = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
 
-# `git check-ref-format --branch` in printable ASCII, at most 200 characters; `@` alone is git's shorthand for the
-# current branch.
-REF = re.compile(r"(?![-/.])(?!HEAD$|@$)(?!.*(?:\.\.|//|/\.|@\{|\.lock/|[~^:?*\[\\]))[!-~]{1,200}(?<![./])(?<!\.lock)")
+# `git check-ref-format --branch`, at most 200 characters; `@` alone is git's shorthand for the current branch.
+REF = re.compile(r"(?![-/.])(?!HEAD$|@$)(?!.*(?:\.\.|//|/\.|@\{|\.lock/))[^\s~^:?*\[\\]{1,200}(?<![./])(?<!\.lock)")
 
 
 # These run before trimming, so a separator or control character at either end is refused, not silently dropped.
@@ -35,7 +34,7 @@ def _lines(value: object) -> object:
 
 
 def _ref(value: str) -> str:
-    if not REF.fullmatch(value):
+    if not (value.isprintable() and REF.fullmatch(value)):
         raise ValueError("must be a git branch name")
     return value
 

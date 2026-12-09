@@ -44,16 +44,14 @@ async def test_scanning_reads_the_window_and_says_whether_it_saw_all_of_it(
 ) -> None:
     ours(fake, work("dave"), ts=f"{EPOCH - 20 * DAY}.000000")
     older = head(fake, "alice")
+    fake.fail_next("conversations.history", cursorless=True)
+    assert not (await scan_heads(context, days=14, pages=5))[1]
     for n in range(210):
         fake.add(f"chatter {n}")
     newer = [head(fake, label) for label in ("bob", "carol")]
     heads, complete = await scan_heads(context, days=14, pages=5)
     assert [h.ts for h in heads] == [*newer[::-1], older] and complete
-    for faults, pages in ((0, 1), (1, 5)):
-        if faults:
-            fake.fail_next("conversations.history", cursorless=True)
-        _, complete = await scan_heads(context, days=14, pages=pages)
-        assert not complete
+    assert not (await scan_heads(context, days=14, pages=1))[1]
     fake.calls.clear()
     found, complete = await scan_heads(context, days=14, pages=5, stop=lambda h: h.work.label == "bob")
     assert [h.work.label for h in found] == ["carol", "bob"] and not complete and len(fake.calls) == 1
@@ -77,3 +75,7 @@ async def test_a_post_slack_saves_without_its_metadata_is_an_error(server: Serve
     assert "without its metadata" in await server.error("alice", "send_message", text="hi")
     post = (await server.call("bob", "read_messages"))["messages"][0]
     assert post["from"] == {"kind": "legacy", "bot_id": BOT_ID}
+    # Any other warning leaves the metadata where it is.
+    fake.fail_next("chat.postMessage", warning="missing_charset")
+    await server.call("alice", "send_message", text="hi")
+    assert (await server.call("bob", "read_messages"))["messages"][0]["from"]["kind"] == "agent"

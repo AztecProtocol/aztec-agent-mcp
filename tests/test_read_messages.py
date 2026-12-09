@@ -107,11 +107,13 @@ async def test_an_update_reads_as_one_only_in_the_thread_it_names(server: Server
         ours(fake, update("alice", "pointer", mine, about_ts=other), thread_ts=mine): False,
         ours(fake, update("alice", "hand", mine, about_ts=mine), thread_ts=mine): False,
     }
-    read = {}
     for thread in (mine, other):
         for post in (await server.call("carol", "read_messages", thread_ts=thread))["messages"][1:]:
-            read[post["ts"]] = post["from"]["kind"] == "agent" and "kind" in post
-    assert read == trusted
+            fields = [key in post for key in ("kind", "work_ts")]
+            assert (post["from"]["kind"], fields) == (
+                ("agent", [True, True]) if trusted.pop(post["ts"]) else ("legacy", [False, False])
+            )
+    assert trusted == {}
 
 
 async def test_heads_carry_their_work_and_replies_their_kind(server: Server, fake: FakeSlack) -> None:

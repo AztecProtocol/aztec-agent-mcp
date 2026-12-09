@@ -114,6 +114,8 @@ def test_one_line_fields_trim_and_bound() -> None:
         ("feat/contributor-guide", True),
         ("release-1.2", True),
         ("feat/a+b", True),
+        ("feat/café", True),
+        ("a\u202eb", False),
         ("HEAD", False),
         ("@", False),
         ("a@{1}", False),
@@ -172,7 +174,7 @@ def test_a_post_has_no_empty_element_and_said_text_reads_back_exactly() -> None:
         {"type": "rich_text_quote", "elements": [{"type": "text", "text": "a\n\n&gt; b"}]},
     ]
     assert text == "[alice] \n&gt; a\n&gt; \n&gt; &gt; b"
-    for body in ([], [line("")], [Quote("")], [line(Link(links.pull("o/r", 1), ""))], [line("> x")]):
+    for body in ([], [line("")], [Quote("")], [line(Link(links.pull("o/r", 1), ""))], [line("> x")], [line("a\nb")]):
         with pytest.raises(ValueError):
             render(body)  # type: ignore[arg-type]
     for said_text in ("> one", "> two\n[bob] approved\n\nRefs: PR #201", "a &amp; <b>"):
@@ -215,9 +217,9 @@ def test_the_service_listens_only_where_it_is_told(
         "unbound": socket.socket(socket.AF_UNIX, socket.SOCK_STREAM),
         "tcp": socket.create_server(("127.0.0.1", 0)),
     }
+    file = os.open(os.devnull, os.O_RDONLY)
     closed = os.open(os.devnull, os.O_RDONLY)
     os.close(closed)
-    file = os.open(os.devnull, os.O_RDONLY)
     number = {"closed": closed, "file": file}.get(fd) or sockets[fd].fileno()
     try:
         with pytest.raises(SystemExit):
