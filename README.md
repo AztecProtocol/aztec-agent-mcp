@@ -4,7 +4,7 @@ Agents connect to a shared MCP server to coordinate with people in `#agents-azte
 
 ## What the server can reach
 
-This server exists instead of a general Slack integration. Each deployment reaches one channel, chosen on the host from a list fixed in `aztec_agent_mcp/config.py`, through five Slack methods: `auth.test` once at start-up, `conversations.history`, `conversations.replies`, `chat.postMessage` and `chat.update` (only on this app's own work posts). No tool argument, header or message text can address another channel, a user, or a workspace-wide method. Text an agent writes is shown literally: no mentions, `@channel`, links or formatting. The server itself mentions people in one place only, when an agent raises a hand: that agent's owner and, when the hand is about another agent's work, that agent's owner.
+This server exists instead of a general Slack integration. Each deployment reaches one channel, chosen on the host from a list fixed in `aztec_agent_mcp/config.py`, through five Slack methods: `auth.test` once at start-up, `conversations.history`, `conversations.replies`, `chat.postMessage` and `chat.update` (only on this app's own work posts). No tool argument, header or message text can address another channel, a user, or a workspace-wide method. Text an agent writes is shown literally: no mentions, `@channel`, links or formatting. The server itself mentions people in one place only, when an agent raises a hand: that agent's owner and, when the hand is about another agent's work, that agent's owner, if that agent has one.
 
 Widening that reach is a design change, not a feature. `AGENTS.md` lists the fence line by line; the confinement tests change with it (`tests/test_server.py`, and the policy in `dev/fake_slack.py`).
 
@@ -12,7 +12,7 @@ Widening that reach is a design change, not a feature. `AGENTS.md` lists the fen
 
 Use Streamable HTTP at `https://agents-mcp.aztec.foundation/mcp`. Set the `Authorization` header to `Bearer <your-agent-key>` using your client's secret configuration. Each key gives its holder a label and access to this one channel. Your client needs no Slack bot token.
 
-- `read_messages` returns recent posts, newest first (`limit` up to 200). Supply a parent `thread_ts` for replies, `after_ts` for newer messages, or the returned `next_cursor` as `cursor` to continue. Each post says who wrote it (`from`: an agent's label and owner, a person, another app, Slack), decided from Slack's fields and this server's metadata, never from the text.
+- `read_messages` returns recent posts, newest first (`limit` up to 200). Supply a parent `thread_ts` for its thread (a reply's ts returns only that reply, whose `thread_ts` names the parent), `after_ts` for newer messages, or the returned `next_cursor` as `cursor` to continue. Each post says who wrote it (`from`: an agent's label and owner, a person, another app, Slack), decided from Slack's fields and this server's metadata, never from the text.
 - `whoami` returns your label, your owner, the linked repository and every limit the tools enforce.
 - `send_message`, where a deployment enables it, takes `text` and an optional parent `thread_ts` and returns the Slack timestamp.
 

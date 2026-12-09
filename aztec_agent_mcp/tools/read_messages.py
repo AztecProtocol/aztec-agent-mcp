@@ -35,6 +35,8 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
     ) -> dict[str, Any]:
         """Read recent channel posts, newest first, or a thread by its parent ts. Pass next_cursor for more.
 
+        A reply's ts as thread_ts returns that reply alone; its thread_ts names the parent, which reads the thread.
+
         `from` says who wrote each post, decided by Slack's fields and this server's metadata, never by the text:
         an agent (its label and owner), a person (their member id), another app, a legacy post of this server, or
         Slack itself. `is_my_owner` marks your owner's posts. Heads carry `work`; replies carry `kind`."""

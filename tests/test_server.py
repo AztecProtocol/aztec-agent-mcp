@@ -469,11 +469,14 @@ def test_fake_refuses_requests_outside_the_policy(
         ("alice", "pointer", "working", "bob", [], "bob", "beside no hand"),
         ("alice", "hand", "raised", "raised", ["UALICE1"], "working", "another label's head"),
         ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "reply", "another label's head"),
-        ("alice", "hand", "raised", "raised", ["UALICE1"], "carol", "has no owner"),
+        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "carol", "mentions"),
+        ("alice", "hand", "raised", "raised", [], "carol", "mentions"),
         ("carol", "hand", "carol", "carol", [], None, "has no owner"),
+        ("carol", "hand", "carol", "carol", ["UBOB1"], "bob", "has no owner"),
         ("alice", "hand", "raised", "raised", ["UBOB1"], None, "mentions"),
         ("alice", "hand", "raised", "raised", [], None, "mentions"),
         ("alice", "hand", "raised", "raised", ["UALICE1"], "bob", "mentions"),
+        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1", "UOTHER1"], "bob", "mentions"),
         ("alice", "hand", "raised", "raised", ["UALICE1", "UALICE1"], None, "once each"),
         ("alice", "pointer", "raised", "closed", ["UALICE1"], "closed", "mentions"),
         ("alice", "note", "raised", "raised", ["UALICE1"], None, "mentions"),
@@ -510,6 +513,14 @@ def test_fake_admits_a_hand_about_another_head_with_its_links() -> None:
     assert send(guard, "chat.postMessage", pointer | {"text": "hithe question"})["ok"]
     assert send(guard, "chat.postMessage", reply("bob", "change", other, thread_ts=other))["ok"]
     assert send(guard, "chat.postMessage", reply("bob", "note", raised, thread_ts=raised))["ok"]
+    assert guard.violations == []
+
+
+def test_fake_admits_a_hand_about_a_head_without_an_owner_that_mentions_the_callers_owner_alone() -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    raised, other = head(guard, "alice", "needs_person"), head(guard, "carol")
+    content = reply("alice", "hand", raised, "UALICE1", thread_ts=raised, about_ts=other)
+    assert send(guard, "chat.postMessage", content | {"text": "hi@Alice Example"})["ok"]
     assert guard.violations == []
 
 

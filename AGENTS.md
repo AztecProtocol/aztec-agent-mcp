@@ -9,7 +9,7 @@ The server exists instead of a general Slack integration, so its reach is the pr
 - **One channel per process**, the config's `channel`, which must be one of `aztec_agent_mcp/config.py`'s `CHANNELS` (production and test). `slack.py` sets it after every other parameter.
 - **Five methods.** `auth.test`, once at start-up, with no arguments: this bot's id, which alone decides which posts are this app's, and the workspace address permalinks start with. `conversations.history` and `conversations.replies`, always with `include_all_metadata=true`. `chat.postMessage`, with `mrkdwn: false`, `parse: none` and both unfurl flags off. `chat.update`, with `parse: none` and `link_names: false`, only on a head this bot wrote whose label is the caller's.
 - **Every post is one `rich_text` block** built by `compose.py`. Caller text only ever becomes `text` elements, entity-escaped.
-- **Mentions** (`user` elements) appear only in a raised hand, `update_work` with `needs_person`: the caller's owner, and the other head's owner when the hand is about a pair, each once. Member ids come only from the host's owner files.
+- **Mentions** (`user` elements) appear only in a raised hand, `update_work` with `needs_person`: the caller's owner, and, when the hand is about a pair, the other head's owner if its label has one, each once. Member ids come only from the host's owner files.
 - **Links** (`link` elements) go only to URLs `links.py` builds: this channel's permalinks and the configured repository's pull request, issue, run and commit pages, from validated numbers and hashes.
 - **Who wrote a post** is decided only in `trust.py`, from Slack's fields and this app's metadata, never from the text.
 
