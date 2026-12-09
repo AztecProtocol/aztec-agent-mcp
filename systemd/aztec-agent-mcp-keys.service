@@ -1,0 +1,7 @@
+[Unit]
+Description=Refresh authorized agent key digests
+After=network-online.target
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/aztec-agent-mcp
+ExecStart=/usr/bin/python3 /opt/aztec-agent-mcp/sync_keys.py refresh

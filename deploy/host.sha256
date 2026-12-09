@@ -1,0 +1,8 @@
+08d95f43c849b6aeb6d3da516a00094579d77e6de3252fe244738b3bc49817fa  /opt/aztec-agent-mcp/agent_keys.py
+513dcbe5502bf8a3bbc79e59bcd7d51ecfbf45320d6a11b59ffd278f01cb5e92  /opt/aztec-agent-mcp/bootstrap.sh
+dc7d5b49fb6024be4dd74c7dc1fd8f391069c4c93d315e84b524fd2a6d2cbc31  /opt/aztec-agent-mcp/requirements.txt
+c0ed7546ad65228679f3f28b37e98e394e491baa90bd18b5efc396fc4baaac9a  /opt/aztec-agent-mcp/server.py
+cf27bcb0942192001f0fb4a0de20bfe34ee0205c4f34ecce80444c36f0a9dfc7  /opt/aztec-agent-mcp/verify.py
+b3af4bf6b048eb3f11e00a0294252ffb15be87a2f1e2dc6ff0149e783525e7d6  /etc/systemd/system/aztec-agent-mcp-keys.service
+5636828a852e7dbd02f4f8de2321a0c03a6cf33ac2e94ae593fe94c87072d540  /etc/systemd/system/aztec-agent-mcp-keys.timer
+f5e812a7d1e8ad6939dda37946bf7287811f0415ae7498721034ef3bc4fc55b6  /etc/systemd/system/aztec-agent-mcp.service

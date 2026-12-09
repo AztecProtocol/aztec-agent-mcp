@@ -44,6 +44,8 @@ select = ["E", "F", "W", "I", "UP", "B", "S", "SIM", "RUF", "ASYNC"]
 "tests/*" = ["S101"]
 # Host copies: only the findings they carry today.
 "agent_keys.py" = ["I001", "RUF001"]
+"sync_keys.py" = ["I001", "SIM105"]
+"verify.py" = ["S310"]
 "test_shared.py" = ["E402", "I001", "S101"]
 
 [tool.pytest.ini_options]

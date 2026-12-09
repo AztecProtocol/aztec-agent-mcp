@@ -1,0 +1,7 @@
+[Unit]
+Description=Refresh authorized agent credentials
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+[Install]
+WantedBy=timers.target
