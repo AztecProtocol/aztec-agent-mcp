@@ -91,7 +91,9 @@ async def test_a_hand_about_a_head_whose_label_has_no_owner_pages_the_callers_ow
     ] == ["UALICE1"]
     assert literal(HOSTILE) in texts(hand)
     assert users(fake) == []
-    pointer = (await thread(server, theirs))[-1]
+    target, *_, pointer = await thread(server, theirs)
+    leaves = [leaf for section in hand.params["blocks"][0]["elements"] for leaf in section["elements"]]
+    assert target["permalink"] in [leaf["url"] for leaf in leaves if leaf["type"] == "link"]
     assert (pointer["kind"], pointer["work_ts"], pointer["about_ts"]) == ("pointer", mine, theirs)
 
 
