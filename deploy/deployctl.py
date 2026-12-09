@@ -6,6 +6,7 @@ holds `account`, `region`, `instance`, `profile` and `[repo]` (`owner/name` per 
 
 import argparse
 import base64
+import difflib
 import gzip
 import hashlib
 import io
@@ -46,6 +47,7 @@ EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 # The project's own dependencies only: no dependency group, dev or any other, reaches the host.
 EXPORT = ("--locked", "--offline", "--no-default-groups", "--no-emit-project", "--format", "requirements-txt")
 STATE = dict(kit=re.compile("[0-9a-f]{64}"), kit_commit=re.compile("[0-9a-f]{40}"), commit=re.compile("[0-9a-f]{40}"))
+FACTS = ("mode", "fragment", "legacy")  # How production serves, per status: shown, never put in a script.
 # Each value lands in the script's first line, so none may hold a space or a line break.
 LOCAL = {"account": r"[0-9]{12}", "region": r"[a-z]{2}(-[a-z]+)+-[0-9]", "instance": r"i-[0-9a-f]{8,17}"}
 LOCAL["profile"] = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
@@ -64,7 +66,8 @@ INCOMING = "/var/lib/aztec-agent-mcp-host/incoming"
 STATUS = [
     "id caddy || true; ss -Hltn || true; sha256sum /etc/caddy/Caddyfile || true",
     """awk '$1=="nameserver"{print "nameserver",$2}' /etc/resolv.conf || echo 'resolver: unavailable'""",
-    "systemctl show -p Id -p LoadState -p ActiveState -p SubState -p FragmentPath -p DropInPaths UNITS || true",
+    "systemctl show -p Id,LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths UNITS || true",
+    "if [ -e /run/STEM ]; then echo '/run/STEM: present'; else echo '/run/STEM: absent'; fi",
     """set -- /etc/caddy/aztec-agent-mcp*.caddy; if [ -e "$1" ] || [ -L "$1" ]; then""",
     "  echo 'matching Caddy entry: present'; else echo 'matching Caddy entry: absent'; fi",
 ]
@@ -161,11 +164,11 @@ def pack(files: dict[str, bytes]) -> bytes:
     return gzip.compress(raw.getvalue(), mtime=0)
 
 
-def host_state(cfg: dict[str, Any], env: str, fresh: Any = None) -> dict[str, str | None]:
+def host_state(cfg: dict[str, Any], env: str, fresh: Any = None) -> dict[str, Any]:
     path = CACHE / f"{cfg['instance']}-{env}.json"
     data = json.loads(path.read_text()) if fresh is None and path.is_file() else fresh
-    state = {key: data.get(key) for key in STATE} if isinstance(data, dict) else {}
-    if not state or any(v is not None and not (isinstance(v, str) and STATE[k].fullmatch(v)) for k, v in state.items()):
+    state: dict[str, Any] = {key: data.get(key) for key in (*STATE, *FACTS)} if isinstance(data, dict) else {}
+    if not state or not all(p.fullmatch(v) if isinstance(v := state[k], str) else v is None for k, p in STATE.items()):
         raise Refused(f"no valid host state for {env}: apply status --env {env}")
     return state
 
@@ -183,10 +186,8 @@ def frame(head: list[str], files: dict[str, bytes]) -> list[str]:
     if len(encoded := base64.b64encode(payload := pack(files)).decode()) > MAX_BASE64:
         raise Refused(f"the payload is {len(encoded)} base64 characters, over the {MAX_BASE64} cap")
     framed = [*head, "umask 077", *LOCK, f"install -d -m 0700 {INCOMING}", f"rm -rf {INCOMING}/run.*"]
-    framed += [
-        """trap '[ -z "${d:-}" ] || rm -rf "$d"' EXIT""",
-        "trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM",
-    ]
+    framed += ["""trap '[ -z "${d:-}" ] || rm -rf "$d"' EXIT"""]
+    framed += ["trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM"]
     framed += [f"d=$(mktemp -d {INCOMING}/run.XXXXXX)", """base64 -d > "$d/p.tgz" <<'PAYLOAD'""", encoded, "PAYLOAD"]
     return [*framed, f"""printf '%s  %s\\n' '{sha(payload)}' "$d/p.tgz" | sha256sum -c --quiet""", "umask 022"]
 
@@ -198,6 +199,9 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
     if args.action == "status":
         u = PREFIX[env][1:]
         units = f"{u}.service {u}-keys.service {u}-keys.timer" + f" {u}.socket" * (env == "staging") + " caddy.service"
+        # Production's release units take their own names beside the legacy ones, which they never rewrite.
+        release = (f"{u}-production{unit}" for unit in (".service", ".socket", "-keys.service", "-keys.timer"))
+        units += "".join(f" {unit}" for unit in release) * (env == "production")
         # The pointer is read once and run only in the form relctl writes it, kits/<64 hex>, by that digest path.
         kit = f"{OPT}/$k/relctl.py"
         ask = [f"k=$(readlink {OPT}/{env}.kit || true)", f'if [ -z "$k" ] && [ ! -e {OPT}/{env}.kit ]; then']
@@ -208,14 +212,21 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
         ]
         ask += [f'  /usr/bin/python3 -IB "{kit}" status --env {env}', "else"]
         ask += ["""  echo 'RESULT {"result":"refused","reason":"kit pointer is invalid"}'""", "fi"]
-        return [*head, *(line.replace("UNITS", units) for line in STATUS), *ask], ""
+        return [*head, *(line.replace("UNITS", units).replace("STEM", u) for line in STATUS), *ask], ""
     state = host_state(cfg, env)
     expect = ["--lock-fd", "9", "--expect-kit", state["kit"] or "none"]
     bound = [*expect, "--expect-current", state["commit"] or "none"]
-    if args.action in ("deploy", "teardown") and state["kit"] is None:
+    facts = f"{env} now: {'; '.join(f'{k} {json.dumps(state[k])}' for k in FACTS)}\n" * (env == "production")
+    if args.action in ("deploy", "teardown", "restore-legacy") and state["kit"] is None:
         raise Refused(f"{env} has no kit yet: run setup --env {env} first")
-    if args.action == "teardown":
-        return [*head, "umask 077", *LOCK, "umask 022", *relctl(state["kit"] or "", "teardown", env, *bound)], ""
+    if args.action in ("teardown", "restore-legacy"):
+        plain = [*head, "umask 077", *LOCK, "umask 022", *relctl(state["kit"] or "", args.action, env, *bound)]
+        if args.action == "teardown" or args.apply:
+            return plain, ""
+        _, parts, kit = build(state["kit_commit"] or "")
+        if kit != state["kit"]:
+            raise Refused(f"the recorded kit_commit carries kit {kit}, not the recorded kit {state['kit']}")
+        return plain, facts + flip(kit_module(parts), env, release=False)
     commit, parts, kit = build(args.commit)
     if args.action != "setup":
         deploy = frame(head, parts["deploy"])
@@ -224,7 +235,9 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
         if kit != state["kit"]:
             raise Refused(f"{env} runs kit {state['kit']}, {commit[:12]} carries kit {kit}: run setup first")
         since = [f"{state['commit']}..{commit}"] if state["commit"] else ["-1", commit]
-        return deploy, "commits since the running one:\n" + run("git", "log", "--oneline", *since).decode()
+        notes = facts + "commits since the running one:\n" + run("git", "log", "--oneline", *since).decode()
+        adopts = facts and state["fragment"] != "unix" and not args.apply  # or resumes an adoption left half done
+        return deploy, notes + (flip(kit_module(parts), env, release=True) if adopts else "")
     extractor = parts["setup"]["kit_extract.py"].decode()
     if "\0" in extractor or "EXTRACT" in extractor.split("\n") or not extractor.endswith("\n"):
         raise Refused("deploy/kit_extract.py must end with a newline and hold no NUL byte or line reading EXTRACT")
@@ -236,17 +249,27 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
     if args.action == "setup":
         diff = run("git", "diff", state["kit_commit"] or EMPTY_TREE, commit, "--", *(f"deploy/{k}" for k in KIT))
         notes = f"kit {kit}; root code changed since the installed kit:\n{diff.decode()}files setup installs:\n"
-        return setup, notes + ("" if args.apply else installs(parts["setup"]["relctl.py"], repo, kit))
+        return setup, notes + ("" if args.apply else installs(kit_module(parts), env, repo, kit))
     largest = max(len("\n".join(frame).encode()) for frame in (setup, deploy)) + 1
     return [*head, ": <<'PAYLOAD'", "A" * largest, "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""], ""
 
 
-def installs(source: bytes, repo: str, kit: str) -> str:
-    """Each file setup writes, with its sha256, exactly as the kit's relctl.rendered gives it."""
+def kit_module(parts: dict[str, dict[str, bytes]]) -> dict[str, Any]:
+    """The kit's relctl, from archived bytes and under a name other than __main__; callers use only its renderers."""
     with tempfile.TemporaryDirectory() as tmp:
-        (path := Path(tmp, "relctl.py")).write_bytes(source)
-        module = runpy.run_path(str(path), run_name="relctl")
-    files = module["rendered"](module["Env"]("staging"), repo, Path(OPT) / "kits" / kit).items()
+        (path := Path(tmp, "relctl.py")).write_bytes(parts["setup"]["relctl.py"])
+        return runpy.run_path(str(path), run_name="relctl")
+
+
+def flip(module: dict[str, Any], env: str, release: bool) -> str:
+    """The change to the env's Caddy fragment when the release (or, with release False, legacy) takes over."""
+    now, then = (module["fragment"](module["Env"](env), side).splitlines(True) for side in (not release, release))
+    return "".join(difflib.unified_diff(now, then, "fragment now", "fragment after"))
+
+
+def installs(module: dict[str, Any], env: str, repo: str, kit: str) -> str:
+    """Each file setup writes, with its sha256, exactly as the kit's relctl.rendered gives it."""
+    files = module["rendered"](module["Env"](env), repo, Path(OPT) / "kits" / kit).items()
     return "".join(f"== {p} sha256 {sha(t.encode())}\n{t}" + "\n"[t.endswith("\n") :] for p, t in files)
 
 
@@ -334,7 +357,8 @@ def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="deployctl", description=__doc__)
-    p.add_argument("action", choices=("build", "status", "size-probe", "setup", "deploy", "teardown", "issue"))
+    actions = ("build", "status", "size-probe", "setup", "deploy", "teardown", "restore-legacy", "issue")
+    p.add_argument("action", choices=actions)
     p.add_argument("--env", choices=list(PREFIX))
     p.add_argument("--target", choices=list(PREFIX), help="with --apply: must equal --env")
     p.add_argument("--script-sha", help="with --apply: the sha256 the dry-run printed")
@@ -355,8 +379,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if max(sizes.values()) <= MAX_BASE64 else 1
         if args.env is None:
             raise Refused(f"{args.action} needs --env")
-        if args.env == "production" and args.action in ("setup", "deploy", "teardown"):
-            raise Refused(f"{args.action} takes --env staging only; production is read-only here (status, size-probe)")
+        if (args.env, args.action) in (("production", "teardown"), ("staging", "restore-legacy")):
+            raise Refused(f"{args.action} does not take --env {args.env}")
         cfg = load_local(ROOT / "deploy" / "local.toml")
         if args.action == "issue":
             return issue(cfg, args)
