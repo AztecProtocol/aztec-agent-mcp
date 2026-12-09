@@ -57,7 +57,7 @@ def checks(args: argparse.Namespace, host: Host) -> Iterator[str]:
         body = {"jsonrpc": "2.0", "method": method} | ({} if params is None else {"id": 1, "params": params})
         conn.request("POST", "/mcp", json.dumps(body).encode(), {"Host": hostname, **JSON, **headers})
         response = conn.getresponse()  # never follows a redirect
-        return response.status, response.headers, response.read(65536)
+        return response.status, response.headers, response.read(2**20)
 
     def call(method: str, params: Any = None) -> Any:
         status, headers, data = rpc(method, params, auth)

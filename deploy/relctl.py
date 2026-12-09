@@ -1,6 +1,6 @@
 """Install, switch, commission and roll back one environment's releases on this host.
 
-Root runs it as `/usr/bin/python3 -I <kit>/relctl.py <action> --env staging ...` from a Run Command frame that already
+Root runs it as `/usr/bin/python3 -IB <kit>/relctl.py <action> --env staging ...` from a Run Command frame that already
 holds the host lock on fd 9. Release code never runs as root: `build` runs in an unprivileged transient unit, and every
 other action only moves files, renders units and calls systemd. Production still runs its pre-release-layout service;
 for it only `status` runs here. Prints one `RESULT <json>` line last.
@@ -221,7 +221,7 @@ Description=Mirror aztec-agent-mcp ({env.name}) keys and owners
 [Service]
 Type=oneshot
 TimeoutStartSec=120
-ExecStart=/usr/bin/python3 -I {kit}/sync_keys.py refresh --env {env.name}
+ExecStart=/usr/bin/python3 -IB {kit}/sync_keys.py refresh --env {env.name}
 ProtectSystem=strict
 ReadWritePaths={env.cfg}/keys {env.cfg}/owners
 PrivateTmp=yes
@@ -256,7 +256,9 @@ def apply_caddy(env: Env, changes: dict[str, str | None], probes: list[tuple[str
     names = {**changes, "Caddyfile": changes.get("Caddyfile")}
     saved = {n: (env.caddy / n).read_text() if (env.caddy / n).is_file() else None for n in names}
     wanted = {n: changes.get(n, saved[n]) for n in names}
-    if wanted == saved:
+    dropin = env.units / "caddy.service.d" / "aztec-agent-mcp.conf"
+    had = dropin.read_text() if dropin.is_file() else None
+    if wanted == saved and had == DROPIN:
         with contextlib.suppress(Refused):  # Caddy may serve other bytes than these: restart onto them below
             for check in probes:
                 probe(*check)
@@ -272,8 +274,6 @@ def apply_caddy(env: Env, changes: dict[str, str | None], probes: list[tuple[str
         validate = (str(Path(tmp) / "Caddyfile"), "--adapter", "caddyfile")
         if sh("caddy", "validate", "--config", *validate, check=False).returncode:
             raise Refused("refused", "candidate Caddy configuration does not validate")
-    dropin = env.units / "caddy.service.d" / "aztec-agent-mcp.conf"
-    had = dropin.read_text() if dropin.is_file() else None
 
     def install(files: dict[str, str | None]) -> None:
         # Fragments first, then the Caddyfile, then removals: a Caddyfile on disk never imports a missing fragment.
@@ -292,8 +292,9 @@ def apply_caddy(env: Env, changes: dict[str, str | None], probes: list[tuple[str
             probe(url, method, expect, seconds)
     except (Refused, OSError) as failure:
         try:
-            dropin.unlink(missing_ok=True)
-            if had is not None:
+            if had is None:
+                dropin.unlink(missing_ok=True)
+            else:
                 write(dropin, had)
             install(saved)
             probe(*probes[0])
@@ -305,7 +306,7 @@ def apply_caddy(env: Env, changes: dict[str, str | None], probes: list[tuple[str
 
 def verify(env: Env, phase: str) -> None:
     """Run the kit's commissioning checks; the local phase also waits for the app to answer after a restart."""
-    argv = ["/usr/bin/python3", "-I", str(KIT / "verify.py"), "--env", env.name, "--phase", phase]
+    argv = ["/usr/bin/python3", "-IB", str(KIT / "verify.py"), "--env", env.name, "--phase", phase]
     argv += ["--other", f"tcp:{LEGACY_UPSTREAM}", "--production-channel", str(ENVS["production"]["channel"])]
     done = sh(*argv, check=False)
     lines = [line for line in done.stdout.splitlines() if line.startswith("CHECKS ")]
@@ -415,7 +416,7 @@ def build_release(env: Env, commit: str, payload: Path) -> None:
     ]
     argv = ["systemd-run", "--wait", "--pipe", "--collect", "--quiet", f"--unit={user}-{commit[:12]}"]
     argv += [arg for prop in props for arg in ("-p", prop)]
-    argv += ["/usr/bin/python3", "-I", str(KIT / "relctl.py"), "build", "--dest", str(cand)]
+    argv += ["/usr/bin/python3", "-IB", str(KIT / "relctl.py"), "build", "--dest", str(cand)]
     with payload.open("rb") as stdin:
         done = sh(*argv, stdin=stdin, check=False)
     for line in (done.stdout + done.stderr)[-8192:].splitlines():
@@ -424,7 +425,7 @@ def build_release(env: Env, commit: str, payload: Path) -> None:
         if done.returncode:
             raise Refused("failed", "the build failed")
         seal(cand)
-    except Refused:
+    except (Refused, OSError):
         shutil.rmtree(cand, ignore_errors=True)
         raise
     os.rename(cand, final)
@@ -443,6 +444,7 @@ def deploy(env: Env, commit: str, payload: Path | None) -> str:
         with contextlib.suppress(Refused):  # `current` names C, but another process may serve: switch again below
             verify(env, "local")
             verify(env, "public")
+            sh("systemctl", "enable", *app_units(env))  # a first deploy may have died before enabling them
             return "unchanged"
     if shutil.disk_usage(env.rel).free < 400 * 2**20:
         raise Refused("refused", "less than 400 MB free")
@@ -478,15 +480,22 @@ def switch(env: Env, snap: Snap, commit: str) -> str:
         raise Refused("rolled_back" if snap.current else "failed", str(failure)) from failure
 
 
+def stop(units: list[str]) -> None:
+    for unit in units:  # one by one: a missing unit file fails a multi-unit call before `--now` stops any
+        sh("systemctl", "disable", "--now", unit, check=False)
+    if any(sh("systemctl", "is-active", u, check=False).stdout.strip() not in ("inactive", "failed") for u in units):
+        raise Refused("broken", "a unit did not stop; its files are kept")
+
+
 def recover(env: Env, snap: Snap) -> None:
     """Put back the units and pointers `snap` saw; with no earlier release, leave the environment stopped and empty."""
-    if snap.current is None:
-        sh("systemctl", "disable", "--now", *snap.units, check=False)
-        for path in [env.rel / "current", env.rel / "previous", *(env.units / name for name in snap.units)]:
-            path.unlink(missing_ok=True)
-        sh("systemctl", "daemon-reload")
-        return
     try:
+        if snap.current is None:
+            stop([f"{env.unit}.socket", f"{env.unit}.service"])  # the socket first, or a request restarts the service
+            for path in [env.rel / "current", env.rel / "previous", *(env.units / name for name in snap.units)]:
+                path.unlink(missing_ok=True)
+            sh("systemctl", "daemon-reload")
+            return
         for name, text in snap.units.items():
             if text is not None:
                 write(env.units / name, text)
@@ -570,31 +579,28 @@ def setup(env: Env, repo: str) -> str:
     for name, text in keys_units(env, KIT).items():
         write(env.units / name, text)
     sh("systemctl", "daemon-reload")
-    if sh("systemctl", "start", f"{env.unit}-keys.service", check=False).returncode:
+    mirror = sh("systemctl", "start", f"{env.unit}-keys.service", check=False).returncode
+    if mirror or sh("systemctl", "enable", "--now", f"{env.unit}-keys.timer", check=False).returncode:
         for name, old in before.items():
             if old is None:
                 (env.units / name).unlink(missing_ok=True)
             else:
                 write(env.units / name, old)
         sh("systemctl", "daemon-reload")
-        raise Refused("failed", "the key mirror failed; previous keys units restored")
-    sh("systemctl", "enable", "--now", f"{env.unit}-keys.timer")
+        raise Refused("failed", "the key mirror or its timer failed; previous keys units restored")
     link(env.at(f"/opt/aztec-agent-mcp-host/{env.name}.kit"), f"kits/{KIT.name}")
     return "ok"
 
 
 def teardown(env: Env) -> str:
     """Stop and unregister the environment, drop its pointers and Caddy site; releases, config and keys stay on disk."""
-    units = [f"{env.unit}-keys.timer", f"{env.unit}-keys.service", f"{env.unit}.service", f"{env.unit}.socket"]
-    for unit in units:  # one by one: a missing unit file fails the whole call before `--now` stops anything
-        sh("systemctl", "disable", "--now", unit, check=False)
-    if any(sh("systemctl", "is-active", u, check=False).stdout.strip() not in ("inactive", "failed") for u in units):
-        raise Refused("broken", "a staging unit did not stop; its files are kept")
-    pointers = [env.rel / "current", env.rel / "previous", env.at(f"/opt/aztec-agent-mcp-host/{env.name}.kit")]
-    for path in [*(env.units / unit for unit in units), *pointers]:
+    units = [f"{env.unit}-keys.timer", f"{env.unit}-keys.service", f"{env.unit}.socket", f"{env.unit}.service"]
+    stop(units)  # each trigger before what it starts, or a tick or a request starts it again
+    for path in [*(env.units / unit for unit in units), env.rel / "current", env.rel / "previous"]:
         path.unlink(missing_ok=True)
     sh("systemctl", "daemon-reload")
     apply_caddy(env, {env.fragment.name: None}, [(f"https://{ENVS['production']['host']}/mcp", "POST", 401, 60)])
+    env.at(f"/opt/aztec-agent-mcp-host/{env.name}.kit").unlink(missing_ok=True)  # last: a failed teardown can retry
     return "ok"
 
 
@@ -604,21 +610,17 @@ def status(env: Env) -> dict[str, Any]:
     commit = env.at(f"/opt/aztec-agent-mcp-host/kits/{kit}/COMMIT")
     busy = bool(sh(*BUILDS).stdout.strip())
     try:
-        with open(env.at("/run/aztec-agent-mcp-host.lock")) as lock:
+        with contextlib.suppress(FileNotFoundError), open(env.at("/run/aztec-agent-mcp-host.lock")) as lock:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except BlockingIOError:
         busy = True
-    except FileNotFoundError:
-        pass
-    states = {
-        u: sh("systemctl", "is-active", u, check=False).stdout.strip()
-        for u in (f"{env.unit}.socket", f"{env.unit}.service")
-    }
+    states = {u: sh("systemctl", "is-active", u, check=False).stdout.strip() for u in app_units(env)}
     env.checks.append({"name": "units", "ok": True, "ms": 0, "detail": json.dumps(states)[:200]})
     main = env.caddy / "Caddyfile"
     live = main.read_bytes() if main.is_file() else b""
     shape = {MAIN_CADDYFILE.encode(): "split", LEGACY_CADDYFILE.encode(): "legacy"}.get(live, "unknown")
     return {
+        "kit": kit,
         "kit_commit": commit.read_text().strip() if commit.is_file() else None,
         "busy": busy,
         "caddyfile": shape,
@@ -668,7 +670,7 @@ def main(argv: list[str] | None = None, root: Path = Path("/")) -> int:
     except (Refused, OSError) as stop:
         out["result"], out["reason"] = getattr(stop, "result", "failed"), str(stop)[:300]
         code = 75 if out["result"] == "busy" else 1
-    out |= {"commit": env.target("current"), "previous": env.target("previous"), "kit": kit_of(env)}
+    out = {"commit": env.target("current"), "previous": env.target("previous"), "kit": kit_of(env)} | out
     out["checks"] = env.checks[-16:]  # the latest explain the result; every field is bounded, so the line is too
     print("RESULT " + json.dumps(out, separators=(",", ":")))
     return code

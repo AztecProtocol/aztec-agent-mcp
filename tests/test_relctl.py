@@ -7,6 +7,7 @@ healthy (a release carrying `aztec_agent_mcp/BROKEN` never is), which is what `v
 
 import contextlib
 import fnmatch
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -127,6 +128,8 @@ class Host:
             elif unit.endswith(".service") and unit != "caddy.service" and verb in ("start", "restart"):
                 self.running[unit] = env.target("current")
             elif verb == "enable" and now:
+                if "timer" in self.fail:
+                    return 1, ""
                 self.active.add(unit)
         return 0, ""
 
@@ -251,7 +254,17 @@ def test_a_redeploy_of_the_current_commit_switches_when_the_host_drifted(host: H
         (host.staging.units / f"{STAGING}.socket").write_text("[Socket]\n")
     result = host.act("deploy", "--commit", commit)
     assert (result["result"], result["commit"], host.running[f"{STAGING}.service"]) == ("deployed", commit, commit)
+    host.calls.clear()  # a deploy killed before `enable` is retried: the fast path enables them
+    assert host.act("deploy", "--commit", commit)["result"] == "unchanged"
+    assert ("systemctl", "enable", f"{STAGING}.service", f"{STAGING}.socket") in host.calls
     assert (host.staging.units / f"{STAGING}.socket").read_text() == relctl.socket_unit(host.staging)
+
+
+def test_a_failed_first_deploy_that_cannot_stop_is_broken_and_keeps_its_units(host: Host) -> None:
+    setup(host)
+    host.fail.add("stuck")
+    assert ship(host, A, broken=True)["result"] == "broken"
+    assert all((host.staging.units / name).is_file() for name in relctl.app_units(host.staging))
 
 
 def test_a_failed_first_deploy_leaves_staging_stopped_and_empty(host: Host) -> None:
@@ -333,8 +346,11 @@ def test_a_kill_between_any_two_caddy_writes_leaves_production_served(
         host.fail.clear()
         step["kill"] = 0
         assert setup(host)["result"] == "ok"  # and a retry converges
-        assert {p: p.read_text() for p in host.staging.caddy.iterdir()} == {
-            p: t for p, t in relctl.rendered(host.staging, REPO, relctl.KIT).items() if p.parent == host.staging.caddy
+        dropin = host.staging.units / "caddy.service.d" / "aztec-agent-mcp.conf"
+        assert {p: p.read_text() for p in [*host.staging.caddy.iterdir(), dropin]} == {
+            p: t
+            for p, t in relctl.rendered(host.staging, REPO, relctl.KIT).items()
+            if p.parent in (dropin.parent, host.staging.caddy)
         }
     assert kill > 8  # four writes forward, four restoring
 
@@ -355,8 +371,9 @@ def test_a_temporary_file_never_matches_the_import_and_never_outlives_a_failure(
     assert list(tmp_path.iterdir()) == []
 
 
-def test_a_key_mirror_failure_after_the_split_keeps_it_and_a_retry_converges(host: Host) -> None:
-    host.fail.add("keys")
+@pytest.mark.parametrize("fault", ["keys", "timer"])
+def test_a_key_mirror_failure_after_the_split_keeps_it_and_a_retry_converges(host: Host, fault: str) -> None:
+    host.fail.add(fault)
     result = setup(host)
     assert (result["result"], result["kit"]) == ("failed", None)
     assert (host.staging.caddy / "Caddyfile").read_text() == relctl.MAIN_CADDYFILE
@@ -427,6 +444,14 @@ def test_teardown_removes_staging_and_keeps_production_and_data(host: Host, depl
         assert host.act("deploy", "--commit", A)["result"] == "deployed"  # the kept release, without a payload
 
 
+def test_a_teardown_that_fails_at_caddy_keeps_the_kit_for_its_retry(host: Host) -> None:
+    setup(host)
+    host.fail.add("validate")
+    assert (failed := host.act("teardown"))["result"] == "refused" and failed["kit"] == relctl.KIT.name
+    host.fail.clear()
+    assert (host.act("teardown")["result"], host.staging.fragment.exists()) == ("ok", False)
+
+
 def test_teardown_keeps_every_file_when_a_unit_does_not_stop(host: Host) -> None:
     setup(host)
     ship(host, A)
@@ -478,7 +503,7 @@ def test_verify_runs_the_kit_checker_for_staging(host: Host, monkeypatch: pytest
     env = relctl.Env("staging", host.root)
     VERIFY(env, "local")
     other = ("--other", "tcp:127.0.0.1:8765", "--production-channel", relctl.ENVS["production"]["channel"])
-    checker = ("/usr/bin/python3", "-I", str(relctl.KIT / "verify.py"))
+    checker = ("/usr/bin/python3", "-IB", str(relctl.KIT / "verify.py"))
     assert seen == [(*checker, "--env", "staging", "--phase", "local", *other)]
     assert env.checks == [{"name": "tools", "ok": True}]
     code = 1
@@ -514,9 +539,33 @@ def test_kit_extract_installs_the_four_files_once(tmp_path: Path) -> None:
     installed = list((tmp_path / "kits" / kit).iterdir())
     assert {p.name: p.read_bytes() for p in installed} == {**KIT_FILES, "COMMIT": f"{A}\n".encode()}
     assert {stat.S_IMODE(p.stat().st_mode) for p in installed} == {0o644}
+    listing = subprocess.run(
+        ["sha256sum", *sorted(KIT_FILES)], cwd=tmp_path / "kits" / kit, capture_output=True, text=True, check=True
+    )
+    assert hashlib.sha256(listing.stdout.encode()).hexdigest() == kit  # a frame can check K with sha256sum alone
 
 
-@pytest.mark.parametrize("case", ["symlink", "dangling", "duplicate", "missing", "digest", "unreadable"])
+@pytest.mark.parametrize("case", ["tampered", "link", "empty"])
+def test_kit_extract_uses_a_kit_already_there_only_when_it_is_the_reviewed_one(tmp_path: Path, case: str) -> None:
+    members, kit = [member(name, data) for name, data in KIT_FILES.items()], kit_digest(KIT_FILES)
+    installed = tmp_path / "kits" / kit
+    if case == "tampered":
+        assert extract(tmp_path, members, kit).returncode == 0
+        (installed / "relctl.py").write_bytes(b"# other\n")
+    elif case == "link":  # the right bytes, but not a directory of root's own
+        (tmp_path / "elsewhere").mkdir()
+        for name, data in KIT_FILES.items():
+            (tmp_path / "elsewhere" / name).write_bytes(data)
+        (tmp_path / "kits").mkdir()
+        installed.symlink_to(tmp_path / "elsewhere")
+    else:
+        installed.mkdir(parents=True)
+    done = extract(tmp_path, members, kit)
+    assert done.returncode == 1 and "is not the reviewed kit" in done.stdout
+    assert not list((tmp_path / "kits").glob(".new-*"))
+
+
+@pytest.mark.parametrize("case", ["symlink", "dangling", "duplicate", "missing", "digest", "unreadable", "corrupt"])
 def test_kit_extract_refuses_anything_but_the_reviewed_files(tmp_path: Path, case: str) -> None:
     members = [
         member(name, data) for name, data in KIT_FILES.items() if not (case == "missing" and name == "verify.py")
@@ -528,6 +577,7 @@ def test_kit_extract_refuses_anything_but_the_reviewed_files(tmp_path: Path, cas
     if case == "duplicate":
         members.append(member("relctl.py", b"# other\n"))
     kit = kit_digest({**KIT_FILES, "verify.py": b""}) if case == "digest" else kit_digest(KIT_FILES)
-    done = extract(tmp_path, members, kit, b"\x1f\x8b not a gzip stream" if case == "unreadable" else b"")
+    raw = {"unreadable": b"\x1f\x8b not a gzip stream", "corrupt": gzip.compress(b"x" * 4096)[:12] + b"\xff" * 40}
+    done = extract(tmp_path, members, kit, raw.get(case, b""))
     assert done.returncode == 1 and json.loads(done.stdout.removeprefix("RESULT "))["result"] == "refused"
     assert not (tmp_path / "kits").exists()  # refused before anything is written
