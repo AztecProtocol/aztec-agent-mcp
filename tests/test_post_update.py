@@ -88,6 +88,10 @@ async def test_text_stays_literal_and_refs_become_the_links_the_server_builds(se
     ]
     assert fake.calls[-1].params["metadata"]["event_payload"]["kind"] == "note"
 
+    await server.call("alice", "post_update", ts=mine, text="yes, ready", kind="answer")
+    assert fake.calls[-1].params["blocks"][0]["elements"] == [section(text("[alice] yes, ready"))]
+    assert fake.calls[-1].params["metadata"]["event_payload"]["kind"] == "answer"
+
 
 @pytest.mark.parametrize(
     ("target", "error"),
@@ -125,7 +129,7 @@ async def test_only_an_open_head_of_this_app_takes_an_update(
         ({"refs": [{"url": "https://evil.example"}]}, "extra_forbidden"),
         ({"text": f"{' ' * 10}{'x' * 19}{' ' * 10}", "refs": [{"pr": 1}]}, "text_too_short"),
         ({"text": "x" * 601}, "string_too_long"),
-        ({"text": "a‮b"}, "printable text"),
+        ({"text": "a\u202eb"}, "printable text"),
         ({"ts": "1796746000"}, "string_pattern_mismatch"),
     ],
 )
@@ -139,10 +143,15 @@ async def test_invalid_arguments_never_reach_slack(
     assert fake.calls == []
 
 
-async def test_a_post_ref_must_be_a_post_in_this_channel(server: Server, fake: FakeSlack) -> None:
+async def test_a_post_ref_must_be_found_in_this_channel_before_anything_is_posted(
+    server: Server, fake: FakeSlack
+) -> None:
     ts = head(fake, "alice")
-    message = await server.error(
-        "alice", "post_update", ts=ts, text="see the earlier post", refs=[{"post": "1796745000.000001"}]
-    )
-    assert "not_a_post" in message
-    assert "chat.postMessage" not in {call.method for call in fake.calls}
+    arguments = {"ts": ts, "text": "see the earlier post", "refs": [{"post": THREAD}]}
+    absent = {**arguments, "refs": [{"post": "1796745000.000001"}]}
+    assert "not_a_post" in await server.error("alice", "post_update", **absent)
+    # A failed lookup is Slack's error, never a claim that the post is absent. The warning lets the head's read pass.
+    fake.fail_next("conversations.replies", warning="superfluous_charset")
+    fake.fail_next("conversations.replies", status=503)
+    assert await server.error("alice", "post_update", **arguments) == "Slack returned HTTP 503."
+    assert {call.method for call in fake.calls} == {"conversations.replies"}

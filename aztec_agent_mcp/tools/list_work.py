@@ -7,7 +7,6 @@ from pydantic import Field
 from aztec_agent_mcp.context import ToolContext, caller
 from aztec_agent_mcp.heads import scan_heads
 from aztec_agent_mcp.limits import LIMITS
-from aztec_agent_mcp.owners import Owner
 from aztec_agent_mcp.tools.read_messages import author
 from aztec_agent_mcp.trust import provenance
 
@@ -27,20 +26,19 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         window unread, so heads may be missing."""
         label = caller(context)
         heads, complete = await scan_heads(ctx, days, LIMITS["list_pages_max"])
-        owners: dict[str, Owner | None] = {}
-        items = []
-        for head in heads:
-            if (scope == "mine" and head.work.label != label) or (status == "open" and not head.open):
-                continue
-            owner = owners.setdefault(head.work.label, ctx.owner(head.work.label))
-            items.append(
-                {
-                    "ts": head.ts,
-                    "permalink": ctx.permalink(head.ts),
-                    "from": author(provenance(head.message, ctx.identity), owner),
-                    **head.work.model_dump(exclude={"v", "label"}),
-                    "reply_count": head.message.get("reply_count", 0),
-                    "latest_reply": head.message.get("latest_reply"),
-                }
-            )
+        heads = [
+            head for head in heads if (scope == "all" or head.work.label == label) and (status == "all" or head.open)
+        ]
+        owners = {name: ctx.owner(name) for name in {head.work.label for head in heads}}
+        items = [
+            {
+                "ts": head.ts,
+                "permalink": ctx.permalink(head.ts),
+                "from": author(provenance(head.message, ctx.identity), owners[head.work.label]),
+                **head.work.model_dump(exclude={"v", "label"}),
+                "reply_count": head.message.get("reply_count", 0),
+                "latest_reply": head.message.get("latest_reply"),
+            }
+            for head in heads
+        ]
         return {"heads": items, "truncated": not complete}
