@@ -803,6 +803,33 @@ def test_fake_bolds_a_heads_title_only_as_its_metadata_says_and_its_status_label
     assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
 
 
+@pytest.mark.parametrize(
+    ("status", "shown"),
+    [
+        ("working", [{"type": "emoji", "name": "x"}, plain(" · Cancelled")]),
+        ("working", [{"type": "emoji", "name": "arrow_forward"}, plain(" · Merged")]),
+        ("working", [{"type": "emoji", "name": "white_check_mark"}, plain(" · Working")]),
+        ("working", [{"type": "emoji", "name": "arrow_forward"}]),
+        ("merged", [{"type": "emoji", "name": "arrow_forward"}, plain(" · Working")]),
+    ],
+)
+@pytest.mark.parametrize("method", ["chat.postMessage", "chat.update"])
+def test_fake_shows_a_heads_status_only_as_its_metadata_says(
+    status: str, shown: list[dict[str, Any]], method: str
+) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    elements = [*byline("alice"), *TITLE, *STATUS[:3], *shown, *HEAD_FIELDS]
+    content: dict[str, Any] = {"channel": CHANNEL, "text": drawn(elements), "parse": "none", "blocks": post(elements)}
+    content["metadata"] = work("alice", status)
+    if method == "chat.update":
+        content |= {"ts": head(guard, "alice"), "link_names": False}
+    else:
+        content = named({**POST, **content})
+    with pytest.raises(ConfinementViolation):
+        send(guard, method, content)
+    assert len(guard.violations) == 1 and "as another status" in guard.violations[0]
+
+
 def test_fake_holds_an_edited_heads_title_to_the_new_metadata() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     ts = head(guard, "alice")

@@ -93,6 +93,14 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 # The longest each text field of work may be.
 WORDS = {"title": 60, "goal": 140, "reason": 200, "part_of": 80, "branch": 200}
 STATUS = frozenset({"working", "pr_open", "needs_person", "merged", "cancelled"})
+# How a head shows each status: kept apart from the composer's table, so each checks the other.
+SHOWN = {
+    "working": ("arrow_forward", "Working"),
+    "pr_open": ("twisted_rightwards_arrows", "PR open"),
+    "needs_person": ("raised_hand", "Needs a person"),
+    "merged": ("white_check_mark", "Merged"),
+    "cancelled": ("x", "Cancelled"),
+}
 KINDS = frozenset({"note", "notice", "answer", "change", "hand", "pointer"})
 EMOJI = frozenset({"arrow_forward", "twisted_rightwards_arrows", "raised_hand", "white_check_mark", "x"})
 # The only thing before a post's label: the emoji marker of a reply the server writes for a caller, by its kind, and
@@ -166,6 +174,17 @@ POLICY: dict[str, Rule] = {
     ),
 }
 UNESCAPED = re.compile(r"[<>]|&(?!(?:amp|lt|gt);)")
+
+
+def _lines(leaves: list[Any]) -> list[list[Any]]:
+    """A section's leaves, line by line."""
+    lines: list[list[Any]] = [[]]
+    for leaf in leaves:
+        if leaf == BREAK:
+            lines.append([])
+        else:
+            lines[-1].append(leaf)
+    return lines
 
 
 def _spaced(leaves: list[Any], n: int) -> bool:
@@ -499,6 +518,20 @@ class FakeSlack:
             self._check_edit(params)
         self._check_fallback(method, params["blocks"][0]["elements"], params["text"])
         self._check_byline(method, params["blocks"][0]["elements"], event, payload)
+        if event == "xcomms_work":
+            self._check_head(method, params["blocks"][0]["elements"], payload)
+
+    def _check_head(self, method: str, sections: list[dict[str, Any]], payload: dict[str, Any]) -> None:
+        """A head's status line shows the status its metadata holds."""
+        emoji, name = SHOWN[payload["status"]]
+        status = [
+            {"type": "text", "text": "Status:", "style": {"bold": True}},
+            {"type": "text", "text": " "},
+            {"type": "emoji", "name": emoji},
+            {"type": "text", "text": f" · {name}"},
+        ]
+        if status not in _lines(sections[0]["elements"]):
+            self.violation(f"{method} shows a head whose metadata says {payload['status']!r} as another status")
 
     def _check_byline(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
         """A post starts with its own label in bold, after its kind's marker if it has one, carries no other marker, and
