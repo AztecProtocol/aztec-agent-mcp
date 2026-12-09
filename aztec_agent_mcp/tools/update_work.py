@@ -68,8 +68,6 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         hand = status == "needs_person"
         if status is None and pr is None and goal is None:
             raise ToolError("nothing_to_change: pass a status, a pr or a goal; use post_update for a note.")
-        if about is not None and not hand:
-            raise ToolError("about_needs_a_hand: about is only for status needs_person.")
         async with ctx.locks[label]:
             head = await load_head(ctx, ts)
             if head.work.label != label:
@@ -78,6 +76,8 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
                 raise ToolError(CLOSED[head.work.status])
             if hand and note is None:
                 raise ToolError("note_required: a raised hand needs the question in note.")
+            if about is not None and not hand:
+                raise ToolError("about_needs_a_hand: about is only for status needs_person.")
             new_status = status or ("pr_open" if pr is not None else head.work.status)
             work = head.work.model_copy(
                 update={"status": new_status, "pr": pr or head.work.pr, "goal": goal or head.work.goal}
@@ -110,7 +110,8 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
             failed = ""
             if updated:
                 failed = (
-                    "The head now needs a person, but Slack did not confirm the hand: call again to raise it."
+                    "The head now needs a person, but Slack did not confirm the hand: "
+                    "check its thread before raising it again."
                     if hand
                     else "The head was updated, but Slack did not confirm the record of the change."
                 )

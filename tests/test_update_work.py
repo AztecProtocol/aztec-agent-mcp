@@ -119,7 +119,7 @@ async def test_a_hand_slack_did_not_confirm_can_be_raised_again_once(server: Ser
     ts = head(fake, "alice")
     fake.fail_next("chat.postMessage", status=503)
     error = await server.error("alice", "update_work", ts=ts, status="needs_person", note="Which API?")
-    assert error.endswith("call again to raise it.")
+    assert error.endswith("check its thread before raising it again.")
     await server.call("alice", "update_work", ts=ts, status="needs_person", note="Which API?")
     assert users(fake) == ["UALICE1"]
     assert (await server.error("alice", "update_work", ts=ts, status="needs_person", note="?")).startswith(
@@ -160,6 +160,7 @@ async def test_two_heads_of_one_owner_are_mentioned_once(server: Server, fake: F
         ("alice", "mine", {"status": "working", "note": "n"}, "nothing_to_change: the head already says that"),
         ("alice", "mine", {"goal": "a goal"}, "nothing_to_change: the head already says that"),
         ("alice", "my-merged", {"status": "needs_person"}, "closed: a merged head is final"),
+        ("alice", "my-merged", {"status": "working", "about": "theirs"}, "closed: a merged head is final"),
         ("alice", "mine", {"status": "working", "about": "theirs"}, "about_needs_a_hand"),
         ("alice", "mine", {"status": "needs_person", "note": "q", "about": "mine"}, "about_not_open"),
         ("alice", "mine", {"status": "needs_person", "note": "q", "about": "merged"}, "about_not_open"),
@@ -207,7 +208,8 @@ async def test_refused_updates_write_nothing(
         ("chat.update", "Slack rate limit. Retry after 60 seconds."),
         (
             "chat.postMessage",
-            "The head now needs a person, but Slack did not confirm the hand: call again to raise it.",
+            "The head now needs a person, but Slack did not confirm the hand: "
+            "check its thread before raising it again.",
         ),
         (
             "pointer",
