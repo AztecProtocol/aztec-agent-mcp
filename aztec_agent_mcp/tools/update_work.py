@@ -13,6 +13,7 @@ from aztec_agent_mcp.heads import STATUS, Head, load_head, render_head
 from aztec_agent_mcp.limits import LIMITS
 from aztec_agent_mcp.metadata import Kind, Status, Update, Work
 from aztec_agent_mcp.owners import Owner
+from aztec_agent_mcp.since import people_since
 from aztec_agent_mcp.slack import SlackError
 from aztec_agent_mcp.trust import provenance
 
@@ -63,7 +64,12 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         linked repository (alone it sets pr_open), or a new goal. status needs_person raises a hand: it needs a note
         (the question) and mentions your owner; with about (another label's open head) it also mentions that
         head's owner, if its label has one, and leaves a pointer in its thread, once per head. A merged head is
-        final; a cancelled one only reopens, with status working (a note and a new goal may come with it)."""
+        final; a cancelled one only reopens, with status working (a note and a new goal may come with it).
+
+        Also returns `people_since`: people's replies in your head's thread after your previous post there, or after
+        the head, as read_messages shows them; `count` of them, the newest five in `replies`, the rest readable from
+        `after_ts`. Read them before you go on. `checked: false` means they could not be read, never that nobody
+        wrote: read the thread yourself."""
         label = caller(context)
         hand = status == "needs_person"
         if status is None and pr is None and goal is None:
@@ -128,7 +134,13 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
                     "Do not raise it again."
                 )
                 await reply(other.ts, pointer_body, record, failed)
-            return {"ts": ts, "permalink": ctx.permalink(ts), "status": work.status, "reply_ts": reply_ts}
+            return {
+                "ts": ts,
+                "permalink": ctx.permalink(ts),
+                "status": work.status,
+                "reply_ts": reply_ts,
+                "people_since": await people_since(ctx, label, ts, reply_ts),
+            }
 
     async def reply(thread_ts: str, body: list[Line | Quote], record: Update, failed: str) -> str:
         blocks, text = render(body)
