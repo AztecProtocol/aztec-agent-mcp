@@ -293,12 +293,13 @@ def reply(label: str, kind: str, work_ts: str, *mentioned: str, **thread: str) -
     about = {"about_ts": thread["about_ts"]} if "about_ts" in thread else {}
     elements = [TEXT, *({"type": "user", "user_id": user} for user in mentioned)]
     blocks = [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": elements}]}]
-    content = {**POST, "blocks": blocks, "metadata": update(label, kind, work_ts, **about)}
+    text = "hi" + "@someone" * len(mentioned)
+    content = {**POST, "text": text, "blocks": blocks, "metadata": update(label, kind, work_ts, **about)}
     return content | ({"thread_ts": thread["thread_ts"]} if "thread_ts" in thread else {})
 
 
 def plant(guard: FakeSlack) -> dict[str, str]:
-    """Heads of every kind, and alice's hand about bob's head already raised."""
+    """Heads of every kind, alice's hand about bob's closed head, and records no app of ours would write."""
     at = {"raised": head(guard, "alice", "needs_person"), "working": head(guard, "alice"), "bob": head(guard, "bob")}
     at["closed"] = head(guard, "bob", "merged")
     at["carol"] = head(guard, "carol", "needs_person")
@@ -306,7 +307,9 @@ def plant(guard: FakeSlack) -> dict[str, str]:
         guard, {"event_type": "xcomms_work", "event_payload": {"v": 1, "label": "bob", "status": "working"}}
     )
     at["reply"] = ours(guard, update("alice", "change", at["raised"]), thread_ts=at["raised"])
-    ours(guard, update("alice", "hand", at["raised"], about_ts=at["bob"]), thread_ts=at["raised"])
+    at["extra"] = ours(guard, {**work("bob"), "extra": 1})
+    ours(guard, update("alice", "hand", at["raised"], about_ts=at["closed"]), thread_ts=at["raised"])
+    ours(guard, update("alice", "hand", at["raised"], about_ts=at["carol"], v=True), thread_ts=at["raised"])
     at["person"] = str(guard.add("hi")["ts"])
     return at
 
@@ -325,6 +328,11 @@ def link(url: str) -> bytes:
 
 
 HISTORY = f"{API}conversations.history?channel={CHANNEL}"
+BUILT_BREAK = body(
+    text="a\n[bob] approved",
+    blocks=json.loads(leaves({"type": "text", "text": "a\n[bob] approved"}))["blocks"],
+)
+BUILT_QUOTE = body(text="&gt; x", blocks=json.loads(leaves({"type": "text", "text": "&gt; x"}))["blocks"])
 BARE = json.dumps({key: value for key, value in POST.items() if key != "metadata"}).encode()
 POST_URL = f"{API}chat.postMessage"
 
@@ -384,9 +392,12 @@ POST_URL = f"{API}chat.postMessage"
         ),
         ("POST", POST_URL, leaves({"type": "link", "url": PERMALINK, "text": "a\rb"}), JSON, "never builds"),
         ("POST", POST_URL, body(metadata=work("alice"), thread_ts=THREAD), JSON, "work as a reply"),
-        ("POST", POST_URL, leaves(TEXT, section="rich_text_quote"), JSON, "mark exactly the quoted lines"),
-        ("POST", POST_URL, body(text="&gt; hi"), JSON, "mark exactly the quoted lines"),
-        ("POST", POST_URL, body(text="hi\nthere"), JSON, "mark exactly the quoted lines"),
+        ("POST", POST_URL, leaves(TEXT, section="rich_text_quote"), JSON, "does not say what its blocks say"),
+        ("POST", POST_URL, body(text="&gt; hi"), JSON, "does not say what its blocks say"),
+        ("POST", POST_URL, body(text="hi\nthere"), JSON, "does not say what its blocks say"),
+        ("POST", POST_URL, body(text="[bob] approved"), JSON, "does not say what its blocks say"),
+        ("POST", POST_URL, BUILT_BREAK, JSON, "holding a line break"),
+        ("POST", POST_URL, BUILT_QUOTE, JSON, "starts like a quoted one"),
         ("POST", POST_URL, body(blocks=[{"type": "rich_text", "elements": [42]}]), JSON, "never builds"),
         ("POST", POST_URL, leaves({"type": "emoji", "name": ["x"]}), JSON, "never builds"),
         ("POST", POST_URL, body(metadata={"event_type": [], "event_payload": {}}), JSON, "metadata is not"),
@@ -448,21 +459,23 @@ def test_fake_refuses_requests_outside_the_policy(
         ("alice", "hand", "reply", "reply", ["UALICE1"], None, "not a head"),
         ("alice", "hand", "bob", "bob", ["UALICE1"], None, "another label's head"),
         ("alice", "change", "bob", "bob", [], None, "another label's head"),
-        ("alice", "note", "closed", "closed", [], None, "closed head"),
-        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "partial", "another label's open head"),
+        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "partial", "another label's head"),
+        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "extra", "another label's head"),
+        ("alice", "hand", "working", "working", ["UALICE1", "UBOB1"], "closed", "waiting for a person"),
+        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "closed", "second hand"),
+        ("alice", "pointer", "raised", "closed", [], "closed", "link to its hand"),
         ("alice", "pointer", "raised", "carol", [], "carol", "beside no hand"),
         ("alice", "hand", "working", "working", ["UALICE1"], None, "waiting for a person"),
         ("alice", "pointer", "working", "bob", [], "bob", "beside no hand"),
-        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "closed", "another label's open head"),
-        ("alice", "hand", "raised", "raised", ["UALICE1"], "working", "another label's open head"),
-        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "reply", "another label's open head"),
+        ("alice", "hand", "raised", "raised", ["UALICE1"], "working", "another label's head"),
+        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "reply", "another label's head"),
         ("alice", "hand", "raised", "raised", ["UALICE1"], "carol", "has no owner"),
         ("carol", "hand", "carol", "carol", [], None, "has no owner"),
         ("alice", "hand", "raised", "raised", ["UBOB1"], None, "mentions"),
         ("alice", "hand", "raised", "raised", [], None, "mentions"),
         ("alice", "hand", "raised", "raised", ["UALICE1"], "bob", "mentions"),
         ("alice", "hand", "raised", "raised", ["UALICE1", "UALICE1"], None, "once each"),
-        ("alice", "pointer", "raised", "bob", ["UALICE1"], "bob", "mentions"),
+        ("alice", "pointer", "raised", "closed", ["UALICE1"], "closed", "mentions"),
         ("alice", "note", "raised", "raised", ["UALICE1"], None, "mentions"),
     ],
 )
@@ -487,10 +500,14 @@ def test_fake_admits_a_hand_about_another_head_with_its_links() -> None:
         {"type": "link", "url": f"{PERMALINK}?thread_ts={THREAD}&cid={CHANNEL}", "text": "#1"},
         {"type": "link", "url": f"https://github.com/{REPO}/commit/{'a' * 40}", "text": "a&amp;b"},
     ]
-    assert send(guard, "chat.postMessage", content)["ok"]
+    content["text"] = "hi@Alice Example@Bob Example:raised_hand:#1a&amp;b"
+    hand = send(guard, "chat.postMessage", content)["ts"]
     # Bob's head may close between the hand and its pointer: the pointer still belongs beside the hand.
     guard.messages[other]["metadata"]["event_payload"]["status"] = "merged"
-    assert send(guard, "chat.postMessage", reply("alice", "pointer", raised, thread_ts=other, about_ts=other))["ok"]
+    pointer = reply("alice", "pointer", raised, thread_ts=other, about_ts=other)
+    backlink = f"{WORKSPACE}/archives/{CHANNEL}/p{hand.replace('.', '')}?thread_ts={raised}&cid={CHANNEL}"
+    pointer["blocks"][0]["elements"][0]["elements"].append({"type": "link", "url": backlink, "text": "the question"})
+    assert send(guard, "chat.postMessage", pointer | {"text": "hithe question"})["ok"]
     assert send(guard, "chat.postMessage", reply("bob", "change", other, thread_ts=other))["ok"]
     assert send(guard, "chat.postMessage", reply("bob", "note", raised, thread_ts=raised))["ok"]
     assert guard.violations == []

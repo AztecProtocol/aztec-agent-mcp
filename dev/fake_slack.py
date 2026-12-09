@@ -4,11 +4,11 @@ The server exists so agents reach one channel and nothing else in the workspace.
 request: `POLICY` lists the only methods, verbs and parameters allowed, and `channel` is the only channel. Every
 write is checked in full: one `rich_text` block of the four element types the server builds, every string escaped,
 printable text, links only to this channel or the configured repository, and metadata of this app's three event
-types in exactly their shapes, and a fallback `text` that marks exactly the quoted lines. Work is posted only at
-the top level and an update only in the thread it names: a change or hand under its own label's head, a note,
-notice or answer under an open head, a pointer only under the other head of a hand its label raised. `user`
-elements appear only in a hand raised in the thread of its label's head waiting for a person, about at most one
-open head of another label, and mention exactly those heads' owners. An edit must keep a head a whole head of the
+types in exactly their shapes, and a fallback `text` that says what the blocks say. Work is posted only at the
+top level and an update only in the thread of a head: a change or hand under its own label's head, a pointer
+under the other head of a hand its label raised, linking to that hand. `user` elements appear only in a hand
+raised in the thread of its label's head waiting for a person, about at most one head of another label, once per
+pair, and mention exactly those heads' owners. An edit must keep a head a whole head of the
 same label. Anything else is recorded in `violations` and raised as `ConfinementViolation`. The server reports an
 unexpected exception as a tool error, so callers must also assert `violations == []` afterwards.
 
@@ -66,7 +66,6 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 # The longest each text field of work may be.
 WORDS = {"title": 60, "goal": 140, "reason": 200, "part_of": 80, "branch": 200}
 STATUS = frozenset({"working", "pr_open", "needs_person", "merged", "cancelled"})
-OPEN = frozenset({"working", "pr_open", "needs_person"})
 KINDS = frozenset({"note", "notice", "answer", "change", "hand", "pointer"})
 EMOJI = frozenset({"arrow_forward", "twisted_rightwards_arrows", "raised_hand", "white_check_mark", "x"})
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
@@ -189,6 +188,21 @@ def _payload_ok(event: str, payload: Any) -> bool:
         pair = kind in ("hand", "pointer") if about is not None else kind != "pointer"
         return stamps and kind in KINDS and pair and about != work
     return True
+
+
+def _stored(message: Mapping[str, Any], event: str) -> dict[str, Any] | None:
+    """The payload of `event` this app's bot stored with `message`, if it is exactly what this app writes."""
+    metadata = message.get("metadata")
+    if (
+        message.get("bot_id") != BOT_ID
+        or not isinstance(metadata, dict)
+        or metadata.keys() != {"event_type", "event_payload"}
+        or metadata["event_type"] != event
+        or not _payload_ok(event, metadata["event_payload"])
+    ):
+        return None
+    payload: dict[str, Any] = metadata["event_payload"]
+    return payload
 
 
 def _ts(message: Mapping[str, Any]) -> decimal.Decimal:
@@ -382,18 +396,21 @@ class FakeSlack:
 
     def _check_write(self, method: str, params: dict[str, Any]) -> None:
         users, urls = self._check_blocks(method, params["blocks"])
-        self._check_fallback(method, params["blocks"][0]["elements"], params["text"])
         event, payload = self._check_metadata(method, params["metadata"])
         expected: set[str] = set()
+        backlink = None
         if method == "chat.postMessage":
-            expected = self._check_post(params.get("thread_ts"), event, payload)
+            expected, backlink = self._check_post(params.get("thread_ts"), event, payload)
         if len(users) != len(set(users)) or set(users) != expected:
             self.violation(f"{method} mentions {users}, where only {sorted(expected)} may be, once each")
         for url in urls:
             if not (self._permalink.fullmatch(url) or self._repo_page.fullmatch(url)):
                 self.violation(f"{method} links to {url!r}")
+        if backlink is not None and urls != [backlink]:
+            self.violation(f"{method} posts a pointer that does not link to its hand, {backlink}")
         if method == "chat.update":
             self._check_edit(params)
+        self._check_fallback(method, params["blocks"][0]["elements"], params["text"])
 
     def _check_blocks(self, method: str, blocks: Any) -> tuple[list[str], list[str]]:
         """The users mentioned and the URLs linked; anything the composer never builds is a violation."""
@@ -441,15 +458,28 @@ class FakeSlack:
         return all(line.isprintable() for line in text.split("\n"))
 
     def _check_fallback(self, method: str, sections: list[dict[str, Any]], text: str) -> None:
-        quoted: list[bool] = []
+        """The fallback says what the blocks say: each built line as its parts read, a mention as `@` and a name, and
+        each quoted line marked with `&gt; `, which no built line may start with."""
+        lines: list[str] = []
         for section in sections:
-            words = "".join(leaf.get("text", "") for leaf in section["elements"] if leaf["type"] == "text")
-            quoted += [section["type"] == "rich_text_quote"] * (words.count("\n") + 1)
-        lines = text.split("\n")
-        if len(lines) != len(quoted) or any(
-            line.startswith("&gt; ") != q for line, q in zip(lines, quoted, strict=True)
-        ):
-            self.violation(f"{method} text does not mark exactly the quoted lines with '&gt; ': {text!r}")
+            if section["type"] == "rich_text_quote":
+                quoted = "".join(leaf["text"] for leaf in section["elements"]).split("\n")
+                lines += [re.escape("&gt; " + line) for line in quoted]
+                continue
+            built = [""]
+            for leaf in section["elements"]:
+                if leaf["type"] == "text" and "\n" in leaf["text"]:
+                    if leaf["text"] != "\n":
+                        self.violation(f"{method} builds a line holding a line break: {leaf['text']!r}")
+                    built.append("")
+                    continue
+                if leaf["type"] == "text" and not built[-1] and leaf["text"].startswith("&gt; "):
+                    self.violation(f"{method} builds a line that starts like a quoted one: {leaf['text']!r}")
+                shown = {"emoji": f":{leaf.get('name')}:", "user": "@"}.get(leaf["type"], leaf.get("text", ""))
+                built[-1] += re.escape(shown) + ("[^\n]+?" if leaf["type"] == "user" else "")
+            lines += built
+        if not re.fullmatch("\n".join(lines), text):
+            self.violation(f"{method} text does not say what its blocks say: {text!r}")
 
     def _check_metadata(self, method: str, metadata: Any) -> tuple[str, dict[str, Any]]:
         event = metadata.get("event_type") if isinstance(metadata, dict) else None
@@ -465,30 +495,32 @@ class FakeSlack:
     def _head(self, ts: str) -> dict[str, Any] | None:
         """The work payload of the head at `ts`, if this app wrote one there in full."""
         message = self.messages.get(ts)
-        if message is None or message.get("bot_id") != BOT_ID or message.get("thread_ts", ts) != ts:
+        if message is None or message.get("thread_ts", ts) != ts:
             return None
-        metadata = message.get("metadata") or {}
-        payload = metadata.get("event_payload")
-        return payload if metadata.get("event_type") == "xcomms_work" and _payload_ok("xcomms_work", payload) else None
+        return _stored(message, "xcomms_work")
 
-    def _raised(self, work_ts: str, label: str, about: str) -> bool:
-        """Whether `label` has a hand about `about` in the thread of `work_ts`."""
-        hand = {"v": 1, "label": label, "kind": "hand", "work_ts": work_ts, "about_ts": about}
-        return any(
-            m.get("thread_ts") == work_ts
-            and m["ts"] != work_ts
-            and m.get("bot_id") == BOT_ID
-            and m.get("metadata") == {"event_type": "xcomms_update", "event_payload": hand}
-            for m in self.messages.values()
-        )
+    def _hands(self, label: str, about: str) -> list[dict[str, Any]]:
+        """Every whole hand `label` raised about `about`, each in the thread of the head it names."""
+        hands = []
+        for message in self.messages.values():
+            hand = _stored(message, "xcomms_update")
+            if (
+                hand is not None
+                and (hand["label"], hand["kind"], hand.get("about_ts")) == (label, "hand", about)
+                and message.get("thread_ts") == hand["work_ts"] != message["ts"]
+            ):
+                hands.append(message)
+        return hands
 
-    def _check_post(self, thread_ts: Any, event: str, payload: dict[str, Any]) -> set[str]:
-        """Refuses a post outside where its event belongs; returns the members a hand must mention."""
+    def _check_post(self, thread_ts: Any, event: str, payload: dict[str, Any]) -> tuple[set[str], str | None]:
+        """Refuses a post outside where its event belongs; returns the members a hand must mention, and the one link
+        a pointer must carry. Whether a head is open is the tools' check before they write: a head may close between
+        that check and the write, so only ownership and placement are checked here."""
         method = "chat.postMessage"
         if event == "xcomms_work" and thread_ts is not None:
             self.violation(f"{method} posts work as a reply in {thread_ts!r}")
         if event != "xcomms_update":
-            return set()
+            return set(), None
         kind, label, work_ts, about = payload["kind"], payload["label"], payload["work_ts"], payload.get("about_ts")
         if thread_ts != (about if kind == "pointer" else work_ts):
             self.violation(f"{method} posts a {kind} outside the thread it names, in {thread_ts!r}")
@@ -498,24 +530,25 @@ class FakeSlack:
         own = source["label"] == label
         if kind in ("change", "hand", "pointer") and not own:
             self.violation(f"{method} posts a {kind} for {label} in the thread of another label's head")
-        if kind in ("note", "notice", "answer") and source["status"] not in OPEN:
-            self.violation(f"{method} posts a {kind} under a closed head")
+        other = self._head(about) if about is not None else None
+        if about is not None and (other is None or other["label"] == label):
+            self.violation(f"{method} posts a {kind} about {about}, which is not another label's head")
         if kind == "pointer" and isinstance(about, str):
-            # The other head may have closed since the hand: the pointer follows the hand, not the head.
-            other = self._head(about)
-            if other is None or other["label"] == label or not self._raised(work_ts, label, about):
+            hands = [hand for hand in self._hands(label, about) if hand["thread_ts"] == work_ts]
+            if not hands:
                 self.violation(f"{method} posts a pointer about {about} beside no hand about it")
+            thread = f"?thread_ts={work_ts}&cid={self.channel}"
+            return set(), f"{WORKSPACE}/archives/{self.channel}/p{hands[0]['ts'].replace('.', '')}{thread}"
         if kind != "hand":
-            return set()
+            return set(), None
         if source["status"] != "needs_person":
             self.violation(f"{method} posts a hand for {work_ts}, not {label}'s head waiting for a person")
         owners = {self._owner_id(method, label)}
-        if about is not None:
-            other = self._head(about)
-            if other is None or other["label"] == label or other["status"] not in OPEN:
-                self.violation(f"{method} posts a hand about {about}, which is not another label's open head")
+        if other is not None and isinstance(about, str):
+            if self._hands(label, about):
+                self.violation(f"{method} raises a second hand for {label} about {about}")
             owners.add(self._owner_id(method, str(other["label"])))
-        return owners
+        return owners, None
 
     def _check_edit(self, params: dict[str, Any]) -> None:
         if not isinstance(params.get("ts"), str) or params["metadata"]["event_type"] != "xcomms_work":
