@@ -3,17 +3,18 @@
 The server exists so agents reach one channel and nothing else in the workspace. The fake enforces that on every
 request: `POLICY` lists the only methods, verbs and parameters allowed, and `channel` is the only channel. Every
 write is checked in full: one `rich_text` block of the four element types the server builds, printable text as
-written; a head exactly as the fake builds it from its metadata alone; any other post in a shape its tool builds for its
-kind, starting with its own label after its kind's marker on a reply, bold there and on the line naming a change's
-or hand's quoted note, with a refs line only on a note, notice or answer and exactly as post_update writes it;
-links only to this channel or the configured repository; metadata of this app's three event types in exactly
-their shapes; and a fallback `text` that says what the blocks say, entity-escaped. Work is posted only at the
-top level and an update only in the thread of a head: a change or hand under its own label's head, a pointer
-under the other head of a hand its label raised, linking to that hand. `user` elements appear only in a hand
-raised in the thread of its label's head waiting for a person, about at most one head of another label, once per
-pair, and mention exactly its label's owner and that head's owner, if that label has one. An edit must keep a head a
-whole head of the same label. Anything else is recorded in `violations` and raised as `ConfinementViolation`. The
-server reports an unexpected exception as a tool error, so callers must also assert `violations == []` afterwards.
+written; a head exactly as the fake builds it from its metadata alone; any other post exactly in a shape its tool
+builds for its kind: a change's rows as its head now reads, a hand's lead and whom it asks about what, a pointer's
+link to its hand, a refs line only on a note, notice or answer and as post_update writes it, and bold only on the
+labels the server writes; links only to this channel or the configured repository; metadata of this app's three
+event types in exactly their shapes; and a fallback `text` that says what the blocks say, entity-escaped. Work is
+posted only at the top level and an update only in the thread of a head: a change or hand under its own label's
+head, a pointer under the other head of a hand its label raised, linking to that hand. `user` elements appear
+only in a hand raised in the thread of its label's head waiting for a person, about at most one head of another
+label, once per pair, and mention exactly its label's owner and that head's owner, if that label has one. An edit
+must keep a head a whole head of the same label. Anything else is recorded in `violations` and raised as
+`ConfinementViolation`. The server reports an unexpected exception as a tool error, so callers must also assert
+`violations == []` afterwards.
 
 The fake checks its own rules independently of the server's models, so a mistake in one is not repeated in the other.
 
@@ -108,7 +109,7 @@ EMOJI = frozenset({"arrow_forward", "twisted_rightwards_arrows", "raised_hand", 
 # The only thing before a post's label: the emoji marker of a reply the server writes for a caller, by its kind, and
 # nowhere else in any post.
 MARKERS = {"change": "repeat", "hand": "hand", "pointer": "point_right"}
-# Every emoji element the composer builds; `_check_byline` holds the markers to their one place.
+# Every emoji element the composer builds; `_check_shape` holds each to its place.
 ALL_EMOJI = EMOJI | frozenset(MARKERS.values())
 BREAK = {"type": "text", "text": "\n"}
 # A thread reply also sent to the channel: history lists it as well as its thread.
@@ -210,6 +211,21 @@ def _bold(text: str) -> dict[str, Any]:
 
 def _plain(text: str) -> dict[str, Any]:
     return {"type": "text", "text": text}
+
+
+def _emoji(name: str) -> dict[str, Any]:
+    return {"type": "emoji", "name": name}
+
+
+def _lines(leaves: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """`leaves` split at each line break."""
+    lines: list[list[dict[str, Any]]] = [[]]
+    for leaf in leaves:
+        if leaf == BREAK:
+            lines.append([])
+        else:
+            lines[-1].append(leaf)
+    return lines
 
 
 def _spaced(leaves: list[Any], n: int) -> bool:
@@ -552,19 +568,17 @@ class FakeSlack:
             if params["blocks"][0]["elements"] != [{"type": "rich_text_section", "elements": self._drawn(payload)}]:
                 self.violation(f"{method} does not show a head exactly as its metadata says: {params['blocks']!r}")
         else:
-            self._check_byline(method, params["blocks"][0]["elements"], event, payload)
-            self._check_shape(method, params["blocks"][0]["elements"], event, payload)
+            self._check_shape(method, params["blocks"][0]["elements"], event, payload, backlink)
 
     def _drawn(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
         """A head as its metadata alone says it reads, row by row, from the fake's own tables: its label and its title
         in bold, the one caller text ever styled, then its PR, status, goal, reason and part of, each after its bold
         label."""
         pr, emoji, name = payload.get("pr"), *SHOWN[payload["status"]]
-        link = {"type": "link", "url": f"https://github.com/{self.repo}/pull/{pr}", "text": f"#{pr}"}
         rows = [
             [_bold(f"[{payload['label']}]"), _plain(" "), _bold(payload["title"])],
-            [_bold("PR:"), *([_plain(" none yet")] if pr is None else [_plain(" "), link])],
-            [_bold("Status:"), _plain(" "), {"type": "emoji", "name": emoji}, _plain(f" · {name}")],
+            [_bold("PR:"), *([_plain(" none yet")] if pr is None else [_plain(" "), self._pull(pr)])],
+            [_bold("Status:"), _plain(" "), _emoji(emoji), _plain(f" · {name}")],
             [_bold("Goal:"), _plain(f" {payload['goal']}")],
             [_bold("Reason:"), _plain(f" {payload['reason']}")],
         ]
@@ -572,22 +586,29 @@ class FakeSlack:
             rows.append([_bold("Part of:"), _plain(f" {payload['part_of']}")])
         return [leaf for n, row in enumerate(rows) for leaf in [*([BREAK] if n else []), *row]]
 
-    def _check_shape(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
+    def _pull(self, pr: int) -> dict[str, Any]:
+        return {"type": "link", "url": f"https://github.com/{self.repo}/pull/{pr}", "text": f"#{pr}"}
+
+    def _check_shape(
+        self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any], backlink: str | None
+    ) -> None:
         """A post other than a head is exactly a shape its tool builds for its kind, with nothing before, between or
-        after: a message, note, notice or answer is its label and the caller's one line, or its label's line and the
-        caller's lines quoted, and only a note, notice or answer may end with a refs line, inside its one section or
-        after its quote; a change is its own section, then, with a note, its lead's line and the quote, which a hand
-        always ends with; a pointer is its own section."""
+        after. A message, note, notice or answer is its bold label and the caller's one line, or its label's line and
+        the caller's lines quoted; only a note, notice or answer may end with a refs line, inside its one section or
+        after its quote. A change or a hand is as `_changed` holds it. A pointer is its marker, its label and a plain
+        sentence, then the link to its hand, on one line."""
         kind = payload["kind"] if event == "xcomms_update" else "message"
         quotes = [section["type"] == "rich_text_quote" for section in sections]
         first = sections[0]["elements"]
+        label = _bold(f"[{payload['label']}]")
         if kind in LEADS:
-            lead = [BREAK, _bold(LEADS[kind]), BREAK]
-            shaped = (quotes == [False, True] and first[-3:] == lead) or (kind == "change" and quotes == [False])
+            shaped = self._changed(kind, first, quotes, payload)
         elif kind == "pointer":
-            shaped = quotes == [False]
+            link = {"type": "link", "url": backlink, "text": "the question"}
+            line = [_emoji(MARKERS[kind]), _plain(" "), label, _plain(" raised a hand about this work: "), link]
+            shaped = sections == [{"type": "rich_text_section", "elements": line}]
         else:
-            label, refers = _bold(f"[{payload['label']}]"), kind in REFERRING
+            refers = kind in REFERRING
             if quotes == [False]:
                 cut = first.index(BREAK) if BREAK in first else len(first)
                 said, refs = first[:cut], first[cut + 1 :]
@@ -606,14 +627,70 @@ class FakeSlack:
         if not shaped:
             self.violation(f"{method} is not a {kind} as its tool builds one: {sections!r}")
 
+    def _changed(self, kind: str, first: list[dict[str, Any]], quotes: list[bool], payload: dict[str, Any]) -> bool:
+        """Whether a change's or hand's first section is as update_work writes it, quoted as `quotes` say. A change
+        starts with its marker and label, then the first row it changed, on one line; a hand with its marker, label,
+        bold lead and whom it asks about what, its rows below. The rows are the head's, in its order, each exactly as
+        the head now reads, a status row free only in the status it left. A note follows its bold lead's line, alone
+        in a quote: a change may come without one, a hand never does."""
+        quoted = quotes == [False, True]
+        lines = _lines(first)
+        if quoted and lines[-2:] == [[_bold(LEADS[kind])], []]:
+            lines = lines[:-2]
+        elif quoted or kind == "hand" or quotes != [False]:
+            return False
+        start = [_emoji(MARKERS[kind]), _plain(" "), _bold(f"[{payload['label']}]"), _plain(" ")]
+        head = self._head(payload["work_ts"])
+        if not lines or head is None:
+            return False
+        if kind == "hand":
+            rows = lines[1:] if lines[0] == [*start, *self._asked(payload)] else None
+        else:
+            rows = [lines[0][len(start) :], *lines[1:]] if lines[0][: len(start)] == start else None
+        if rows is None:
+            return False
+        shown = self._rows(head, kind)
+        places = [next((n for n, admitted in enumerate(shown) if row in admitted), -1) for row in rows]
+        return -1 not in places and places == sorted(set(places))
+
+    def _rows(self, head: dict[str, Any], kind: str) -> list[list[list[dict[str, Any]]]]:
+        """Every line each row of a change may read, in the head's order, given the head as the change left it: its
+        pull request, its status reached from any other, its goal. A hand has no status row: its lead says it."""
+        pr, (emoji, name) = head.get("pr"), SHOWN[head["status"]]
+        moved = [
+            [_bold("Status:"), _plain(" "), _emoji(was), _plain(" → "), _emoji(emoji), _plain(f" {name}")]
+            for was, _ in SHOWN.values()
+            if was != emoji and kind != "hand"
+        ]
+        return [
+            [] if pr is None else [[_bold("PR:"), _plain(" "), self._pull(pr)]],
+            moved,
+            [[_bold("Goal:"), _plain(f" {head['goal']}")]],
+        ]
+
+    def _asked(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        """A hand's bold lead, then its label's owner, then the owner of the head it is about when that label has
+        another one, then that head's link under its label and title."""
+        own = self.owners.get(payload["label"])
+        asked = [_bold("Needs a person:"), _plain(" "), {"type": "user", "user_id": own}]
+        about = payload.get("about_ts")
+        other = self._head(about) if about is not None else None
+        if about is not None and other is not None:
+            theirs = self.owners.get(str(other["label"]))
+            if theirs is not None and theirs != own:
+                asked += [_plain(" and "), {"type": "user", "user_id": theirs}]
+            url = f"{WORKSPACE}/archives/{self.channel}/p{about.replace('.', '')}"
+            asked += [_plain(", about "), {"type": "link", "url": url, "text": f"[{other['label']}] {other['title']}"}]
+        return asked
+
     def _refs(self, leaves: list[dict[str, Any]]) -> bool:
-        """Whether `leaves` are a refs line as post_update writes it: plain "Refs: ", then one to REFS_MAX links, each
-        with the text the tool writes for its target, one plain " · " between each two."""
-        links = leaves[1::2]
+        """Whether `leaves` are a refs line as post_update writes it: "Refs:" in bold and a space, then one to REFS_MAX
+        links, each with the text the tool writes for its target, one plain " · " between each two."""
+        links = leaves[2::2]
         return (
             0 < len(links) <= REFS_MAX
-            and leaves[:1] == [_plain("Refs: ")]
-            and leaves[2::2] == [_plain(" · ")] * (len(links) - 1)
+            and leaves[:2] == [_bold("Refs:"), _plain(" ")]
+            and leaves[3::2] == [_plain(" · ")] * (len(links) - 1)
             and all(link["type"] == "link" and link["text"] == self._ref_text(link["url"]) for link in links)
         )
 
@@ -623,27 +700,6 @@ class FakeSlack:
             if match := pattern.fullmatch(url):
                 return text.format(*match.groups())
         return None
-
-    def _check_byline(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
-        """A post other than a head starts with its own label in bold, after its kind's marker if it has one, carries no
-        other marker, and styles nothing else but its kind's lead, once, alone on the last line before the quote it
-        names."""
-        marker = MARKERS.get(payload.get("kind", "")) if event == "xcomms_update" else None
-        label = {"type": "text", "text": f"[{payload['label']}]", "style": {"bold": True}}
-        start = [{"type": "emoji", "name": marker}, {"type": "text", "text": " "}, label] if marker else [label]
-        first = sections[0]["elements"] if sections[0]["type"] == "rich_text_section" else []
-        apart = len(first) > len(start) and (first[len(start)] == BREAK or _spaced(first, len(start)))
-        styled = [n for n, leaf in enumerate(first) if "style" in leaf][1:]
-        quoted = len(sections) > 1 and sections[1]["type"] == "rich_text_quote"
-        lead = LEADS.get(payload.get("kind", "")) if event == "xcomms_update" and quoted else None
-        if lead and first[-3:] == [BREAK, {"type": "text", "text": lead, "style": {"bold": True}}, BREAK]:
-            styled = styled[:-1]
-        elsewhere = any("style" in leaf for section in sections[1:] for leaf in section["elements"])
-        if first[: len(start)] != start or not apart or styled or elsewhere:
-            self.violation(f"{method} does not start with {start!r} alone in bold and set apart: {sections!r}")
-        leaves = [leaf for section in sections for leaf in section["elements"]]
-        if sum(leaf["type"] == "emoji" and leaf["name"] in MARKERS.values() for leaf in leaves) != bool(marker):
-            self.violation(f"{method} carries a marker other than the one starting a reply of its kind: {sections!r}")
 
     def _check_blocks(self, method: str, blocks: Any) -> tuple[list[str], list[str]]:
         """The users mentioned and the URLs linked; anything the composer never builds is a violation."""
