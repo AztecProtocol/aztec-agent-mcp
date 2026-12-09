@@ -113,9 +113,9 @@ BREAK = {"type": "text", "text": "\n"}
 BROADCAST = "thread_broadcast"
 # Slack hands a post's `text` back with emoji characters as shortcodes; these are the ones observed.
 SHORTCODES = {"\U0001f501": ":repeat:", "\u270b": ":hand:", "\U0001f449": ":point_right:"}
-# A head's field labels in order, each shown exactly when its metadata holds the field: besides a post's own label, a
-# head's title and a reply's lead, the only bold text the server writes.
-FIELDS = {"Status:": "status", "Goal:": "goal", "Reason:": "reason", "Part of:": "part_of", "PR:": "pr"}
+# A head's field labels in order, each shown exactly when its metadata holds the field, or always (None): besides a
+# post's own label, a head's title and a reply's lead, the only bold text the server writes.
+FIELDS = {"PR:": None, "Status:": "status", "Goal:": "goal", "Reason:": "reason", "Part of:": "part_of"}
 # What may name the quoted note of a change or a hand, on its own line right before the quote.
 LEADS = {"change": "Note:", "hand": "Question:"}
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
@@ -316,6 +316,7 @@ class FakeSlack:
         self.channel = channel
         self.policy = policy
         self.scopes = scopes
+        self.repo = repo
         # Label to member id, as the host's owner files say: the only people a raised hand may mention.
         self.owners = dict(owners or {})
         self.messages: dict[str, dict[str, Any]] = {}
@@ -522,7 +523,14 @@ class FakeSlack:
             self._check_head(method, params["blocks"][0]["elements"], payload)
 
     def _check_head(self, method: str, sections: list[dict[str, Any]], payload: dict[str, Any]) -> None:
-        """A head's status line shows the status its metadata holds."""
+        """A head's second line is its PR, linked exactly when its metadata holds one and to that number, and its
+        status line shows the status its metadata holds."""
+        lines = _lines(sections[0]["elements"])
+        pr = payload.get("pr")
+        link = {"type": "link", "url": f"https://github.com/{self.repo}/pull/{pr}", "text": f"#{pr}"}
+        shown = [{"type": "text", "text": " none yet"}] if pr is None else [{"type": "text", "text": " "}, link]
+        if lines[1:2] != [[{"type": "text", "text": "PR:", "style": {"bold": True}}, *shown]]:
+            self.violation(f"{method} shows a head whose metadata holds PR {pr!r} with another PR line")
         emoji, name = SHOWN[payload["status"]]
         status = [
             {"type": "text", "text": "Status:", "style": {"bold": True}},
@@ -530,7 +538,7 @@ class FakeSlack:
             {"type": "emoji", "name": emoji},
             {"type": "text", "text": f" · {name}"},
         ]
-        if status not in _lines(sections[0]["elements"]):
+        if status not in lines:
             self.violation(f"{method} shows a head whose metadata says {payload['status']!r} as another status")
 
     def _check_byline(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
@@ -552,7 +560,7 @@ class FakeSlack:
         lead = LEADS.get(payload.get("kind", "")) if event == "xcomms_update" and quoted else None
         if lead and first[-3:] == [BREAK, {"type": "text", "text": lead, "style": {"bold": True}}, BREAK]:
             styled = styled[:-1]
-        held = [name for name, key in FIELDS.items() if event == "xcomms_work" and payload.get(key) is not None]
+        held = [name for name, key in FIELDS.items() if head and (key is None or payload.get(key) is not None)]
         fields = [first[n] for n in styled] == [
             {"type": "text", "text": name, "style": {"bold": True}} for name in held
         ]
