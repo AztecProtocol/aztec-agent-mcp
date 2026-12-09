@@ -21,5 +21,8 @@ LIMITS = MappingProxyType(
         "list_pages_max": 5,
         "page_size": 200,
         "scan_pages_max": 25,
+        "people_since_max": 5,
+        "people_since_pages": 2,
+        "people_since_seconds": 3,
     }
 )

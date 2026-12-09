@@ -1,27 +1,15 @@
-from collections.abc import Mapping
 from typing import Annotated, Any
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from pydantic import Field
 
-from aztec_agent_mcp.compose import words
 from aztec_agent_mcp.context import ToolContext, caller
 from aztec_agent_mcp.fields import Ts
 from aztec_agent_mcp.limits import LIMITS
-from aztec_agent_mcp.metadata import Update, Work
-from aztec_agent_mcp.owners import Owner
-from aztec_agent_mcp.trust import Provenance, author, provenance
+from aztec_agent_mcp.views import viewer
 
 Limit = Annotated[int, Field(ge=1, le=LIMITS["read_max"])]
-PASSED_THROUGH = ("ts", "thread_ts", "reply_count", "latest_reply")
-
-
-def text_of(message: Mapping[str, Any], origin: Provenance) -> str:
-    """An agent's own words, without the label, quoting and escaping this app added; anything else as Slack
-    stored it."""
-    text = str(message.get("text", ""))
-    return words(str(origin.label), text) if origin.kind == "agent" else text
 
 
 def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
@@ -44,7 +32,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         `text` is a post's words without the `[label]` this server puts first, and on a change, hand or pointer it
         writes, without that reply's marker too; tell posts apart by `from` and `kind`, never by `text`. A change's
         note follows a `Note:` line, a hand's question a `Question:` line. Slack returns emoji as `:shortcode:`."""
-        mine = ctx.owner(caller(context))
+        view = viewer(ctx, caller(context))
         params: dict[str, Any] = {"limit": limit}
         if after_ts:
             params["oldest"] = after_ts
@@ -54,26 +42,6 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
             data = await ctx.slack.replies(thread_ts, **params)
         else:
             data = await ctx.slack.history(**params)
-        owners: dict[str, Owner | None] = {}
-
-        def view(message: Mapping[str, Any]) -> dict[str, Any]:
-            origin = provenance(message, ctx.identity)
-            owner = None
-            if origin.label is not None:
-                if origin.label not in owners:
-                    owners[origin.label] = ctx.owner(origin.label)
-                owner = owners[origin.label]
-            item = {key: message[key] for key in PASSED_THROUGH if key in message}
-            item["text"] = text_of(message, origin)
-            item["from"] = author(origin, owner)
-            item["is_my_owner"] = origin.kind == "person" and mine is not None and origin.user_id == mine.user_id
-            item["permalink"] = ctx.permalink(str(message["ts"]), message.get("thread_ts"))
-            if isinstance(origin.payload, Work):
-                item["work"] = origin.payload.model_dump(exclude={"v", "label"})
-            elif isinstance(origin.payload, Update):
-                item.update(origin.payload.model_dump(include={"kind", "work_ts", "about_ts"}, exclude_none=True))
-            return item
-
         return {
             "messages": [view(message) for message in data["messages"]],
             "next_cursor": data.get("response_metadata", {}).get("next_cursor") or None,

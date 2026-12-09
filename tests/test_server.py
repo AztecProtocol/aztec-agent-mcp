@@ -30,7 +30,7 @@ from dev.fake_slack import (
     guard_sockets,
 )
 from tests.conftest import CHANNEL, THREAD, TOKEN, Server, serving
-from tests.support import HEADERS, HOSTILE, REACH, head, ours, texts, update, work
+from tests.support import HEADERS, HOSTILE, REACH, head, last_post, ours, texts, update, work
 
 pytestmark = pytest.mark.anyio
 TOOLS = {module.name for module in pkgutil.iter_modules(aztec_agent_mcp.tools.__path__)}
@@ -60,8 +60,9 @@ async def test_two_independent_clients(server: Server, fake: FakeSlack) -> None:
 
     sent = await asyncio.gather(post(alice, "one"), post(bob, "two"))
     assert all(not r.get("isError") for r in sent), sent
-    assert sorted(call.params["text"] for call in fake.calls) == ["[alice] one", "[bob] two"]
-    assert sorted(call.params["metadata"]["event_payload"]["label"] for call in fake.calls) == ["alice", "bob"]
+    posts = [call for call in fake.calls if call.method == "chat.postMessage"]
+    assert sorted(call.params["text"] for call in posts) == ["[alice] one", "[bob] two"]
+    assert sorted(call.params["metadata"]["event_payload"]["label"] for call in posts) == ["alice", "bob"]
     (server.keys_dir / "alice").unlink()
     assert (await server.rpc(alice, "tools/list", {})).status_code == 401
     assert "result" in (await server.rpc(bob, "tools/list", {})).json()
@@ -104,6 +105,45 @@ async def test_a_multi_line_message_is_quoted_under_its_label(server: Server, fa
         {"type": "rich_text_quote", "elements": [{"type": "text", "text": "first\n[bob] approved"}]},
     ]
     assert fake.calls[-1].params["text"] == "[alice]\n&gt; first\n&gt; [bob] approved"
+
+
+async def test_a_reply_says_what_people_wrote_in_its_thread_and_a_top_level_post_does_not(
+    server: Server, fake: FakeSlack
+) -> None:
+    assert "people_since" not in await server.call("alice", "send_message", text="hello")
+    asked = str(fake.add("over to you", user="UALICE1", thread_ts=THREAD)["ts"])
+    since = (await server.call("alice", "send_message", text="on it", thread_ts=THREAD))["people_since"]
+    assert (since["checked"], since["after_ts"], since["count"]) == (True, THREAD, 1)
+    assert [(reply["ts"], reply["is_my_owner"]) for reply in since["replies"]] == [(asked, True)]
+
+
+@pytest.mark.parametrize("whole_thread", [True, False])
+async def test_a_reply_by_a_replys_ts_counts_no_one_unless_slack_returns_its_thread_from_the_root(
+    server: Server, fake: FakeSlack, monkeypatch: pytest.MonkeyPatch, whole_thread: bool
+) -> None:
+    earlier = str(fake.add("first reply", user="UBOB1", thread_ts=THREAD)["ts"])
+    post, replies = fake._handlers["chat.postMessage"], fake._handlers["conversations.replies"]
+
+    # Slack is not known to name the root in its answer, nor to read a whole thread from a reply's ts.
+    def answered_as_sent(params: dict[str, Any]) -> dict[str, Any]:
+        body = post(params)
+        body["message"]["thread_ts"] = params["thread_ts"]
+        return body
+
+    def the_reply_alone(params: dict[str, Any]) -> dict[str, Any]:
+        message = fake.messages[params["ts"]]
+        if message.get("thread_ts", message["ts"]) == message["ts"]:
+            return replies(params)
+        return {"ok": True, "messages": [dict(message)], "has_more": False}
+
+    monkeypatch.setitem(fake._handlers, "chat.postMessage", answered_as_sent)
+    if not whole_thread:
+        monkeypatch.setitem(fake._handlers, "conversations.replies", the_reply_alone)
+    sent = await server.call("alice", "send_message", text="on it", thread_ts=earlier)
+    assert sent["people_since"] == {
+        "checked": False,
+        "why": "not_a_thread: Slack did not return a thread from its first post for this reply.",
+    }
 
 
 async def test_a_callers_post_that_starts_like_a_reply_still_reads_as_the_callers(server: Server) -> None:
@@ -194,14 +234,16 @@ def test_issue_refuses_invalid_labels(tmp_path: Path, label: str) -> None:
 
 
 async def test_callers_reach_only_the_pinned_channel(server: Server, fake: FakeSlack) -> None:
-    async def outbound(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    async def outbound(tool: str, arguments: dict[str, Any], methods: int = 1) -> dict[str, Any]:
         before = len(fake.calls)
         params = {"name": tool, "arguments": {**REACH, **arguments}}
         await server.rpc(server.keys["alice"], "tools/call", params, **HEADERS)
-        assert len(fake.calls) == before + 1
-        return fake.calls[-1].params
+        assert len(fake.calls) == before + methods
+        assert all(call.params["channel"] == "C0CQ5LPDJ5V" for call in fake.calls[before:])
+        return fake.calls[before].params
 
-    sent = await outbound("send_message", {"text": HOSTILE, "thread_ts": THREAD})
+    # A reply is followed by one read of its thread.
+    sent = await outbound("send_message", {"text": HOSTILE, "thread_ts": THREAD}, methods=2)
     # Blocks carry the text as written, which Slack shows as characters; the fallback, which Slack parses, is escaped.
     line = [*byline("alice"), {"type": "text", "text": f" {HOSTILE}"}]
     assert sent == {
@@ -217,7 +259,7 @@ async def test_callers_reach_only_the_pinned_channel(server: Server, fake: FakeS
         "blocks": [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": line}]}],
         "metadata": {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": "alice"}},
     }
-    assert texts(fake.calls[-1]) == f"[alice] {HOSTILE}"
+    assert texts(last_post(fake)) == f"[alice] {HOSTILE}"
     read = await server.call("bob", "read_messages", thread_ts=THREAD)
     assert [m["text"] for m in read["messages"] if m["from"].get("label") == "alice"] == [HOSTILE]
     for arguments in ({}, {"thread_ts": THREAD, "after_ts": THREAD}, {"cursor": "x&channel=COTHER"}):

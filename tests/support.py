@@ -38,6 +38,11 @@ def write_owners(directory: Path, owners: dict[str, Owner]) -> None:
         (directory / f"{label}.json").write_text(json.dumps({"name": owner.name, "user_id": owner.user_id}))
 
 
+def last_post(fake: FakeSlack) -> Call:
+    """The newest chat.postMessage call; a post in a thread is followed by a read of that thread."""
+    return next(call for call in reversed(fake.calls) if call.method == "chat.postMessage")
+
+
 def texts(call: Call) -> str:
     """Every text a write put in its blocks, in order, as sent."""
 

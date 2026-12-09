@@ -4,7 +4,7 @@ import pytest
 
 from dev.fake_slack import BOT_ID, BOT_USER, EPOCH, REPO, FakeSlack
 from tests.conftest import Server
-from tests.support import HEADERS, HOSTILE, REACH, head, ours, texts, update, work
+from tests.support import HEADERS, HOSTILE, REACH, head, last_post, ours, texts, update, work
 
 pytestmark = pytest.mark.anyio
 
@@ -14,7 +14,7 @@ def writes(fake: FakeSlack) -> list[str]:
 
 
 def users(fake: FakeSlack) -> list[str]:
-    elements = fake.calls[-1].params["blocks"][0]["elements"]
+    elements = last_post(fake).params["blocks"][0]["elements"]
     return [leaf["user_id"] for section in elements for leaf in section["elements"] if leaf["type"] == "user"]
 
 
@@ -112,6 +112,42 @@ async def test_a_hand_about_another_head_pages_both_owners_once_and_leaves_a_poi
         error = await server.error("alice", "update_work", ts=ts, status="needs_person", note="Again?", about=theirs)
         assert error.startswith("already_raised")
     assert len(writes(fake)) == before
+
+
+async def test_people_since_reads_the_callers_own_thread_from_its_last_post_or_its_head(
+    server: Server, fake: FakeSlack
+) -> None:
+    mine, theirs = head(fake, "alice"), head(fake, "bob")
+    asked = str(fake.add("why this way?", user="UBOB1", thread_ts=mine)["ts"])
+    fake.add("a question for bob", user="UBOB1", thread_ts=theirs)
+    changed = await server.call("alice", "update_work", ts=mine, pr=201)
+    since = changed["people_since"]
+    assert (since["checked"], since["after_ts"], since["count"]) == (True, mine, 1)
+    assert [reply["ts"] for reply in since["replies"]] == [asked]
+    # The pointer's thread is the other label's: what people wrote there is not this caller's to answer.
+    raised = await server.call("alice", "update_work", ts=mine, status="needs_person", note="Same file?", about=theirs)
+    assert raised["people_since"] == {"checked": True, "after_ts": changed["reply_ts"], "count": 0, "replies": []}
+
+
+async def test_a_pointer_never_moves_the_window_in_the_thread_it_was_left_in(server: Server, fake: FakeSlack) -> None:
+    mine, theirs = head(fake, "alice"), head(fake, "bob")
+    stop = str(fake.add("Please stop", user="UBOB1", thread_ts=theirs)["ts"])
+    await server.call("alice", "update_work", ts=mine, status="needs_person", note="Same file?", about=theirs)
+    notice = await server.call("alice", "post_update", ts=theirs, text="waiting on the answer", kind="notice")
+    since = notice["people_since"]
+    assert (since["after_ts"], [reply["ts"] for reply in since["replies"]]) == (theirs, [stop])
+
+
+async def test_every_post_or_update_of_the_caller_starts_the_next_window(server: Server, fake: FakeSlack) -> None:
+    mine = (await server.call("alice", "declare_work", title="alice work", goal="a goal", reason="why"))["ts"]
+    changed = await server.call("alice", "update_work", ts=mine, goal="a new goal")
+    asked = str(fake.add("why the new goal?", user="UBOB1", thread_ts=mine)["ts"])
+    note = (await server.call("alice", "post_update", ts=mine, text="because of the review"))["people_since"]
+    assert (note["after_ts"], [reply["ts"] for reply in note["replies"]]) == (changed["reply_ts"], [asked])
+    updated = await server.call("alice", "update_work", ts=mine, pr=201)
+    again = str(fake.add("is it ready?", user="UBOB1", thread_ts=mine)["ts"])
+    since = (await server.call("alice", "update_work", ts=mine, status="working"))["people_since"]
+    assert (since["after_ts"], [reply["ts"] for reply in since["replies"]]) == (updated["reply_ts"], [again])
 
 
 async def test_a_hand_about_a_head_whose_label_has_no_owner_pages_the_callers_owner_and_leaves_a_pointer(
@@ -314,5 +350,5 @@ async def test_hostile_text_stays_literal(server: Server, fake: FakeSlack) -> No
     ts = head(fake, "alice")
     arguments = {**REACH, "ts": ts, "goal": HOSTILE[:140], "note": HOSTILE, "status": "needs_person"}
     await server.rpc(server.keys["alice"], "tools/call", {"name": "update_work", "arguments": arguments}, **HEADERS)
-    assert HOSTILE in texts(fake.calls[-1])
+    assert HOSTILE in texts(last_post(fake))
     assert users(fake) == ["UALICE1"]

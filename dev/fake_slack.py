@@ -302,7 +302,7 @@ class FakeSlack:
         self.messages: dict[str, dict[str, Any]] = {}
         self.calls: list[Call] = []
         self.violations: list[str] = []
-        self._faults: dict[str, deque[_Fault]] = defaultdict(deque)
+        self._faults: dict[str, deque[_Fault | None]] = defaultdict(deque)
         self._seq = itertools.count(1)
         self._permalink = re.compile(
             rf"{re.escape(WORKSPACE)}/archives/{channel}/p[0-9]{{16,}}(?:\?thread_ts={TS}&cid={channel})?"
@@ -362,10 +362,12 @@ class FakeSlack:
         exc: Exception | None = None,
         warning: str | None = None,
         cursorless: bool = False,
+        after: int = 0,
     ) -> None:
-        """Fail the next allowed call to `method`: transport exception, HTTP status, `ok: false` error, or an
-        answer that is otherwise a success but carries a `warning`, or (`cursorless`) `has_more` with no cursor."""
-        self._faults[method].append(_Fault(status, retry_after, error, exc, warning, cursorless))
+        """Fail the allowed call to `method` that follows `after` more successful ones: transport exception, HTTP
+        status, `ok: false` error, or an answer that is otherwise a success but carries a `warning`, or (`cursorless`)
+        `has_more` with no cursor."""
+        self._faults[method].extend([None] * after + [_Fault(status, retry_after, error, exc, warning, cursorless)])
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         method, params = self._check(request)
