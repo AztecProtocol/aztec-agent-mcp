@@ -1,6 +1,6 @@
 # What runs on the host
 
-`host.sha256` records the bytes the production host runs, by host path. The repository copies match it byte for byte (`tests/test_repo.py` enforces this), so a host that passes the check runs exactly this repository's files.
+`host.sha256` records the bytes of eight files the production host runs, by host path. The repository copies match it byte for byte (`tests/test_repo.py` enforces this), so on a host that passes the check those eight files equal this repository's copies.
 
 | Repository | Host |
 |---|---|
@@ -11,7 +11,9 @@
 Check a host, as root on it, against a commit of this repository:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/AztecProtocol/aztec-agent-mcp/<commit>/deploy/host.sha256 | sha256sum --check --strict -
+manifest=$(mktemp) &&
+  curl -fsSL -o "$manifest" https://raw.githubusercontent.com/AztecProtocol/aztec-agent-mcp/<commit>/deploy/host.sha256 &&
+  sha256sum --check --strict "$manifest"
 ```
 
 These files are kept unformatted (`[tool.ruff.format] exclude` in `pyproject.toml`) so their bytes stay equal to the host's; formatting them belongs with their next deploy.

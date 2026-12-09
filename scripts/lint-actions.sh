@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Lint the workflows (actionlint) and the shell scripts they run (shellcheck).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 for tool in actionlint shellcheck; do

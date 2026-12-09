@@ -9,9 +9,7 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+# No concurrency group: a push scan covers only that push's commits, so none may be cancelled.
 
 jobs:
   scan:

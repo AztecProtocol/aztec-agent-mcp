@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import socket
 
@@ -75,6 +76,8 @@ async def test_replies_carry_the_author_label_and_read_back_as_a_thread(server):
         ],
         "next_cursor": None,
     }
+    later = await server.call("alice", "read_messages", thread_ts=sent["ts"], after_ts=sent["ts"])
+    assert [m["ts"] for m in later["messages"]] == [reply["ts"]]
 
 
 @pytest.mark.parametrize(
@@ -115,6 +118,11 @@ async def test_slack_failures_are_reported_once_without_retrying(server, fake, t
 async def test_invalid_arguments_never_reach_slack(server, fake, tool, arguments, message):
     assert message in await server.error("alice", tool, **arguments)
     assert fake.calls == []
+
+
+@pytest.mark.parametrize("cursor", ["not-a-cursor", base64.b64encode("offset:\u00b2".encode()).decode()])
+async def test_an_unreadable_cursor_is_slacks_invalid_cursor(server, cursor):
+    assert await server.error("alice", "read_messages", cursor=cursor) == "Slack rejected the request (invalid_cursor)."
 
 
 async def test_requests_off_the_endpoint_or_misaddressed_are_refused(server):
@@ -193,10 +201,16 @@ async def test_callers_reach_only_the_pinned_channel(server, fake):
 
 def test_policy_admits_only_the_channel_methods():
     flags = {"mrkdwn": False, "unfurl_links": False, "unfurl_media": False}
-    assert {name: (rule.verb, sorted(rule.params), rule.fixed) for name, rule in POLICY.items()} == {
-        "conversations.history": ("GET", ["channel", "cursor", "limit", "oldest"], {}),
-        "conversations.replies": ("GET", ["channel", "cursor", "limit", "oldest", "ts"], {}),
-        "chat.postMessage": ("POST", ["channel", "mrkdwn", "text", "thread_ts", "unfurl_links", "unfurl_media"], flags),
+    rules = {name: (rule.verb, sorted(rule.params), rule.fixed, sorted(rule.escaped)) for name, rule in POLICY.items()}
+    assert rules == {
+        "conversations.history": ("GET", ["channel", "cursor", "limit", "oldest"], {}, []),
+        "conversations.replies": ("GET", ["channel", "cursor", "limit", "oldest", "ts"], {}, []),
+        "chat.postMessage": (
+            "POST",
+            ["channel", "mrkdwn", "text", "thread_ts", "unfurl_links", "unfurl_media"],
+            flags,
+            ["text"],
+        ),
     }
 
 
@@ -208,33 +222,42 @@ def body(**fields):
     return json.dumps({**POST, **fields}).encode()
 
 
+JSON = "application/json"
+OUTSIDE = "outside https://slack.com/api/"
+
+
 @pytest.mark.parametrize(
-    ("verb", "url", "content"),
+    ("verb", "url", "content", "content_type", "why"),
     [
-        ("GET", f"https://slack.com.evil.example/api/conversations.history?channel={CHANNEL}", b""),
-        ("GET", f"http://slack.com/api/conversations.history?channel={CHANNEL}", b""),
-        ("GET", f"https://slack.com:8443/api/conversations.history?channel={CHANNEL}", b""),
-        ("GET", f"https://slack.com/conversations.history?channel={CHANNEL}", b""),
-        ("GET", f"{API}users.list?channel={CHANNEL}", b""),
-        ("POST", f"{API}conversations.history", json.dumps({"channel": CHANNEL}).encode()),
-        ("GET", f"{API}conversations.history?channel=COTHER", b""),
-        ("GET", f"{API}conversations.history?limit=40", b""),
-        ("GET", f"{API}conversations.history?channel={CHANNEL}&channel=COTHER", b""),
-        ("GET", f"{API}conversations.history?channel={CHANNEL}&inclusive=true", b""),
-        ("GET", f"{API}conversations.history?channel={CHANNEL}", b"channel=COTHER"),
-        ("POST", f"{API}chat.postMessage?channel=COTHER", body()),
-        ("POST", f"{API}chat.postMessage", body()[:-1] + b', "channel": "COTHER"}'),
-        ("POST", f"{API}chat.postMessage", f"channel={CHANNEL}&text=hi".encode()),
-        ("POST", f"{API}chat.postMessage", body(text={"type": "mrkdwn"})),
-        ("POST", f"{API}chat.postMessage", body(mrkdwn=True)),
-        ("POST", f"{API}chat.postMessage", body(link_names=True)),
+        ("GET", f"https://slack.com.evil.example/api/conversations.history?channel={CHANNEL}", b"", JSON, OUTSIDE),
+        ("GET", f"http://slack.com/api/conversations.history?channel={CHANNEL}", b"", JSON, OUTSIDE),
+        ("GET", f"https://slack.com:8443/api/conversations.history?channel={CHANNEL}", b"", JSON, OUTSIDE),
+        ("GET", f"https://slack.com/conversations.history?channel={CHANNEL}", b"", JSON, OUTSIDE),
+        ("GET", f"{API}users.list?channel={CHANNEL}", b"", JSON, "method not allowed"),
+        ("POST", f"{API}conversations.history", json.dumps({"channel": CHANNEL}).encode(), JSON, "called with POST"),
+        ("GET", f"{API}conversations.history?channel=COTHER", b"", JSON, "addresses channel 'COTHER'"),
+        ("GET", f"{API}conversations.history?limit=40", b"", JSON, "addresses channel None"),
+        ("GET", f"{API}conversations.history?channel={CHANNEL}&channel=COTHER", b"", JSON, "repeats a parameter"),
+        ("GET", f"{API}conversations.history?channel={CHANNEL}&inclusive=true", b"", JSON, "outside the policy"),
+        ("GET", f"{API}conversations.history?channel={CHANNEL}", b"channel=COTHER", JSON, "carries a body"),
+        ("POST", f"{API}chat.postMessage?channel=COTHER", body(), JSON, "carries a query string"),
+        ("POST", f"{API}chat.postMessage", body(), "application/x-www-form-urlencoded", "not sent as application/json"),
+        ("POST", f"{API}chat.postMessage", body()[:-1] + b', "channel": "COTHER"}', JSON, "repeats a parameter"),
+        ("POST", f"{API}chat.postMessage", f"channel={CHANNEL}&text=hi".encode(), JSON, "is not JSON"),
+        ("POST", f"{API}chat.postMessage", body(text={"type": "mrkdwn"}), JSON, "nests objects or arrays"),
+        ("POST", f"{API}chat.postMessage", body(mrkdwn=True), JSON, "must send mrkdwn=False"),
+        ("POST", f"{API}chat.postMessage", body(link_names=True), JSON, "outside the policy"),
+        ("POST", f"{API}chat.postMessage", body(text="hi <!here>"), JSON, "unescaped"),
+        ("POST", f"{API}chat.postMessage", body(text="a & b"), JSON, "unescaped"),
     ],
 )
-def test_fake_refuses_requests_outside_the_policy(verb, url, content):
+def test_fake_refuses_requests_outside_the_policy(verb, url, content, content_type, why):
     guard = FakeSlack(token=TOKEN, channel=CHANNEL)
+    headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": content_type}
     with httpx.Client(transport=guard.transport) as client, pytest.raises(ConfinementViolation):
-        client.request(verb, url, content=content, headers={"Authorization": f"Bearer {TOKEN}"})
+        client.request(verb, url, content=content, headers=headers)
     assert len(guard.violations) == 1
+    assert why in guard.violations[0]
     assert guard.calls == []
 
 

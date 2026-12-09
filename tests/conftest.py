@@ -77,6 +77,8 @@ def fake():
 
 @pytest.fixture(autouse=True)
 def confined(fake):
+    # The server reports an exception from its Slack client as a tool error, so a violation
+    # it swallowed is caught here.
     with guard_sockets(fake):
         yield
     assert fake.violations == []

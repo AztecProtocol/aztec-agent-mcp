@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# One verdict for a change: lint, format, unit and integration tests, then the smoke over HTTP.
-# Needs only uv. The network is reached only when uv sync fills a cold cache.
+# Needs only uv; reaches the network only when uv sync fills a cold cache.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 uv sync --locked --quiet

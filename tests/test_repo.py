@@ -33,7 +33,6 @@ def repo_path(host_path: str) -> Path:
 
 
 def test_requirements_txt_matches_project_dependencies():
-    # The host runs `pip install --only-binary=:all: -r requirements.txt`; uv reads pyproject.toml.
     pinned = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["dependencies"]
     lines = (ROOT / "requirements.txt").read_text().splitlines()
     required = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]

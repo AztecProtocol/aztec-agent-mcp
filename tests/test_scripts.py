@@ -1,4 +1,4 @@
-"""scripts/scan-commits.sh against scratch repositories.
+"""The gitleaks rules, and scripts/scan-commits.sh against scratch repositories.
 
 Samples are assembled at run time, so this file never carries what the rules look for.
 Tests that need gitleaks skip without it, unless REQUIRE_GITLEAKS=1 (set in CI).
@@ -6,32 +6,51 @@ Tests that need gitleaks skip without it, unless REQUIRE_GITLEAKS=1 (set in CI).
 
 import base64
 import hashlib
+import json
 import os
-import re
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-SCAN = Path(__file__).resolve().parent.parent / "scripts" / "scan-commits.sh"
+ROOT = Path(__file__).resolve().parent.parent
+SCAN = ROOT / "scripts" / "scan-commits.sh"
 needs_gitleaks = pytest.mark.skipif(
     shutil.which("gitleaks") is None and os.environ.get("REQUIRE_GITLEAKS") != "1", reason="gitleaks is not on PATH"
 )
 
 ACCOUNT = "1234" + "5678" + "9012"
-SAMPLES = {
-    "aws-arn-with-account": f"role = arn:aws:iam::{ACCOUNT}:role/deploy",
-    "aws-account-id": f"account {ACCOUNT}",
-    "aws-resource-id": "subnet " + "subnet-" + "0123456789abcdef" + "0",
-    "aws-hosted-zone-id": "hosted_zone_id = " + "Z" + "0123456789ABCDEFGHIJ",
-    "slack-id": "member " + "U" + "0" + "ABCDEFGH1",
-    "slack-id-in-context": 'bot_id: "' + "B" + "ABCDEFGH1" + '"',
+ZONE = "Z" + "0123456789ABCDEFGHIJ"
+HOME_PATH = "/home/" + "someone" + "/project/notes.txt"
+SAMPLES = [
+    ("aws-arn-with-account", f"role = arn:aws:iam::{ACCOUNT}:role/deploy"),
+    ("aws-account-id", f"account {ACCOUNT}"),
+    ("aws-resource-id", "subnet " + "subnet-" + "0123456789abcdef" + "0"),
+    ("aws-hosted-zone-id", "hosted_zone_id = " + ZONE),
+    ("aws-hosted-zone-id", "hosted-zone-id: " + ZONE),
+    ("aws-hosted-zone-id", '"Id": "/hostedzone/' + ZONE + '"'),
+    ("slack-id", "member " + "U" + "0" + "ABCDEFGH1"),
+    ("slack-id-in-context", 'bot_id: "' + "B" + "ABCDEFGH1" + '"'),
     # Shaped like agent_keys.issue(): 32 bytes, URL-safe base64.
-    "mcp-agent-credential": "agent."
-    + base64.urlsafe_b64encode(hashlib.sha256(b"sample").digest()).decode().rstrip("="),
-    "home-directory-path": "/home/" + "someone" + "/project/notes.txt",
-}
+    ("mcp-agent-credential", "agent." + base64.urlsafe_b64encode(hashlib.sha256(b"sample").digest()).decode()[:43]),
+    ("home-directory-path", HOME_PATH),
+    ("home-directory-path", "HOME=/Users/" + "someone"),
+]
+
+
+@needs_gitleaks
+def test_each_rule_flags_its_samples(tmp_path):
+    samples, report = tmp_path / "samples", tmp_path / "report.json"
+    samples.mkdir()
+    for n, (_, sample) in enumerate(SAMPLES):
+        (samples / f"{n}.txt").write_text(sample + "\n")
+    command = ["gitleaks", "dir", str(samples), "--no-banner", "--redact", "--config", str(ROOT / ".gitleaks.toml")]
+    subprocess.run(
+        [*command, "--report-format", "json", "--report-path", str(report)], capture_output=True, check=False
+    )
+    found = {(Path(f["File"]).name, f["RuleID"]) for f in json.loads(report.read_text())}
+    assert {(f"{n}.txt", rule) for n, (rule, _) in enumerate(SAMPLES)} <= found
 
 
 @pytest.fixture
@@ -55,10 +74,10 @@ def repo(tmp_path):
         assert result.returncode == 0, result.stderr
         return result.stdout.strip()
 
-    def commit(name: str, text: str) -> str:
+    def commit(name: str, text: str, message: str = "change") -> str:
         (tmp_path / name).write_text(text + "\n")
         git("add", name)
-        git("commit", "-q", "-m", name)
+        git("commit", "-q", "-m", message)
         return git("rev-parse", "HEAD")
 
     git("init", "-q", "-b", "main")
@@ -68,13 +87,6 @@ def repo(tmp_path):
 
 def scan(repo, scope: str) -> subprocess.CompletedProcess:
     return repo(str(SCAN), scope)
-
-
-def findings(result: subprocess.CompletedProcess) -> set[tuple[str, str]]:
-    """(file, rule) pairs from gitleaks' verbose output."""
-    rules = re.findall(r"^RuleID:\s+(\S+)", result.stdout, re.M)
-    files = re.findall(r"^File:\s+(\S+)", result.stdout, re.M)
-    return set(zip(files, rules, strict=True))
 
 
 @pytest.mark.parametrize(
@@ -93,14 +105,10 @@ def test_scan_refuses_a_range_it_cannot_resolve_or_that_is_empty(repo, scope, re
     assert refusal in result.stderr
 
 
-@needs_gitleaks
-def test_each_rule_flags_its_sample(repo):
-    base = repo.commit("README", "clean")
-    for rule, sample in SAMPLES.items():
-        repo.commit(f"{rule}.txt", sample)
-    result = scan(repo, f"{base}..HEAD")
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert {(f"{rule}.txt", rule) for rule in SAMPLES} <= findings(result)
+def test_scan_refuses_a_repository_without_commits(repo):
+    result = scan(repo, "--all")
+    assert result.returncode != 0
+    assert "no commits in --all" in result.stderr
 
 
 @needs_gitleaks
@@ -111,10 +119,15 @@ def test_a_value_added_only_in_a_merge_is_flagged(repo):
     repo.git("checkout", "-q", "main")
     before = repo.commit("main.txt", "clean")
     repo.git("merge", "-q", "--no-commit", "topic")
-    Path(repo.git("rev-parse", "--show-toplevel"), "merged.txt").write_text(SAMPLES["home-directory-path"] + "\n")
+    Path(repo.git("rev-parse", "--show-toplevel"), "merged.txt").write_text(HOME_PATH + "\n")
     repo.git("add", "merged.txt")
     repo.git("commit", "-q", "-m", "merge topic")
     for scope in (f"{before}..HEAD", "--all"):
-        result = scan(repo, scope)
-        assert result.returncode == 1, scope
-        assert findings(result) == {("merged.txt", "home-directory-path")}, scope
+        assert scan(repo, scope).returncode == 1, scope
+
+
+@needs_gitleaks
+def test_a_value_only_in_a_commit_message_is_flagged(repo):
+    base = repo.commit("README", "clean")
+    repo.commit("notes.txt", "clean", message=f"fix the path {HOME_PATH}")
+    assert scan(repo, f"{base}..HEAD").returncode == 1

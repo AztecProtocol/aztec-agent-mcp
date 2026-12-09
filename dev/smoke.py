@@ -28,8 +28,11 @@ from agent_keys import issue
 from dev.serve import ORIGIN, VIOLATION_EXIT
 
 ROOT = Path(__file__).resolve().parent.parent
-DEADLINE = 15.0
-TEARDOWN = 3.0
+# Seconds after main() starts. Interpreter start and imports, about 1 s, come first, so the
+# last possible reap at KILL_AT + REAP keeps the whole run inside 15 s.
+CHECKS_END = 11.0
+KILL_AT = 13.0
+REAP = 1.0
 SEED = 45
 PUBLIC_HOST = ORIGIN.removeprefix("https://")
 
@@ -127,15 +130,18 @@ def start(run_dir: Path, keys_dir: Path) -> tuple[subprocess.Popen, str]:
         return child, f"http://127.0.0.1:{listener.getsockname()[1]}/mcp"
 
 
-def stop(child: subprocess.Popen, kill_at: float) -> int:
-    """Stop the server's process group: SIGTERM, then SIGKILL at `kill_at`. Returns its exit status."""
+def stop(child: subprocess.Popen, kill_at: float) -> int | None:
+    """SIGTERM the server's process group, SIGKILL it at `kill_at`; its exit status, or None if it outlives both."""
     if child.poll() is None:
         os.killpg(child.pid, signal.SIGTERM)
     try:
         return child.wait(timeout=max(0.1, kill_at - time.monotonic()))
     except subprocess.TimeoutExpired:
         os.killpg(child.pid, signal.SIGKILL)
-        return child.wait()
+    try:
+        return child.wait(timeout=REAP)
+    except subprocess.TimeoutExpired:
+        return None
 
 
 def interrupt(*_):
@@ -153,20 +159,23 @@ def main() -> int:
         keys_dir = run_dir / "keys"
         keys = {label: issue(keys_dir, label) for label in ("alice", "bob")}
         child, url = start(run_dir, keys_dir)
-        budget = DEADLINE - TEARDOWN - (time.monotonic() - started)
+        budget = CHECKS_END - (time.monotonic() - started)
         asyncio.run(asyncio.wait_for(exercise(url, keys, child), budget))
     except TimeoutError:
-        problems.append(f"checks did not finish within {DEADLINE - TEARDOWN:.0f} s")
+        problems.append(f"checks did not finish within {CHECKS_END:.0f} s")
     except KeyboardInterrupt:
         problems.append("interrupted")
     except Exception as error:
         problems.append(describe(error))
     finally:
+        # A second signal must not cut teardown short and strand the server.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         if child is not None:
-            status = stop(child, started + DEADLINE)
-            if status == VIOLATION_EXIT:
+            status = stop(child, started + KILL_AT)
+            if status is None:
+                problems.append(f"server process group {child.pid} survived SIGKILL")
+            elif status == VIOLATION_EXIT:
                 problems.append("the fake Slack received a request outside its policy")
             elif status != 0:
                 problems.append(f"server exited with status {status}")

@@ -14,8 +14,8 @@ https://docs.slack.dev/apis/web-api/pagination/
 https://docs.slack.dev/apis/web-api/rate-limits/
 
 Choices the docs leave open, not checked against real Slack: history lists newest first and
-leaves thread replies out; replies always starts with the parent, which counts toward
-`limit` and ignores `oldest`; posting to an unknown `thread_ts` fails with
+leaves thread replies out; replies starts with the parent, which counts toward `limit`
+and is dropped by `oldest` like any reply; posting to an unknown `thread_ts` fails with
 `thread_not_found`, and posting to a reply's ts joins that reply's thread; cursors are
 opaque offsets.
 """
@@ -26,6 +26,7 @@ import decimal
 import ipaddress
 import itertools
 import json
+import re
 import socket
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -47,6 +48,7 @@ class Rule:
     verb: str
     params: frozenset[str]
     fixed: dict[str, Any] = field(default_factory=dict)
+    escaped: frozenset[str] = frozenset()
 
 
 # Kept apart from the handlers, so adding a handler never widens what the server may call.
@@ -58,8 +60,11 @@ POLICY: dict[str, Rule] = {
         frozenset({"channel", "text", "thread_ts", "mrkdwn", "unfurl_links", "unfurl_media"}),
         # Slack defaults all three to true, which would turn posted text into markup and link previews.
         {"mrkdwn": False, "unfurl_links": False, "unfurl_media": False},
+        # Slack reads <...> as mentions and links, so only the &amp; &lt; &gt; entities may appear.
+        frozenset({"text"}),
     ),
 }
+UNESCAPED = re.compile(r"[<>]|&(?!(?:amp|lt|gt);)")
 
 
 @dataclass(frozen=True)
@@ -172,6 +177,8 @@ class FakeSlack:
         else:
             if url.query:
                 self.violation(f"{method} carries a query string")
+            if request.headers.get("content-type", "").partition(";")[0].strip() != "application/json":
+                self.violation(f"{method} body is not sent as application/json")
             items = self._json_pairs(method, request.content)
         names = [name for name, _ in items]
         if len(names) != len(set(names)):
@@ -184,6 +191,9 @@ class FakeSlack:
         for name, value in rule.fixed.items():
             if name not in params or params[name] is not value:
                 self.violation(f"{method} must send {name}={value!r}, sent {params.get(name)!r}")
+        for name in rule.escaped:
+            if UNESCAPED.search(str(params.get(name, ""))):
+                self.violation(f"{method} sends {name} with unescaped <, > or &")
         return method, params
 
     def _json_pairs(self, method: str, content: bytes) -> list[tuple[str, Any]]:
@@ -223,7 +233,7 @@ class FakeSlack:
                 prefix, _, offset = base64.b64decode(cursor, validate=True).decode().partition(":")
             except ValueError:
                 raise _Rejected("invalid_cursor") from None
-            if prefix != "offset" or not offset.isdigit():
+            if prefix != "offset" or not (offset.isascii() and offset.isdigit()):
                 raise _Rejected("invalid_cursor")
             start = int(offset)
         end = start + int(params.get("limit", default_limit))
@@ -245,7 +255,7 @@ class FakeSlack:
             raise _Rejected("thread_not_found")
         root = self._root(message)
         replies = [m for m in self.messages.values() if m.get("thread_ts") == root["ts"] and m is not root]
-        return self._page([root, *sorted(self._after(replies, params), key=_ts)], params, 1000)
+        return self._page(self._after([root, *sorted(replies, key=_ts)], params), params, 1000)
 
     def _post_message(self, params: dict[str, Any]) -> dict[str, Any]:
         if not params.get("text"):

@@ -25,7 +25,7 @@ regex = '''\b(?:vpc|subnet|sg|eni|igw|nat|rtb|acl|vol|snap|ami|eipalloc|eipassoc
 [[rules]]
 id = "aws-hosted-zone-id"
 description = "Route 53 hosted zone id"
-regex = '''(?i)hosted_?zone_?id["']?\s*[:=]\s*["']?(?:/hostedzone/)?Z[0-9A-Z]{8,32}'''
+regex = '''(?i)(?:hosted[_-]?zone[_-]?id["']?\s*[:=]\s*["']?(?:/hostedzone/)?|/hostedzone/)Z[0-9A-Z]{8,32}'''
 keywords = ["hostedzone", "hosted_zone", "hosted-zone"]
 
 [[rules]]
@@ -43,9 +43,8 @@ id = "mcp-agent-credential"
 description = "This server's bearer credential, label.secret (agent_keys.py)"
 regex = '''\b[a-z0-9][a-z0-9_-]{0,47}\.([A-Za-z0-9_-]{43})(?:[^A-Za-z0-9_-]|$)'''
 secretGroup = 1
-# Wheel tags in uv.lock can be exactly 43 characters after a dot. They are lowercase and
-# score at most about 4.1; 32 random bytes in base64url score at least about 4.3 and lack
-# an uppercase letter with probability about 2e-10.
+# Some uv.lock wheel tags are 43 characters after a dot; they are lowercase and score at
+# most 4.12, so the entropy floor and the allowlist below drop them.
 entropy = 4.0
 [[rules.allowlists]]
 regexTarget = "secret"
@@ -54,7 +53,7 @@ regexes = ['''^[^A-Z]+$''']
 [[rules]]
 id = "home-directory-path"
 description = "Path inside a user's home directory"
-regex = '''(?:/home|/Users|/mnt/[A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/'''
-# The default global allowlist drops findings that look like /home/... paths; reporting
-# only the user segment keeps this rule out of its reach.
+regex = '''(?:/home|/Users|/mnt/[A-Za-z0-9._-]+)/([A-Za-z0-9_][A-Za-z0-9._-]*)(?:[^A-Za-z0-9._-]|$)'''
+# The default global allowlist drops findings shaped like a home path; reporting only the
+# user segment keeps this rule out of its reach.
 secretGroup = 1

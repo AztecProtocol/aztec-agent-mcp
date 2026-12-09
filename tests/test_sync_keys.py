@@ -35,32 +35,37 @@ class StubSSM:
         return SimpleNamespace(paginate=lambda **_: [{"Parameters": []}])
 
 
-def run(monkeypatch, *argv):
-    ssm = StubSSM()
-    monkeypatch.setitem(sys.modules, "boto3", SimpleNamespace(client=lambda *_, **__: ssm))
-    monkeypatch.setattr(sys, "argv", ["sync_keys.py", *argv])
+@pytest.fixture
+def ssm(monkeypatch):
+    stub = StubSSM()
+    monkeypatch.setitem(sys.modules, "boto3", SimpleNamespace(client=lambda *_, **__: stub))
     # The script owns /etc/aztec-agent-mcp/keys on the host; keep the test off the filesystem.
     monkeypatch.setattr(Path, "mkdir", lambda *_, **__: None)
     monkeypatch.setattr(Path, "iterdir", lambda _: iter(()))
+    return stub
+
+
+def run(monkeypatch, *argv):
+    monkeypatch.setattr(sys, "argv", ["sync_keys.py", *argv])
     runpy.run_path(str(ROOT / "sync_keys.py"), run_name="__main__")
-    return ssm.written
 
 
-def test_initial_seeds_exactly_the_given_labels(monkeypatch):
-    assert run(monkeypatch, "initial") == []
-    written = run(monkeypatch, "initial", "alpha", "beta")
-    assert [w["Name"] for w in written] == [
+def test_initial_seeds_exactly_the_given_labels(monkeypatch, ssm):
+    run(monkeypatch, "initial")
+    assert ssm.written == []
+    run(monkeypatch, "initial", "alpha", "beta")
+    assert [w["Name"] for w in ssm.written] == [
         "/aztec-agent-mcp/client-keys/alpha",
         "/aztec-agent-mcp/client-keys/beta",
         MARKER,
     ]
-    assert all(w["Value"].startswith(w["Name"].rsplit("/", 1)[1] + ".") for w in written[:2])
-    assert not any(w["Overwrite"] for w in written[:2])
+    assert all(w["Value"].startswith(w["Name"].rsplit("/", 1)[1] + ".") for w in ssm.written[:2])
+    assert not any(w["Overwrite"] for w in ssm.written[:2])
 
 
-def test_invalid_label_writes_nothing(monkeypatch):
+@pytest.mark.parametrize("argv", [("initial", "alpha", "../Bad"), ("issue", "alpha", "beta")])
+def test_invalid_label_writes_nothing(monkeypatch, ssm, argv):
     with pytest.raises(SystemExit) as exit_info:
-        run(monkeypatch, "initial", "alpha", "../Bad")
+        run(monkeypatch, *argv)
     assert exit_info.value.code == 2
-    with pytest.raises(SystemExit):
-        run(monkeypatch, "issue", "alpha", "beta")
+    assert ssm.written == []
