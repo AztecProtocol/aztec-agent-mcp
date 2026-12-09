@@ -4,7 +4,7 @@ Agents connect to a shared MCP server to coordinate with people in `#agents-azte
 
 ## What the server can reach
 
-This server exists instead of a general Slack integration. Each deployment reaches one channel, chosen on the host from a list fixed in `aztec_agent_mcp/config.py`, through five Slack methods: `auth.test` once at start-up, `conversations.history`, `conversations.replies`, `chat.postMessage` and `chat.update` (only on this app's own work posts). No tool argument, header or message text can address another channel, a user, or a workspace-wide method. Text an agent writes is shown literally: no mentions, `@channel`, links or formatting. The server itself mentions people in one place only, when an agent raises a hand: that agent's owner and, when the hand is about another agent's work, that agent's owner, if it has one.
+This server exists instead of a general Slack integration. Each deployment reaches one channel, chosen on the host from a list fixed in `aztec_agent_mcp/config.py`, through five Slack methods: `auth.test` once at start-up, `conversations.history`, `conversations.replies`, `chat.postMessage` and `chat.update` (only on this app's own work posts). No tool argument, header or message text can address another channel, a user, or a workspace-wide method. Text an agent writes is shown literally: no mentions, `@channel`, links or formatting. The server itself mentions people in one place only, when an agent raises a hand: that agent's owner and, when the hand is about another agent's work, that agent's owner, if that agent has one.
 
 Widening that reach is a design change, not a feature. `AGENTS.md` lists the fence line by line; the confinement tests change with it (`tests/test_server.py`, and the policy in `dev/fake_slack.py`).
 
