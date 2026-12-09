@@ -57,7 +57,9 @@ TARGET |= dict(platform_machine="aarch64", platform_python_implementation="CPyth
 TARGET |= dict(platform_release="6.8.0", platform_version="1", python_full_version="3.12.3", sys_platform="linux")
 # Host output never carries a Slack token or an agent key; this is a second line of defence.
 SECRET_SHAPES = re.compile(r"xox[a-z]-[A-Za-z0-9-]+|\.[A-Za-z0-9_-]{43,}")
-LOCK = ["exec 9>/run/aztec-agent-mcp-host.lock", """flock -n 9 || { echo 'RESULT {"result":"busy"}'; exit 75; }"""]
+# Appending never truncates whatever the lock's name resolves to.
+LOCK = ["exec 9>>/run/aztec-agent-mcp-host.lock", """flock -n 9 || { echo 'RESULT {"result":"busy"}'; exit 75; }"""]
+INCOMING = "/var/lib/aztec-agent-mcp-host/incoming"
 # Facts only, never file or unit text, which can carry values nobody reviewed; no failure hides the rest.
 STATUS = [
     "id caddy || true; ss -Hltn || true; sha256sum /etc/caddy/Caddyfile || true",
@@ -168,17 +170,24 @@ def host_state(cfg: dict[str, Any], env: str, fresh: Any = None) -> dict[str, st
     return state
 
 
-def relctl(where: str, action: str, env: str, *args: str) -> str:
-    return " ".join([f"/usr/bin/python3 -I {OPT}/{where}/relctl.py", action, "--env", env, *args])
+def relctl(kit: str, action: str, env: str, *args: str) -> list[str]:
+    """Run kit K's relctl by its digest path, never through a pointer, refusing when K is not installed."""
+    path = f"{OPT}/kits/{kit}/relctl.py"
+    refuse = f"""echo 'RESULT {{"result":"refused","reason":"kit {kit} is not installed: run setup first"}}'; exit 1"""
+    check = f"if [ ! -f {path} ] || [ -L {path} ]; then {refuse}; fi"
+    return [check, " ".join([f"/usr/bin/python3 -IB {path}", action, "--env", env, *args])]
 
 
 def frame(head: list[str], files: dict[str, bytes]) -> list[str]:
     """Lines that hold the host lock on fd 9 and leave `files` packed, verified, at $d/p.tgz with umask 022."""
     if len(encoded := base64.b64encode(payload := pack(files)).decode()) > MAX_BASE64:
         raise Refused(f"the payload is {len(encoded)} base64 characters, over the {MAX_BASE64} cap")
-    framed = [*head, "umask 077", "install -d -m 0700 /var/lib/aztec-agent-mcp-host/incoming", *LOCK]
-    framed += ["d=$(mktemp -d /var/lib/aztec-agent-mcp-host/incoming/run.XXXXXX)", """trap 'rm -rf "$d"' EXIT"""]
-    framed += ["""base64 -d > "$d/p.tgz" <<'PAYLOAD'""", encoded, "PAYLOAD"]
+    framed = [*head, "umask 077", *LOCK, f"install -d -m 0700 {INCOMING}", f"rm -rf {INCOMING}/run.*"]
+    framed += [
+        """trap '[ -z "${d:-}" ] || rm -rf "$d"' EXIT""",
+        "trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM",
+    ]
+    framed += [f"d=$(mktemp -d {INCOMING}/run.XXXXXX)", """base64 -d > "$d/p.tgz" <<'PAYLOAD'""", encoded, "PAYLOAD"]
     return [*framed, f"""printf '%s  %s\\n' '{sha(payload)}' "$d/p.tgz" | sha256sum -c --quiet""", "umask 022"]
 
 
@@ -189,9 +198,16 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
     if args.action == "status":
         u = PREFIX[env][1:]
         units = f"{u}.service {u}-keys.service {u}-keys.timer" + f" {u}.socket" * (env == "staging") + " caddy.service"
-        ask = [f"if [ -e {OPT}/{env}.kit/relctl.py ]; then", "  " + relctl(f"{env}.kit", "status", env), "else"]
+        # The pointer is read once and run only in the form relctl writes it, kits/<64 hex>, by that digest path.
+        kit = f"{OPT}/$k/relctl.py"
+        ask = [f"k=$(readlink {OPT}/{env}.kit || true)", f'if [ -z "$k" ] && [ ! -e {OPT}/{env}.kit ]; then']
         ask += [f"  if [ -d {OPT}/kits ]; then echo 'kit directory: present'; else echo 'kit directory: absent'; fi"]
-        ask += ["""  echo 'RESULT {"result":"ok","kit":null}'""", "fi"]
+        ask += ["""  echo 'RESULT {"result":"ok","kit":null}'"""]
+        ask += [
+            f"""elif expr "$k" : 'kits/[0-9a-f]\\{{64\\}}$' >/dev/null && [ -f "{kit}" ] && [ ! -L "{kit}" ]; then"""
+        ]
+        ask += [f'  /usr/bin/python3 -IB "{kit}" status --env {env}', "else"]
+        ask += ["""  echo 'RESULT {"result":"refused","reason":"kit pointer is invalid"}'""", "fi"]
         return [*head, *(line.replace("UNITS", units) for line in STATUS), *ask], ""
     state = host_state(cfg, env)
     expect = ["--lock-fd", "9", "--expect-kit", state["kit"] or "none"]
@@ -199,11 +215,11 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
     if args.action in ("deploy", "teardown") and state["kit"] is None:
         raise Refused(f"{env} has no kit yet: run setup --env {env} first")
     if args.action == "teardown":
-        return [*head, "umask 077", *LOCK, "umask 022", relctl("staging.kit", "teardown", env, *bound)], ""
+        return [*head, "umask 077", *LOCK, "umask 022", *relctl(state["kit"] or "", "teardown", env, *bound)], ""
     commit, parts, kit = build(args.commit)
     if args.action != "setup":
         deploy = frame(head, parts["deploy"])
-        deploy.append(relctl(f"{env}.kit", "deploy", env, "--commit", commit, "--payload", '"$d/p.tgz"', *bound))
+        deploy += relctl(kit, "deploy", env, "--commit", commit, "--payload", '"$d/p.tgz"', *bound)
     if args.action == "deploy":
         if kit != state["kit"]:
             raise Refused(f"{env} runs kit {state['kit']}, {commit[:12]} carries kit {kit}: run setup first")
@@ -215,8 +231,8 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
     if (repo := cfg["repo"].get(env, f"{'a' * 39}/{'a' * 100}" if args.action == "size-probe" else None)) is None:
         raise Refused(f"local.toml has no [repo] {env}")
     setup = frame(head, parts["setup"])
-    setup += [f"""/usr/bin/python3 -I - "$d/p.tgz" {kit} {commit} <<'EXTRACT'""", extractor + "EXTRACT"]
-    setup.append(relctl(f"kits/{kit}", "setup", env, *expect, "--repo", repo))
+    setup += [f"""/usr/bin/python3 -IB - "$d/p.tgz" {kit} {commit} <<'EXTRACT'""", extractor + "EXTRACT"]
+    setup += relctl(kit, "setup", env, *expect, "--repo", repo)
     if args.action == "setup":
         diff = run("git", "diff", state["kit_commit"] or EMPTY_TREE, commit, "--", *(f"deploy/{k}" for k in KIT))
         notes = f"kit {kit}; root code changed since the installed kit:\n{diff.decode()}files setup installs:\n"

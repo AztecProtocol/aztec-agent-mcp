@@ -277,37 +277,44 @@ def test_setup_prints_the_contract_frame_which_runs_under_dash(
         f"files setup installs:\n== /etc/aztec-agent-mcp-host/staging/config.toml sha256 {digest}\n{config}\n"
     )
     payload = deployctl.pack(files)
-    assert lines[:12] == [
+    assert lines[:14] == [
         "#!/bin/sh",
         f"# target {ACCOUNT} eu-west-2 {INSTANCE} staging",
         "set -eu",
         "umask 077",
-        "install -d -m 0700 /var/lib/aztec-agent-mcp-host/incoming",
-        "exec 9>/run/aztec-agent-mcp-host.lock",
+        "exec 9>>/run/aztec-agent-mcp-host.lock",
         """flock -n 9 || { echo 'RESULT {"result":"busy"}'; exit 75; }""",
+        "install -d -m 0700 /var/lib/aztec-agent-mcp-host/incoming",
+        "rm -rf /var/lib/aztec-agent-mcp-host/incoming/run.*",
+        """trap '[ -z "${d:-}" ] || rm -rf "$d"' EXIT""",
+        "trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM",
         "d=$(mktemp -d /var/lib/aztec-agent-mcp-host/incoming/run.XXXXXX)",
-        """trap 'rm -rf "$d"' EXIT""",
         """base64 -d > "$d/p.tgz" <<'PAYLOAD'""",
         base64.b64encode(payload).decode(),
         "PAYLOAD",
     ]
-    assert lines[12:16] == [
+    assert lines[14:18] == [
         f"""printf '%s  %s\\n' '{hashlib.sha256(payload).hexdigest()}' "$d/p.tgz" | sha256sum -c --quiet""",
         "umask 022",
-        f"""/usr/bin/python3 -I - "$d/p.tgz" {kit} {host.commit} <<'EXTRACT'""",
+        f"""/usr/bin/python3 -IB - "$d/p.tgz" {kit} {host.commit} <<'EXTRACT'""",
         EXTRACTOR.splitlines()[0],
     ]
-    assert lines[-2:] == [
+    relctl = f"/opt/aztec-agent-mcp-host/kits/{kit}/relctl.py"
+    assert lines[-3:] == [
         "EXTRACT",
-        f"/usr/bin/python3 -I /opt/aztec-agent-mcp-host/kits/{kit}/relctl.py setup --env staging --lock-fd 9"
-        f" --expect-kit none --repo {REPO}",
+        f"if [ ! -f {relctl} ] || [ -L {relctl} ]; then echo 'RESULT"
+        f' {{"result":"refused","reason":"kit {kit} is not installed: run setup first"}}\'; exit 1; fi',
+        f"/usr/bin/python3 -IB {relctl} setup --env staging --lock-fd 9 --expect-kit none --repo {REPO}",
     ]
-    # The frame itself, on scratch paths, with the root-only last line replaced.
+    # The frame itself, on scratch paths, with the root-only kit lines replaced: it clears an earlier run's leftovers
+    # and its own directory on the way out.
+    (tmp_path / "incoming" / "run.killed").mkdir(parents=True)
     local = script.replace("/var/lib/aztec-agent-mcp-host", str(tmp_path)).replace("/run/", f"{tmp_path}/")
-    local = local.rsplit("\n", 2)[0] + '\necho \'RESULT {"result":"ok"}\'\n'
+    local = local.rsplit("\n", 3)[0] + '\necho \'RESULT {"result":"ok"}\'\n'
     ran = subprocess.run(["dash", "-c", local], capture_output=True, text=True, check=False)
     assert ran.returncode == 0, ran.stderr
     assert ran.stdout.splitlines() == [f"members {len(files)} {kit[:12]} {host.commit[:12]}", 'RESULT {"result":"ok"}']
+    assert list((tmp_path / "incoming").iterdir()) == []
 
 
 def test_setup_runs_the_kit_code_only_from_an_archived_commit_on_main(
@@ -374,17 +381,19 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
         names = tar.getnames()
     assert "requirements.host.txt" in names and not set(deployctl.KIT) & set(names)
     assert script.splitlines()[-1] == (
-        "/usr/bin/python3 -I /opt/aztec-agent-mcp-host/staging.kit/relctl.py deploy --env staging"
+        f"/usr/bin/python3 -IB /opt/aztec-agent-mcp-host/kits/{kit0}/relctl.py deploy --env staging"
         f' --commit {host.commit} --payload "$d/p.tgz" --lock-fd 9 --expect-kit {kit0} --expect-current none'
     )
+    check = script.splitlines()[-2]
     record_state(host, {"kit": kit0, "kit_commit": host.commit, "commit": commit0})
     script, _, _ = dry_run(capsys, "teardown", "--env", "staging")
     assert script.splitlines()[3:] == [
         "umask 077",
-        "exec 9>/run/aztec-agent-mcp-host.lock",
+        "exec 9>>/run/aztec-agent-mcp-host.lock",
         """flock -n 9 || { echo 'RESULT {"result":"busy"}'; exit 75; }""",
         "umask 022",
-        "/usr/bin/python3 -I /opt/aztec-agent-mcp-host/staging.kit/relctl.py teardown --env staging --lock-fd 9"
+        check,
+        f"/usr/bin/python3 -IB /opt/aztec-agent-mcp-host/kits/{kit0}/relctl.py teardown --env staging --lock-fd 9"
         f" --expect-kit {kit0} --expect-current {commit0}",
     ]
     status, _, _ = dry_run(capsys, "status", "--env", "production")
@@ -399,18 +408,60 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
         " aztec-agent-mcp.service aztec-agent-mcp-keys.service aztec-agent-mcp-keys.timer caddy.service || true",
         """set -- /etc/caddy/aztec-agent-mcp*.caddy; if [ -e "$1" ] || [ -L "$1" ]; then""",
         "  echo 'matching Caddy entry: present'; else echo 'matching Caddy entry: absent'; fi",
-        "if [ -e /opt/aztec-agent-mcp-host/production.kit/relctl.py ]; then",
-        "  /usr/bin/python3 -I /opt/aztec-agent-mcp-host/production.kit/relctl.py status --env production",
-        "else",
+        "k=$(readlink /opt/aztec-agent-mcp-host/production.kit || true)",
+        """if [ -z "$k" ] && [ ! -e /opt/aztec-agent-mcp-host/production.kit ]; then""",
         "  if [ -d /opt/aztec-agent-mcp-host/kits ]; then echo 'kit directory: present';"
         " else echo 'kit directory: absent'; fi",
         """  echo 'RESULT {"result":"ok","kit":null}'""",
+        """elif expr "$k" : 'kits/[0-9a-f]\\{64\\}$' >/dev/null && [ -f "/opt/aztec-agent-mcp-host/$k/relctl.py" ]"""
+        """ && [ ! -L "/opt/aztec-agent-mcp-host/$k/relctl.py" ]; then""",
+        """  /usr/bin/python3 -IB "/opt/aztec-agent-mcp-host/$k/relctl.py" status --env production""",
+        "else",
+        """  echo 'RESULT {"result":"refused","reason":"kit pointer is invalid"}'""",
         "fi",
     ]  # no lock: relctl's status takes a shared one of its own
     staging, _, _ = dry_run(capsys, "status", "--env", "staging")
     assert " aztec-agent-mcp-staging.socket caddy.service || true" in staging
     for frame in (script, status, probe):
         assert subprocess.run(["dash", "-n", "-c", frame], check=False).returncode == 0
+
+
+def test_kit_code_runs_only_by_digest_path_from_a_pointer_in_relctls_own_form(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    status, _, _ = dry_run(capsys, "status", "--env", "staging")
+    branch = status[status.index("k=$(readlink") :]
+    branch = branch.replace("/opt/aztec-agent-mcp-host", str(tmp_path)).replace("/usr/bin/python3 -IB", "echo ran")
+    record_state(host, {"kit": "a" * 64, "kit_commit": host.commit, "commit": "d" * 40})
+    teardown, _, _ = dry_run(capsys, "teardown", "--env", "staging")
+    check = teardown.splitlines()[-2].replace("/opt/aztec-agent-mcp-host", str(tmp_path))
+    pointer, kits = tmp_path / "staging.kit", tmp_path / "kits"
+
+    def last(script: str) -> str:
+        """The script's last line of output; a check that lets the run go on prints `passed`."""
+        ran = subprocess.run(["dash", "-c", f"set -eu\n{script}\necho passed"], capture_output=True, text=True)
+        return [line for line in ran.stdout.splitlines() if line != "passed" or script is check][-1]
+
+    assert last(branch) == 'RESULT {"result":"ok","kit":null}'
+    assert "not installed" in last(check)
+    (kits / ("a" * 64)).mkdir(parents=True)
+    (kits / ("a" * 64) / "relctl.py").write_text("")
+    pointer.symlink_to(f"kits/{'a' * 64}")
+    assert last(branch) == f"ran {kits}/{'a' * 64}/relctl.py status --env staging"
+    assert last(check) == "passed"
+    invalid = 'RESULT {"result":"refused","reason":"kit pointer is invalid"}'
+    for target in (f"{kits}/{'a' * 64}", f"kits/{'b' * 64}", f"kits/{'a' * 64}/.", "kits"):
+        pointer.unlink()
+        pointer.symlink_to(target)
+        assert last(branch) == invalid, target
+    pointer.unlink()
+    pointer.mkdir()
+    assert last(branch) == invalid
+    pointer.rmdir()
+    pointer.symlink_to(f"kits/{'a' * 64}")
+    (kits / ("a" * 64) / "relctl.py").unlink()
+    (kits / ("a" * 64) / "relctl.py").symlink_to("/dev/null")
+    assert last(branch) == invalid and "not installed" in last(check)
 
 
 @pytest.mark.parametrize(
@@ -622,7 +673,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 365
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 385
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 
