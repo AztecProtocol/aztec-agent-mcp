@@ -3,10 +3,11 @@
 The server exists so agents reach one channel and nothing else in the workspace. The fake enforces that on every
 request: `POLICY` lists the only methods, verbs and parameters allowed, and `channel` is the only channel. Every
 write is checked in full: one `rich_text` block of the four element types the server builds, printable text as
-written; a head exactly as the fake builds it from its metadata alone; any other post starting with its own label
-after its kind's marker on a reply, bold there and on the line naming a change's or hand's quoted note; links only
-to this channel or the configured repository; metadata of this app's three event types in exactly their shapes; and
-a fallback `text` that says what the blocks say, entity-escaped. Work is posted only at the
+written; a head exactly as the fake builds it from its metadata alone; any other post in a shape its tool builds for its
+kind, starting with its own label after its kind's marker on a reply, bold there and on the line naming a change's
+or hand's quoted note, with a refs line only on a note, notice or answer and exactly as post_update writes it;
+links only to this channel or the configured repository; metadata of this app's three event types in exactly
+their shapes; and a fallback `text` that says what the blocks say, entity-escaped. Work is posted only at the
 top level and an update only in the thread of a head: a change or hand under its own label's head, a pointer
 under the other head of a hand its label raised, linking to that hand. `user` elements appear only in a hand
 raised in the thread of its label's head waiting for a person, about at most one head of another label, once per
@@ -116,6 +117,9 @@ BROADCAST = "thread_broadcast"
 SHORTCODES = {"\U0001f501": ":repeat:", "\u270b": ":hand:", "\U0001f449": ":point_right:"}
 # What may name the quoted note of a change or a hand, on its own line right before the quote.
 LEADS = {"change": "Note:", "hand": "Question:"}
+# post_update's kinds: the only posts that may end with a refs line, of at most this many links.
+REFERRING = frozenset({"note", "notice", "answer"})
+REFS_MAX = 3
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 TS = r"[0-9]{10,}\.[0-9]{6}"
 STAMP = re.compile(TS)
@@ -346,10 +350,19 @@ class FakeSlack:
         self._faults: dict[str, deque[_Fault | None]] = defaultdict(deque)
         self._seq = itertools.count(1)
         self._permalink = re.compile(
-            rf"{re.escape(WORKSPACE)}/archives/{channel}/p[0-9]{{16,}}(?:\?thread_ts={TS}&cid={channel})?"
+            rf"{re.escape(WORKSPACE)}/archives/{channel}/p([0-9]{{10,}})([0-9]{{6}})(?:\?thread_ts={TS}&cid={channel})?"
         )
         pages = r"(?:pull|issues|actions/runs)/[1-9][0-9]*|commit/[0-9a-f]{40}"
         self._repo_page = re.compile(rf"https://github\.com/{re.escape(repo)}/(?:{pages})")
+        # What post_update writes on a link to each target it may name, read back from the link's own URL.
+        page = rf"https://github\.com/{re.escape(repo)}/"
+        self._ref_texts = (
+            (re.compile(rf"{page}pull/([1-9][0-9]*)"), "PR #{}"),
+            (re.compile(rf"{page}issues/([1-9][0-9]*)"), "issue #{}"),
+            (re.compile(rf"{page}actions/runs/([1-9][0-9]*)"), "run {}"),
+            (re.compile(rf"{page}commit/([0-9a-f]{{12}})[0-9a-f]{{28}}"), "commit {}"),
+            (self._permalink, "post {}.{}"),
+        )
         self._handlers = {
             "auth.test": self._auth_test,
             "conversations.history": self._history,
@@ -540,6 +553,7 @@ class FakeSlack:
                 self.violation(f"{method} does not show a head exactly as its metadata says: {params['blocks']!r}")
         else:
             self._check_byline(method, params["blocks"][0]["elements"], event, payload)
+            self._check_shape(method, params["blocks"][0]["elements"], event, payload)
 
     def _drawn(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
         """A head as its metadata alone says it reads, row by row, from the fake's own tables: its label and its title
@@ -557,6 +571,58 @@ class FakeSlack:
         if payload.get("part_of") is not None:
             rows.append([_bold("Part of:"), _plain(f" {payload['part_of']}")])
         return [leaf for n, row in enumerate(rows) for leaf in [*([BREAK] if n else []), *row]]
+
+    def _check_shape(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
+        """A post other than a head is exactly a shape its tool builds for its kind, with nothing before, between or
+        after: a message, note, notice or answer is its label and the caller's one line, or its label's line and the
+        caller's lines quoted, and only a note, notice or answer may end with a refs line, inside its one section or
+        after its quote; a change is its own section, then, with a note, its lead's line and the quote, which a hand
+        always ends with; a pointer is its own section."""
+        kind = payload["kind"] if event == "xcomms_update" else "message"
+        quotes = [section["type"] == "rich_text_quote" for section in sections]
+        first = sections[0]["elements"]
+        if kind in LEADS:
+            lead = [BREAK, _bold(LEADS[kind]), BREAK]
+            shaped = (quotes == [False, True] and first[-3:] == lead) or (kind == "change" and quotes == [False])
+        elif kind == "pointer":
+            shaped = quotes == [False]
+        else:
+            label, refers = _bold(f"[{payload['label']}]"), kind in REFERRING
+            if quotes == [False]:
+                cut = first.index(BREAK) if BREAK in first else len(first)
+                said, refs = first[:cut], first[cut + 1 :]
+                shaped = (
+                    len(said) == 2
+                    and said[0] == label
+                    and _spaced(said, 1)
+                    and (not refs or (refers and self._refs(refs)))
+                )
+            else:
+                ending = quotes == [False, True] or (
+                    refers and quotes == [False, True, False] and self._refs(sections[2]["elements"])
+                )
+                lines = "\n" in sections[1]["elements"][0]["text"]
+                shaped = ending and first == [label, BREAK] and lines
+        if not shaped:
+            self.violation(f"{method} is not a {kind} as its tool builds one: {sections!r}")
+
+    def _refs(self, leaves: list[dict[str, Any]]) -> bool:
+        """Whether `leaves` are a refs line as post_update writes it: plain "Refs: ", then one to REFS_MAX links, each
+        with the text the tool writes for its target, one plain " · " between each two."""
+        links = leaves[1::2]
+        return (
+            0 < len(links) <= REFS_MAX
+            and leaves[:1] == [_plain("Refs: ")]
+            and leaves[2::2] == [_plain(" · ")] * (len(links) - 1)
+            and all(link["type"] == "link" and link["text"] == self._ref_text(link["url"]) for link in links)
+        )
+
+    def _ref_text(self, url: str) -> str | None:
+        """The text post_update writes on a link to `url`, or None for a target it never names."""
+        for pattern, text in self._ref_texts:
+            if match := pattern.fullmatch(url):
+                return text.format(*match.groups())
+        return None
 
     def _check_byline(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
         """A post other than a head starts with its own label in bold, after its kind's marker if it has one, carries no
@@ -595,6 +661,7 @@ class FakeSlack:
                 or section.keys() != {"type", "elements"}
                 or not isinstance(leaves, list)
                 or not leaves
+                or (quote and len(leaves) != 1)
             ):
                 self.violation(f"{method} sends a rich_text element the composer never builds: {section!r}")
             for leaf in leaves:
