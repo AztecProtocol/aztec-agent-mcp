@@ -39,6 +39,10 @@ example shows the subtype, the username and no user, and is the only shape the d
 an edit keeps the name and icon, are guesses. Without `chat:write.customize`, Slack is reported to accept the
 two fields and ignore them, without an error, and the fake stores such a post unnamed; the fence refuses sending
 them at all from a token without the scope, and requires them on every post from a token with it.
+
+Observed on Slack: a post's `text` comes back with emoji characters as shortcodes (U+1F501, U+270B and U+1F449 as
+`:repeat:`, `:hand:` and `:point_right:`). The fake rewrites only those three, so any other emoji a caller writes reads
+back from Slack as a shortcode but from the fake as the character.
 """
 
 import base64
