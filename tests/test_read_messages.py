@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from aztec_agent_mcp.trust import SLACKBOT
-from dev.fake_slack import BOT_ID, BOT_USER, CUSTOMIZE, SCOPES, SEED_USER, WORKSPACE, FakeSlack
+from dev.fake_slack import BOT_ID, BOT_USER, CUSTOMIZE, SCOPES, SEED_USER, WORKSPACE, FakeSlack, icon_for
 from tests.conftest import CHANNEL, LABELS, THREAD, Server
 from tests.support import HOSTILE, head, ours, update, work
 
@@ -82,7 +82,7 @@ async def test_each_post_is_named_after_its_own_label_and_reads_as_this_apps(ser
     sent = [await server.call(label, "send_message", text=HOSTILE) for label in LABELS]
     posts = [call.params for call in fake.calls if call.method == "chat.postMessage"]
     assert [(post.get("username"), post.get("icon_emoji")) for post in posts] == [
-        (f"{label} · agent", ":robot_face:") if named else (None, None) for label in LABELS
+        (f"{label} · agent", icon_for(label)) if named else (None, None) for label in LABELS
     ]
     for label, ts in zip(LABELS, (post["ts"] for post in sent), strict=True):
         stored = fake.messages[ts]

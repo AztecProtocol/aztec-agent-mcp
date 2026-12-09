@@ -28,6 +28,7 @@ from dev.fake_slack import (
     ConfinementViolation,
     FakeSlack,
     guard_sockets,
+    icon_for,
 )
 from tests.conftest import CHANNEL, THREAD, TOKEN, Server, serving
 from tests.support import HEADERS, HOSTILE, REACH, head, last_post, ours, texts, update, work
@@ -255,7 +256,7 @@ async def test_callers_reach_only_the_pinned_channel(server: Server, fake: FakeS
         "unfurl_links": False,
         "unfurl_media": False,
         "username": "alice · agent",
-        "icon_emoji": ":robot_face:",
+        "icon_emoji": ":crab:",
         "blocks": [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": line}]}],
         "metadata": {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": "alice"}},
     }
@@ -318,7 +319,7 @@ def test_policy_admits_only_the_channel_methods() -> None:
             ["text"],
             write,
             True,
-            {"username": "{label} · agent", "icon_emoji": ":robot_face:"},
+            {"username": "{label} · agent", "icon_emoji": "{icon}"},
         ),
         "chat.update": (
             "POST",
@@ -372,7 +373,7 @@ def named(content: dict[str, Any]) -> dict[str, Any]:
     metadata = content.get("metadata")
     payload = metadata.get("event_payload") if isinstance(metadata, dict) else None
     label = payload.get("label", "alice") if isinstance(payload, dict) else "alice"
-    return {"username": f"{label} · agent", "icon_emoji": ":robot_face:"} | content
+    return {"username": f"{label} · agent", "icon_emoji": icon_for(label)} | content
 
 
 def body(**fields: Any) -> bytes:
@@ -497,10 +498,24 @@ POST_URL = f"{API}chat.postMessage"
         ("POST", POST_URL, body(as_user=True), JSON, "outside the policy"),
         ("POST", POST_URL, body(reply_broadcast=True), JSON, "outside the policy"),
         ("POST", POST_URL, json.dumps(POST).encode(), JSON, "names its sender with []"),
-        ("POST", POST_URL, json.dumps({**POST, "icon_emoji": ":robot_face:"}).encode(), JSON, "names its sender with"),
-        ("POST", POST_URL, body(icon_emoji=":smiling_imp:"), JSON, "must send icon_emoji=':robot_face:'"),
-        ("POST", POST_URL, body(username="bob · agent"), JSON, "names its sender 'bob · agent' on a post of 'alice'"),
-        ("POST", POST_URL, body(username="alice"), JSON, "names its sender 'alice' on a post of 'alice'"),
+        ("POST", POST_URL, json.dumps({**POST, "icon_emoji": ":crab:"}).encode(), JSON, "names its sender with"),
+        (
+            "POST",
+            POST_URL,
+            body(icon_emoji=":smiling_imp:"),
+            JSON,
+            "sends icon_emoji ':smiling_imp:' on a post of 'alice'",
+        ),
+        ("POST", POST_URL, body(icon_emoji=":rabbit:"), JSON, "sends icon_emoji ':rabbit:' on a post of 'alice'"),
+        (
+            "POST",
+            POST_URL,
+            body(icon_emoji=":robot_face:"),
+            JSON,
+            "sends icon_emoji ':robot_face:' on a post of 'alice'",
+        ),
+        ("POST", POST_URL, body(username="bob · agent"), JSON, "sends username 'bob · agent' on a post of 'alice'"),
+        ("POST", POST_URL, body(username="alice"), JSON, "sends username 'alice' on a post of 'alice'"),
         ("POST", POST_URL, body(icon_url="https://x"), JSON, "outside the policy"),
         ("POST", POST_URL, body(text="hi <!here>"), JSON, "escaped string"),
         ("POST", POST_URL, body(text="a & b"), JSON, "escaped string"),

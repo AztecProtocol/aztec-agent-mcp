@@ -23,7 +23,7 @@ from aztec_agent_mcp.config import Config, load
 from aztec_agent_mcp.fields import Branch, Number, Title
 from aztec_agent_mcp.keys import issue
 from aztec_agent_mcp.owners import owner
-from aztec_agent_mcp.slack import Slack, identify
+from aztec_agent_mcp.slack import ICONS, Slack, icon, identify
 from dev.fake_slack import FakeSlack, guard_sockets
 from tests.conftest import CHANNEL, ORIGIN, TOKEN
 from tests.support import NOT_ONE_LINE, OWNERS, write_owners
@@ -332,5 +332,16 @@ async def test_a_post_is_named_after_its_metadata_and_never_by_its_caller(anyio_
     metadata = {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": "alice"}}
     async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as upstream:
         await Slack(TOKEN, CHANNEL, upstream, named=named).post(text="x", blocks=[], metadata=metadata, **caller)
-    name = {"username": "alice · agent", "icon_emoji": ":robot_face:"} if named else {}
+    name = {"username": "alice · agent", "icon_emoji": ":crab:"} if named else {}
     assert {key: value for key, value in sent[0].items() if key in caller} == name
+
+
+def test_each_label_keeps_one_icon_of_sixteen_whatever_the_process() -> None:
+    assert len(set(ICONS)) == len(ICONS) == 16 and ":robot_face:" in ICONS
+    # SHA-256 of the label, so these hold across processes and Python versions, unlike hash().
+    assert [icon(label) for label in ("alice", "bob", "carol", "dave")] == [
+        ":crab:",
+        ":rabbit:",
+        ":lion_face:",
+        ":octopus:",
+    ]
