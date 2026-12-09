@@ -25,6 +25,8 @@ https://docs.slack.dev/reference/methods/chat.update/
 https://docs.slack.dev/reference/scopes/chat.write.customize/
 https://docs.slack.dev/reference/events/message/bot_message/
 https://docs.slack.dev/reference/events/message/thread_broadcast/
+https://docs.slack.dev/reference/events/message/file_share/
+https://docs.slack.dev/reference/objects/file-object/
 https://docs.slack.dev/legacy/legacy-authentication/legacy-oauth-scopes/ (the `x-oauth-scopes` header)
 https://docs.slack.dev/messaging/message-metadata/
 https://docs.slack.dev/reference/block-kit/blocks/rich-text-block/
@@ -47,9 +49,11 @@ Observed on Slack: a post's `text` comes back with emoji characters as shortcode
 back from Slack as a shortcode but from the fake as the character.
 
 Also not checked against real Slack: a thread reply also sent to the channel (`thread_broadcast`) is listed by history
-as well as by its thread. A file share or /me message is stored as planted, and the server reads both as Slack's own
-posts: an upload through the API and chat.meMessage are reported to carry a human-looking `user` and no bot or app
-field, so neither can yet be told from a person's.
+as well as by its thread. The server reads a file share as a person's post under a plain message's guards; an upload
+another app makes through the API is reported to arrive with a human-looking `user` and no bot or app field, and would
+read the same way. Slack documents none of the file share's other fields (`display_as_bot`, `upload`, a null `bot_id`)
+as marking a bot's upload. A /me message is stored as planted and read as Slack's own post: chat.meMessage from a bot
+token is reported to carry a human-looking `user` and no bot field.
 """
 
 import base64
