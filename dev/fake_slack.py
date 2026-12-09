@@ -2,9 +2,9 @@
 
 The server exists so agents reach one channel and nothing else in the workspace. The fake enforces that on every
 request: `POLICY` lists the only methods, verbs and parameters allowed, and `channel` is the only channel. Every
-write is checked in full: one `rich_text` block of the four element types the server builds, every string escaped,
-printable text, links only to this channel or the configured repository, and metadata of this app's three event
-types in exactly their shapes, and a fallback `text` that says what the blocks say. Work is posted only at the
+write is checked in full: one `rich_text` block of the four element types the server builds, printable text as
+written, links only to this channel or the configured repository, and metadata of this app's three event types in
+exactly their shapes, and a fallback `text` that says what the blocks say, entity-escaped. Work is posted only at the
 top level and an update only in the thread of a head: a change or hand under its own label's head, a pointer
 under the other head of a hand its label raised, linking to that hand. `user` elements appear only in a hand
 raised in the thread of its label's head waiting for a person, about at most one head of another label, once per
@@ -119,6 +119,17 @@ POLICY: dict[str, Rule] = {
     ),
 }
 UNESCAPED = re.compile(r"[<>]|&(?!(?:amp|lt|gt);)")
+
+
+def _printable(text: Any) -> bool:
+    return isinstance(text, str) and bool(text) and all(line.isprintable() for line in text.split("\n"))
+
+
+def _entities(text: str) -> str:
+    """Block text as the fallback must carry it: Slack parses `<...>` there, though never in a block's text."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 READ_MAX = 200
 
 
@@ -433,7 +444,7 @@ class FakeSlack:
             for leaf in leaves:
                 kind = leaf.get("type") if isinstance(leaf, dict) else None
                 keys = leaf.keys() if isinstance(leaf, dict) else set()
-                if kind == "text" and keys <= {"type", "text", "style"} and self._escaped(leaf.get("text")):
+                if kind == "text" and keys <= {"type", "text", "style"} and _printable(leaf.get("text")):
                     style = leaf.get("style")
                     bold = isinstance(style, dict) and style.keys() == {"bold"} and style["bold"] is True
                     if "style" not in leaf or (not quote and bold):
@@ -445,7 +456,7 @@ class FakeSlack:
                 elif kind == "user" and keys == {"type", "user_id"} and isinstance(leaf["user_id"], str):
                     users.append(leaf["user_id"])
                     continue
-                elif kind == "link" and keys == {"type", "url", "text"} and self._escaped(leaf["text"]):
+                elif kind == "link" and keys == {"type", "url", "text"} and _printable(leaf["text"]):
                     urls.append(str(leaf["url"]))
                     continue
                 self.violation(f"{method} sends an element the composer never builds: {leaf!r}")
@@ -453,9 +464,7 @@ class FakeSlack:
 
     @staticmethod
     def _escaped(text: Any) -> bool:
-        if not isinstance(text, str) or not text or UNESCAPED.search(text):
-            return False
-        return all(line.isprintable() for line in text.split("\n"))
+        return _printable(text) and not UNESCAPED.search(text)
 
     def _check_fallback(self, method: str, sections: list[dict[str, Any]], text: str) -> None:
         """The fallback says what the blocks say: each built line as its parts read, a mention as `@` and a name, and
@@ -464,7 +473,7 @@ class FakeSlack:
         for section in sections:
             if section["type"] == "rich_text_quote":
                 quoted = "".join(leaf["text"] for leaf in section["elements"]).split("\n")
-                lines += [re.escape("&gt; " + line) for line in quoted]
+                lines += [re.escape("&gt; " + _entities(line)) for line in quoted]
                 continue
             built = [""]
             for leaf in section["elements"]:
@@ -473,9 +482,11 @@ class FakeSlack:
                         self.violation(f"{method} builds a line holding a line break: {leaf['text']!r}")
                     built.append("")
                     continue
-                if leaf["type"] == "text" and not built[-1] and leaf["text"].startswith("&gt; "):
+                if leaf["type"] == "text" and not built[-1] and _entities(leaf["text"]).startswith("&gt; "):
                     self.violation(f"{method} builds a line that starts like a quoted one: {leaf['text']!r}")
-                shown = {"emoji": f":{leaf.get('name')}:", "user": "@"}.get(leaf["type"], leaf.get("text", ""))
+                shown = {"emoji": f":{leaf.get('name')}:", "user": "@"}.get(
+                    leaf["type"], _entities(leaf.get("text", ""))
+                )
                 built[-1] += re.escape(shown) + ("[^\n]+?" if leaf["type"] == "user" else "")
             lines += built
         if not re.fullmatch("\n".join(lines), text):

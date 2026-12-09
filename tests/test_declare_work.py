@@ -8,7 +8,7 @@ import pytest
 from aztec_agent_mcp.config import Config
 from dev.fake_slack import EPOCH, FakeSlack
 from tests.conftest import CHANNEL, Server, serving
-from tests.support import HEADERS, HOSTILE, NOT_ONE_LINE, REACH, literal, ours, texts, work
+from tests.support import HEADERS, HOSTILE, NOT_ONE_LINE, REACH, ours, texts, work
 
 pytestmark = pytest.mark.anyio
 DAY = 86_400
@@ -101,7 +101,7 @@ async def test_hostile_text_stays_literal_in_every_field(server: Server, fake: F
     await server.rpc(server.keys["alice"], "tools/call", params, **HEADERS)
     sent = texts(fake.calls[-1])
     for value in fields.values():
-        assert literal(value.strip()) in sent
+        assert value.strip() in sent
     assert fake.calls[-1].params["channel"] == CHANNEL
 
 

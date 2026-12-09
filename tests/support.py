@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-from aztec_agent_mcp.compose import escape
 from aztec_agent_mcp.owners import Owner
 from dev.fake_slack import APP_ID, BOT_ID, BOT_USER, Call, FakeSlack
 
@@ -48,11 +47,6 @@ def texts(call: Call) -> str:
         return []
 
     return "".join(walk(call.params.get("blocks", [])))
-
-
-def literal(text: str) -> str:
-    """How the server sends caller text: entity-escaped, so nothing in it reads as markup."""
-    return escape(text)
 
 
 def ours(

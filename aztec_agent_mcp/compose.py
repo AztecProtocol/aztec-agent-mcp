@@ -2,7 +2,8 @@
 
 Caller strings enter only as `Text` or `Quote`, which render as literal text. Mentions, emoji and links are separate
 element types that only take an `Owner`, a fixed emoji name or a `links.Url`, so no string a caller writes can become
-one. Text is entity-escaped as well, so `<...>` sequences stay inert wherever Slack might parse them.
+one. The blocks carry text as written, which Slack shows as characters; the fallback, which Slack parses for `<...>`
+sequences, carries it entity-escaped.
 """
 
 from dataclasses import dataclass
@@ -87,7 +88,7 @@ def words(label: str, fallback: str) -> str:
 def _element(part: Inline) -> dict[str, Any]:
     match part:
         case Text(text, bold):
-            return {"type": "text", "text": escape(text), **({"style": {"bold": True}} if bold else {})}
+            return {"type": "text", "text": text, **({"style": {"bold": True}} if bold else {})}
         case Emoji(name):
             return {"type": "emoji", "name": name}
         case Mention(owner):
@@ -95,7 +96,7 @@ def _element(part: Inline) -> dict[str, Any]:
         case Link(url, text):
             if not text:
                 raise ValueError("a link needs text")
-            return {"type": "link", "url": url.value, "text": escape(text)}
+            return {"type": "link", "url": url.value, "text": text}
         case _:
             assert_never(part)
 
@@ -139,7 +140,7 @@ def render(body: list[Line | Quote]) -> tuple[list[dict[str, Any]], str]:
         if section:
             elements.append({"type": "rich_text_section", "elements": section})
             section = []
-        elements.append({"type": "rich_text_quote", "elements": [{"type": "text", "text": escape(item.text)}]})
+        elements.append({"type": "rich_text_quote", "elements": [{"type": "text", "text": item.text}]})
         fallback.extend(QUOTED + part for part in escape(item.text).split("\n"))
     if section:
         elements.append({"type": "rich_text_section", "elements": section})

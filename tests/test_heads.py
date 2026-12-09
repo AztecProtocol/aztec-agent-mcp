@@ -10,7 +10,7 @@ from aztec_agent_mcp.metadata import Work
 from aztec_agent_mcp.trust import provenance
 from dev.fake_slack import BOT_ID, BOT_USER, EPOCH, FakeSlack
 from tests.conftest import Server
-from tests.support import HOSTILE, head, literal, ours, texts, update, work
+from tests.support import HOSTILE, head, ours, texts, update, work
 
 pytestmark = pytest.mark.anyio
 DAY = 86_400
@@ -63,7 +63,7 @@ async def test_a_rendered_head_passes_the_fake_and_reads_back_whole(
     work_ = Work(label="alice", title="Guide", status="pr_open", goal=GOAL, reason="why", pr=201)
     blocks, text = render(render_head(work_, context.config.repo))
     posted = await context.slack.post(text=text, blocks=blocks, metadata=work_.metadata())
-    assert literal(GOAL) in texts(fake.calls[-1])
+    assert GOAL in texts(fake.calls[-1])
     assert text.splitlines()[:2] == ["[alice] Guide", "Status: :twisted_rightwards_arrows: · PR open"]
     assert provenance(fake.messages[posted["ts"]], context.identity).payload == work_
     read = (await server.call("bob", "read_messages"))["messages"][0]
