@@ -195,13 +195,13 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
         return [*head, *(line.replace("UNITS", units) for line in STATUS), *ask], ""
     state = host_state(cfg, env)
     expect = ["--lock-fd", "9", "--expect-kit", state["kit"] or "none"]
+    bound = [*expect, "--expect-current", state["commit"] or "none"]
     if args.action in ("deploy", "teardown") and state["kit"] is None:
         raise Refused(f"{env} has no kit yet: run setup --env {env} first")
     if args.action == "teardown":
-        return [*head, "umask 077", *LOCK, "umask 022", relctl("staging.kit", "teardown", env, *expect)], ""
+        return [*head, "umask 077", *LOCK, "umask 022", relctl("staging.kit", "teardown", env, *bound)], ""
     commit, parts, kit = build(args.commit)
     if args.action != "setup":
-        bound = [*expect, "--expect-current", state["commit"] or "none"]
         deploy = frame(head, parts["deploy"])
         deploy.append(relctl(f"{env}.kit", "deploy", env, "--commit", commit, "--payload", '"$d/p.tgz"', *bound))
     if args.action == "deploy":

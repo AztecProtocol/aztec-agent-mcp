@@ -385,7 +385,7 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
         """flock -n 9 || { echo 'RESULT {"result":"busy"}'; exit 75; }""",
         "umask 022",
         "/usr/bin/python3 -I /opt/aztec-agent-mcp-host/staging.kit/relctl.py teardown --env staging --lock-fd 9"
-        f" --expect-kit {kit0}",
+        f" --expect-kit {kit0} --expect-current {commit0}",
     ]
     status, _, _ = dry_run(capsys, "status", "--env", "production")
     probe, _, _ = dry_run(capsys, "size-probe", "--env", "staging", "--commit", host.commit)
