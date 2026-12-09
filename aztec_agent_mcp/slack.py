@@ -147,7 +147,10 @@ class Slack:
         return await self._call("conversations.replies", {**params, "ts": ts})
 
     async def post(self, **params: Any) -> dict[str, Any]:
-        params = {key: value for key, value in params.items() if key not in ("username", "icon_emoji", "icon_url")}
+        # The sender is set here alone; Slack ignores a name and icon beside as_user=true.
+        params = {
+            key: value for key, value in params.items() if key not in ("username", "icon_emoji", "icon_url", "as_user")
+        }
         if self._named:  # every post carries its label's metadata; the name comes from there and nowhere else
             label = params["metadata"]["event_payload"]["label"]
             if not (isinstance(label, str) and LABEL.fullmatch(label)):

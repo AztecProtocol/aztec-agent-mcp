@@ -26,7 +26,7 @@ from aztec_agent_mcp.owners import owner
 from aztec_agent_mcp.slack import ICONS, Slack, icon, identify
 from dev.fake_slack import FakeSlack, guard_sockets
 from tests.conftest import CHANNEL, ORIGIN, TOKEN
-from tests.support import NOT_ONE_LINE, OWNERS, write_owners
+from tests.support import NOT_ONE_LINE, OWNERS, REACH, write_owners
 
 GOOD = {
     "channel": CHANNEL,
@@ -328,7 +328,7 @@ async def test_a_post_is_named_after_its_metadata_and_never_by_its_caller(anyio_
         sent.append(json.loads(request.content))
         return httpx.Response(200, json={"ok": True, "ts": "1.000001"})
 
-    caller = {"username": "bob · agent", "icon_emoji": ":smiling_imp:", "icon_url": "https://evil.example/x.png"}
+    caller = {key: REACH[key] for key in ("username", "icon_emoji", "icon_url", "as_user")}
     metadata = {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": "alice"}}
     async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as upstream:
         await Slack(TOKEN, CHANNEL, upstream, named=named).post(text="x", blocks=[], metadata=metadata, **caller)
