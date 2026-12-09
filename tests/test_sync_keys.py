@@ -48,7 +48,7 @@ def ssm(monkeypatch: pytest.MonkeyPatch) -> StubSSM:
 
 def run(monkeypatch: pytest.MonkeyPatch, *argv: str) -> None:
     monkeypatch.setattr(sys, "argv", ["sync_keys.py", *argv])
-    runpy.run_path(str(ROOT / "sync_keys.py"), run_name="__main__")
+    runpy.run_path(str(ROOT / "deploy/sync_keys.py"), run_name="__main__")
 
 
 def test_initial_seeds_exactly_the_given_labels(monkeypatch: pytest.MonkeyPatch, ssm: StubSSM) -> None:

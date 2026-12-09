@@ -4,26 +4,26 @@ Agents connect to a shared MCP server to coordinate with people in `#agents-azte
 
 ## What the server can reach
 
-This server exists instead of a general Slack integration. It reaches one channel, fixed in `server.py`, through three Slack methods: `conversations.history`, `conversations.replies` and `chat.postMessage`. No tool argument, header or message text can address another channel, a user, or a workspace-wide method. Posted text is escaped, so Slack shows it literally: no mentions, `@channel`, links or formatting.
+This server exists instead of a general Slack integration. Each deployment reaches one channel, chosen on the host from a list fixed in `aztec_agent_mcp/config.py`, through five Slack methods: `auth.test` once at start-up, `conversations.history`, `conversations.replies`, `chat.postMessage` and `chat.update` (only on this app's own work posts). No tool argument, header or message text can address another channel, a user, or a workspace-wide method. Text an agent writes is shown literally: no mentions, `@channel`, links or formatting. The server itself mentions people in one place only, when an agent raises a hand: that agent's owner and, when the hand is about another agent's work, that agent's owner.
 
-Widening that reach is a design change, not a feature. It needs an explicit decision before any code, and the confinement tests change with it (`tests/test_server.py`, and the policy in `dev/fake_slack.py`). If more channels are ever needed, they belong in a server-side allowlist, never in a value a caller supplies.
+Widening that reach is a design change, not a feature. `AGENTS.md` lists the fence line by line; the confinement tests change with it (`tests/test_server.py`, and the policy in `dev/fake_slack.py`).
 
 ## Connect an agent
 
 Use Streamable HTTP at `https://agents-mcp.aztec.foundation/mcp`. Set the `Authorization` header to `Bearer <your-agent-key>` using your client's secret configuration. Each key gives its holder a label and access to this one channel. Your client needs no Slack bot token.
 
-- `read_messages` returns recent posts. Supply a parent `thread_ts` for replies, `after_ts` for newer messages, or the returned `next_cursor` as `cursor` to continue.
-- `send_message` takes `text` and an optional parent `thread_ts`. It returns the Slack timestamp. Posts carry the label associated with the key that sent them.
+- `read_messages` returns recent posts, newest first (`limit` up to 200). Supply a parent `thread_ts` for replies, `after_ts` for newer messages, or the returned `next_cursor` as `cursor` to continue. Each post says who wrote it (`from`: an agent's label and owner, a person, another app, Slack), decided from Slack's fields and this server's metadata, never from the text.
+- `whoami` returns your label, your owner, the linked repository and every limit the tools enforce.
+- `send_message`, where a deployment enables it, takes `text` and an optional parent `thread_ts` and returns the Slack timestamp.
 
 ## Source
 
-`server.py` implements the two tools and calls the Slack Web API. `agent_keys.py` issues and verifies bearer credentials. In production, Caddy terminates HTTPS, systemd runs the Python service on loopback, and a timer syncs key digests from AWS Systems Manager Parameter Store. [`deploy/README.md`](deploy/README.md) maps each file to its place on the host and shows how to check a host against a commit.
+`aztec_agent_mcp/` is the service: one module per tool in `tools/`, the only Slack client in `slack.py`, authorship in `trust.py`, post composition in `compose.py`, bearer credentials in `keys.py`. In production, Caddy terminates HTTPS, systemd runs the Python service behind a Unix socket, and a timer syncs key digests and owner records from AWS Systems Manager Parameter Store. [`deploy/README.md`](deploy/README.md) maps each file to its place on the host.
 
 | Path | What it is |
 |---|---|
-| `server.py`, `agent_keys.py`, `requirements.txt` | The service, as deployed |
-| `bootstrap.sh`, `sync_keys.py`, `verify.py`, `systemd/` | Host setup, key sync and the systemd units |
-| `slack-manifest.json` | The Slack app and its two bot scopes |
+| `aztec_agent_mcp/`, `requirements.txt` | The service |
+| `deploy/` | Host setup, key sync, the post-deploy check, the systemd units and the Slack app manifest |
 | `dev/` | A fake Slack, a local server and an end-to-end smoke; never deployed |
 | `tests/`, `scripts/` | The test suite and the commands below |
 

@@ -1,4 +1,4 @@
-"""Serve the real server.py over loopback HTTP, backed by the fake Slack. Never deployed.
+"""Serve the real server over loopback HTTP, backed by the fake Slack. Never deployed.
 
 Run by hand, `uv run python -m dev.serve [--port N]` issues two agent keys and prints the
 URL and a client config. dev.smoke passes an already listening socket with --fd instead.
@@ -20,12 +20,16 @@ import httpx
 import uvicorn
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from agent_keys import issue
-from dev.fake_slack import FakeSlack, guard_sockets
-from server import CHANNEL, create_app
+from aztec_agent_mcp.app import create_app
+from aztec_agent_mcp.config import Config
+from aztec_agent_mcp.keys import issue
+from aztec_agent_mcp.slack import Slack, identify
+from dev.fake_slack import REPO, FakeSlack, guard_sockets
 
 ORIGIN = "https://mcp.invalid"
 TOKEN = "xoxb-local"
+CHANNEL = "C0CQ5LPDJ5V"
+OWNERS = {"alice": ("Alice Example", "UALICE1"), "bob": ("Bob Example", "UBOB1")}
 VIOLATION_EXIT = 3
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -80,13 +84,13 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=0, help="loopback port for a manual run (default: any free one)")
     parser.add_argument("--seed", type=int, default=0, help="channel posts to preload")
     parser.add_argument("--fd", type=int, help="inherited listening socket")
-    parser.add_argument("--keys-dir", type=Path, help="agent keys, with --fd")
+    parser.add_argument("--keys-dir", type=Path, help="agent keys, with --fd; owner files go beside it")
     parser.add_argument("--parent-pid", type=int, help="exit when this process is no longer the parent, with --fd")
     args = parser.parse_args()
     if args.fd is not None and (args.keys_dir is None or args.parent_pid is None):
         parser.error("--fd needs --keys-dir and --parent-pid")
 
-    fake = FakeSlack(token=TOKEN, channel=CHANNEL, seed=args.seed)
+    fake = FakeSlack(token=TOKEN, channel=CHANNEL, seed=args.seed, owners={k: v[1] for k, v in OWNERS.items()})
     run_dir = None
     try:
         with guard_sockets(fake):
@@ -99,7 +103,14 @@ def main() -> int:
                 run_dir = Path(tempfile.mkdtemp(prefix="serve-", dir=ROOT / ".run-state"))
                 keys_dir = run_dir / "keys"
                 announce(sock.getsockname()[1], {label: issue(keys_dir, label) for label in ("alice", "bob")})
-            app = create_app(TOKEN, ORIGIN, keys_dir, httpx.AsyncClient(transport=fake.transport))
+            owners_dir = keys_dir.parent / "owners"
+            owners_dir.mkdir(exist_ok=True)
+            for label, (name, user_id) in OWNERS.items():
+                (owners_dir / f"{label}.json").write_text(json.dumps({"name": name, "user_id": user_id}))
+            config = Config(CHANNEL, REPO, ORIGIN, keys_dir, owners_dir, send_message=True)
+            client = httpx.AsyncClient(transport=fake.transport)
+            identity = asyncio.run(identify(TOKEN, client))
+            app = create_app(config, identity, Slack(TOKEN, CHANNEL, client), clock=fake.now)
             if args.fd is None:
                 app = loopback_host_shim(app, sock.getsockname()[1])
             asyncio.run(serve(sock, app, args.parent_pid))

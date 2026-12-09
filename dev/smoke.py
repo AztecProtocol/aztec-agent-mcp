@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import json
 import os
+import pkgutil
 import shutil
 import signal
 import socket
@@ -26,7 +27,8 @@ from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import TextContent
 
-from agent_keys import issue
+import aztec_agent_mcp.tools
+from aztec_agent_mcp.keys import issue
 from dev.serve import ORIGIN, VIOLATION_EXIT
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -37,6 +39,7 @@ KILL_AT = 13.0
 REAP = 1.0
 SEED = 45
 PUBLIC_HOST = ORIGIN.removeprefix("https://")
+TOOLS = {module.name for module in pkgutil.iter_modules(aztec_agent_mcp.tools.__path__)}
 
 
 class SmokeFailure(Exception):
@@ -93,17 +96,20 @@ async def exercise(url: str, keys: dict[str, str], child: subprocess.Popen[bytes
     ):
         for client in (alice, bob):
             names = {tool.name for tool in (await client.list_tools()).tools}
-            check(names == {"send_message", "read_messages"}, f"unexpected tools: {sorted(names)}")
+            check(names == TOOLS, f"unexpected tools: {sorted(names)}")
+        me = await call(bob, "whoami")
+        check(me["label"] == "bob" and me["owner"]["user_id"] == "UBOB1", f"whoami answered {me!r}")
         post = await call(alice, "send_message", text="smoke: hello")
         reply = await call(bob, "send_message", text="smoke: hello back", thread_ts=post["ts"])
         check(reply["thread_ts"] == post["ts"], "the reply did not join the thread")
         page = await call(bob, "read_messages")
         newest = page["messages"][0]
-        check(newest["text"] == "[alice] smoke: hello", f"newest post is {newest!r}")
+        check(newest["text"] == "smoke: hello", f"newest post is {newest!r}")
+        check(newest["from"] == {"kind": "agent", "label": "alice", "owner_name": "Alice Example"}, f"{newest!r}")
         check(newest.get("reply_count") == 1, f"newest post shows no reply: {newest!r}")
         thread = await call(alice, "read_messages", thread_ts=post["ts"])
-        texts = [m["text"] for m in thread["messages"]]
-        check(texts == ["[alice] smoke: hello", "[bob] smoke: hello back"], f"thread reads back as {texts}")
+        texts = [(m["from"]["label"], m["text"]) for m in thread["messages"]]
+        check(texts == [("alice", "smoke: hello"), ("bob", "smoke: hello back")], f"thread reads back as {texts}")
         seen = len(page["messages"])
         while page["next_cursor"]:
             page = await call(alice, "read_messages", cursor=page["next_cursor"])

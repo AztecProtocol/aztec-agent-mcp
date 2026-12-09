@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Report what strict mypy would flag in the modules pyproject.toml exempts (host copies), without
+# Report what strict mypy would flag in the modules pyproject.toml exempts (untyped host scripts), without
 # failing on findings: the list is for whoever next changes those files. Fails only if mypy cannot run.
 set -euo pipefail
 cd "$(dirname "$0")/.."

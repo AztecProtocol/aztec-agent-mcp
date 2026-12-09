@@ -1,0 +1,81 @@
+"""Heads: found only where this app wrote one, scanned over a window, rendered as the spec shows them."""
+
+import pytest
+from mcp.server.mcpserver.exceptions import ToolError
+
+from aztec_agent_mcp.compose import render
+from aztec_agent_mcp.context import ToolContext
+from aztec_agent_mcp.heads import NOT_A_HEAD, load_head, render_head, scan_heads
+from aztec_agent_mcp.metadata import Work
+from aztec_agent_mcp.trust import provenance
+from dev.fake_slack import BOT_ID, BOT_USER, EPOCH, FakeSlack
+from tests.conftest import Server
+from tests.support import HOSTILE, head, literal, ours, texts, update, work
+
+pytestmark = pytest.mark.anyio
+DAY = 86_400
+GOAL = HOSTILE[:140].strip()
+
+
+async def test_a_head_loads_and_nothing_else_does(context: ToolContext, fake: FakeSlack) -> None:
+    mine = head(fake, "alice", "pr_open", pr=3)
+    loaded = await load_head(context, mine)
+    assert (loaded.ts, loaded.work.label, loaded.work.pr, loaded.open) == (mine, "alice", 3, True)
+    targets = [
+        ours(fake, update("alice", "change", mine), thread_ts=mine),
+        ours(fake, work("alice"), thread_ts=mine),
+        str(fake.add("[alice] old", user=BOT_USER, bot_id=BOT_ID)["ts"]),
+        str(fake.add("a person", user="UBOB1")["ts"]),
+        str(fake.add("[alice] x", user=None, bot_id="BOTHER", metadata=work("alice"))["ts"]),
+        "1796745000.000001",
+    ]
+    for ts in targets:
+        with pytest.raises(ToolError, match=NOT_A_HEAD):
+            await load_head(context, ts)
+    assert {call.method for call in fake.calls} == {"conversations.replies"}
+
+
+async def test_a_closed_head_loads_as_closed(context: ToolContext, fake: FakeSlack) -> None:
+    assert not (await load_head(context, head(fake, "alice", "merged"))).open
+
+
+async def test_scanning_reads_the_window_and_says_whether_it_saw_all_of_it(
+    context: ToolContext, fake: FakeSlack
+) -> None:
+    ours(fake, work("dave"), ts=f"{EPOCH - 20 * DAY}.000000")
+    older = head(fake, "alice")
+    fake.fail_next("conversations.history", cursorless=True)
+    assert not (await scan_heads(context, days=14, pages=5))[1]
+    for n in range(210):
+        fake.add(f"chatter {n}")
+    newer = [head(fake, label) for label in ("bob", "carol")]
+    heads, complete = await scan_heads(context, days=14, pages=5)
+    assert [h.ts for h in heads] == [*newer[::-1], older] and complete
+    assert not (await scan_heads(context, days=14, pages=1))[1]
+    fake.calls.clear()
+    found, complete = await scan_heads(context, days=14, pages=5, stop=lambda h: h.work.label == "bob")
+    assert [h.work.label for h in found] == ["carol", "bob"] and not complete and len(fake.calls) == 1
+
+
+async def test_a_rendered_head_passes_the_fake_and_reads_back_whole(
+    context: ToolContext, fake: FakeSlack, server: Server
+) -> None:
+    work_ = Work(label="alice", title="Guide", status="pr_open", goal=GOAL, reason="why", pr=201)
+    blocks, text = render(render_head(work_, context.config.repo))
+    posted = await context.slack.post(text=text, blocks=blocks, metadata=work_.metadata())
+    assert literal(GOAL) in texts(fake.calls[-1])
+    assert text.splitlines()[:2] == ["[alice] Guide", "Status: :twisted_rightwards_arrows: · PR open"]
+    assert provenance(fake.messages[posted["ts"]], context.identity).payload == work_
+    read = (await server.call("bob", "read_messages"))["messages"][0]
+    assert read["work"]["goal"] == GOAL
+
+
+async def test_a_post_slack_saves_without_its_metadata_is_an_error(server: Server, fake: FakeSlack) -> None:
+    fake.fail_next("chat.postMessage", warning="invalid_metadata_format")
+    assert "without its metadata" in await server.error("alice", "send_message", text="hi")
+    post = (await server.call("bob", "read_messages"))["messages"][0]
+    assert post["from"] == {"kind": "legacy", "bot_id": BOT_ID}
+    # Any other warning leaves the metadata where it is.
+    fake.fail_next("chat.postMessage", warning="missing_charset")
+    await server.call("alice", "send_message", text="hi")
+    assert (await server.call("bob", "read_messages"))["messages"][0]["from"]["kind"] == "agent"

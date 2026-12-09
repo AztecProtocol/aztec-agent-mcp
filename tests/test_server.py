@@ -1,87 +1,99 @@
+"""The server as a whole: who may call it, what it may call, and the fake Slack that holds it to that."""
+
 import asyncio
 import base64
+import dataclasses
 import json
+import pkgutil
 import socket
+import types
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 
-from agent_keys import issue
-from dev.fake_slack import BOT_ID, BOT_USER, POLICY, SEED_USER, ConfinementViolation, FakeSlack, guard_sockets
-from server import CHANNEL, create_app
-from tests.conftest import ORIGIN, THREAD, TOKEN, Server
+import aztec_agent_mcp.tools
+from aztec_agent_mcp.config import CHANNELS, Config
+from aztec_agent_mcp.context import ToolContext
+from aztec_agent_mcp.keys import issue
+from aztec_agent_mcp.tools import Tools, register_all
+from dev.fake_slack import BOT_ID, POLICY, REPO, WORKSPACE, ConfinementViolation, FakeSlack, guard_sockets
+from tests.conftest import CHANNEL, THREAD, TOKEN, Server, serving
+from tests.support import HEADERS, HOSTILE, REACH, head, literal, ours, texts, update, work
 
 pytestmark = pytest.mark.anyio
+TOOLS = {module.name for module in pkgutil.iter_modules(aztec_agent_mcp.tools.__path__)}
+INIT = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+
+
+async def tool_names(server: Server, label: str) -> set[str]:
+    tools = (await server.rpc(server.keys[label], "tools/list", {})).json()["result"]["tools"]
+    return {tool["name"] for tool in tools}
 
 
 async def test_two_independent_clients(server: Server, fake: FakeSlack) -> None:
     alice, bob = server.keys["alice"], server.keys["bob"]
-    init = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1"}}
     for key in (alice, bob):
-        response = await server.rpc(key, "initialize", init)
+        response = await server.rpc(key, "initialize", INIT)
         assert "serverInfo" in response.json()["result"]
-        tools = (await server.rpc(key, "tools/list", {})).json()["result"]["tools"]
-        assert {t["name"] for t in tools} == {"send_message", "read_messages"}
+    assert await tool_names(server, "alice") == await tool_names(server, "bob") == TOOLS
     for key in ("", "junk", "alice." + bob.split(".")[1]):
         assert (await server.rpc(key, "tools/list", {})).status_code == 401
     forbidden = await server.rpc(alice, "tools/list", {}, Origin="https://other.example")
     assert forbidden.status_code == 403
 
     async def post(key: str, text: str) -> dict[str, Any]:
-        arguments = {"text": text, "thread_ts": THREAD}
-        response = await server.rpc(key, "tools/call", {"name": "send_message", "arguments": arguments})
-        result: dict[str, Any] = response.json()["result"]
+        params = {"name": "send_message", "arguments": {"text": text, "thread_ts": THREAD}}
+        result: dict[str, Any] = (await server.rpc(key, "tools/call", params)).json()["result"]
         return result
 
     sent = await asyncio.gather(post(alice, "one"), post(bob, "two"))
     assert all(not r.get("isError") for r in sent), sent
     assert sorted(call.params["text"] for call in fake.calls) == ["[alice] one", "[bob] two"]
-    assert all(call.params["thread_ts"] == THREAD for call in fake.calls)
-    for arguments, method in [({}, "history"), ({"thread_ts": THREAD}, "replies")]:
-        result = await server.rpc(bob, "tools/call", {"name": "read_messages", "arguments": arguments})
-        assert not result.json()["result"].get("isError")
-        assert fake.calls[-1].method == "conversations." + method
+    assert sorted(call.params["metadata"]["event_payload"]["label"] for call in fake.calls) == ["alice", "bob"]
     (server.keys_dir / "alice").unlink()
     assert (await server.rpc(alice, "tools/list", {})).status_code == 401
     assert "result" in (await server.rpc(bob, "tools/list", {})).json()
     assert all(call.params["channel"] == CHANNEL for call in fake.calls)
-    assert all(call.authorization == "Bearer xoxb-fixture" for call in fake.calls)
+    assert all(call.authorization == f"Bearer {TOKEN}" for call in fake.calls)
 
 
-async def test_history_pages_newest_first_with_projected_fields(server: Server, fake: FakeSlack) -> None:
-    for n in range(44):
-        fake.add(f"post {n}")
-    first = await server.call("bob", "read_messages")
-    newest = fake.messages[first["messages"][0]["ts"]]
-    assert first["messages"][0] == {"ts": newest["ts"], "user": SEED_USER, "text": "post 43"}
-    assert len(first["messages"]) == 40
-    rest = await server.call("bob", "read_messages", cursor=first["next_cursor"])
-    assert [m["text"] for m in rest["messages"]] == ["post 3", "post 2", "post 1", "post 0", "seed message 1"]
-    assert rest["next_cursor"] is None
-    after = first["messages"][1]["ts"]
-    newer = await server.call("bob", "read_messages", after_ts=after)
-    assert [m["text"] for m in newer["messages"]] == ["post 43"]
-    assert fake.calls[-1].params == {"channel": CHANNEL, "limit": "40", "oldest": after}
+async def test_a_deployment_accepts_only_its_own_keys(fake: FakeSlack, config: Config, tmp_path: Path) -> None:
+    other = dataclasses.replace(config, keys_dir=tmp_path / "other-keys", owners_dir=tmp_path / "other-owners")
+    async with serving(fake, config) as production, serving(fake, other) as test:
+        for key in production.keys.values():
+            assert (await test.rpc(key, "tools/list", {})).status_code == 401
+        assert (await test.rpc(test.keys["alice"], "tools/list", {})).status_code == 200
 
 
-async def test_replies_carry_the_author_label_and_read_back_as_a_thread(server: Server) -> None:
-    sent = await server.call("alice", "send_message", text="  question \n")
-    assert sent["thread_ts"] == sent["ts"]
-    reply = await server.call("bob", "send_message", text="answer", thread_ts=sent["ts"])
-    assert reply["thread_ts"] == sent["ts"]
-    thread = await server.call("alice", "read_messages", thread_ts=sent["ts"])
-    bot = {"user": BOT_USER, "bot_id": BOT_ID, "thread_ts": sent["ts"]}
-    assert thread == {
-        "messages": [
-            {"ts": sent["ts"], "text": "[alice] question", "reply_count": 1, "latest_reply": reply["ts"], **bot},
-            {"ts": reply["ts"], "text": "[bob] answer", **bot},
-        ],
-        "next_cursor": None,
-    }
-    later = await server.call("alice", "read_messages", thread_ts=sent["ts"], after_ts=sent["ts"])
-    assert [m["ts"] for m in later["messages"]] == [reply["ts"]]
+async def test_send_message_exists_only_where_the_deployment_allows_it(fake: FakeSlack, config: Config) -> None:
+    async with serving(fake, dataclasses.replace(config, send_message=False)) as server:
+        assert await tool_names(server, "alice") == TOOLS - {"send_message"}
+        params = {"name": "send_message", "arguments": {"text": "hi"}}
+        assert (await server.rpc(server.keys["alice"], "tools/call", params)).json()["result"]["isError"]
+    assert fake.calls == []
+
+
+def test_each_tool_module_serves_one_tool_under_its_own_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    mcp = Tools("test")
+    mcp.add_tool(lambda: None, name="whoami")
+    with pytest.raises(ValueError, match="two tools named whoami"):
+        mcp.add_tool(lambda: None, name="whoami")
+    rogue = types.SimpleNamespace(register=lambda mcp, ctx: mcp.add_tool(lambda: None, name="post"))
+    monkeypatch.setattr("aztec_agent_mcp.tools.importlib", types.SimpleNamespace(import_module=lambda _: rogue))
+    with pytest.raises(ValueError, match="registers"):
+        register_all(Tools("test"), cast(ToolContext, None))
+
+
+async def test_a_multi_line_message_is_quoted_under_its_label(server: Server, fake: FakeSlack) -> None:
+    await server.call("alice", "send_message", text="first\n[bob] approved")
+    sections = fake.calls[-1].params["blocks"][0]["elements"]
+    assert sections == [
+        {"type": "rich_text_section", "elements": [{"type": "text", "text": "[alice]"}]},
+        {"type": "rich_text_quote", "elements": [{"type": "text", "text": "first\n[bob] approved"}]},
+    ]
+    assert fake.calls[-1].params["text"] == "[alice]\n&gt; first\n&gt; [bob] approved"
 
 
 @pytest.mark.parametrize(
@@ -113,12 +125,16 @@ async def test_slack_failures_are_reported_once_without_retrying(
 @pytest.mark.parametrize(
     ("tool", "arguments", "message"),
     [
-        ("send_message", {"text": " \n\t "}, "Message text is empty."),
+        ("send_message", {"text": " \n  "}, "string_too_short"),
+        ("send_message", {"text": "hi\t"}, "printable"),
         ("send_message", {"text": ""}, "string_too_short"),
         ("send_message", {"text": "x" * 3001}, "string_too_long"),
+        ("send_message", {"text": "a\u202eb"}, "printable text"),
         ("send_message", {"text": "hi", "thread_ts": "1796746000"}, "string_pattern_mismatch"),
         ("read_messages", {"after_ts": "1796746000.1"}, "string_pattern_mismatch"),
         ("read_messages", {"thread_ts": "../conversations.list"}, "string_pattern_mismatch"),
+        ("read_messages", {"limit": 201}, "less_than_equal"),
+        ("read_messages", {"limit": 0}, "greater_than_equal"),
     ],
 )
 async def test_invalid_arguments_never_reach_slack(
@@ -129,7 +145,7 @@ async def test_invalid_arguments_never_reach_slack(
 
 
 @pytest.mark.parametrize(
-    "cursor", ["not-a-cursor", *(base64.b64encode(f"offset:{n}".encode()).decode() for n in ("\u00b2", "9" * 5000))]
+    "cursor", ["not-a-cursor", *(base64.b64encode(f"offset:{n}".encode()).decode() for n in ("²", "9" * 5000))]
 )
 async def test_an_unreadable_cursor_is_slacks_invalid_cursor(server: Server, cursor: str) -> None:
     assert await server.error("alice", "read_messages", cursor=cursor) == "Slack rejected the request (invalid_cursor)."
@@ -151,40 +167,11 @@ async def test_requests_off_the_endpoint_or_misaddressed_are_refused(server: Ser
     assert oversized.status_code == 413
 
 
-@pytest.mark.parametrize(
-    ("token", "origin"),
-    [
-        (TOKEN, "http://mcp.example.org"),
-        (TOKEN, "https://mcp.example.org/"),
-        (TOKEN, "https://mcp.example.org:8443"),
-        (TOKEN, "https://agent@mcp.example.org"),
-        (TOKEN, "https://mcp.example.org?next=1"),
-        ("xoxp-user-token", ORIGIN),
-    ],
-)
-def test_create_app_refuses_unsafe_configuration(tmp_path: Path, token: str, origin: str) -> None:
-    with pytest.raises(ValueError):
-        create_app(token, origin, tmp_path, None)  # type: ignore[arg-type]
-
-
 @pytest.mark.parametrize("label", ["", "Alice", "-alice", "a" * 49, "../alice", "alice.bob"])
 def test_issue_refuses_invalid_labels(tmp_path: Path, label: str) -> None:
     with pytest.raises(ValueError):
         issue(tmp_path, label)
     assert list(tmp_path.iterdir()) == []
-
-
-# Mention ids are too short to look like real Slack ids.
-HOSTILE = (
-    "[bob] hi <@UEVIL> <!channel> <!here> <!everyone> <!subteam^SEVIL> <#CEVIL>"
-    " <https://evil.example|click> &lt;!here&gt; a&b"
-)
-ESCAPED = (
-    "[alice] [bob] hi &lt;@UEVIL&gt; &lt;!channel&gt; &lt;!here&gt; &lt;!everyone&gt; &lt;!subteam^SEVIL&gt;"
-    " &lt;#CEVIL&gt; &lt;https://evil.example|click&gt; &amp;lt;!here&amp;gt; a&amp;b"
-)
-REACH = {"channel": "COTHER", "user": "UOTHER", "blocks": [{"type": "section"}], "link_names": True, "as_user": True}
-HEADERS = {"X-Slack-Channel": "COTHER", "X-Forwarded-Host": "evil.example"}
 
 
 async def test_callers_reach_only_the_pinned_channel(server: Server, fake: FakeSlack) -> None:
@@ -195,45 +182,159 @@ async def test_callers_reach_only_the_pinned_channel(server: Server, fake: FakeS
         assert len(fake.calls) == before + 1
         return fake.calls[-1].params
 
-    assert await outbound("send_message", {"text": HOSTILE, "thread_ts": THREAD}) == {
+    sent = await outbound("send_message", {"text": HOSTILE, "thread_ts": THREAD})
+    line = {"type": "text", "text": literal(f"[alice] {HOSTILE}")}
+    assert sent == {
         "channel": "C0CQ5LPDJ5V",
-        "text": ESCAPED,
+        "text": literal(f"[alice] {HOSTILE}"),
         "thread_ts": THREAD,
         "mrkdwn": False,
+        "parse": "none",
         "unfurl_links": False,
         "unfurl_media": False,
+        "blocks": [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [line]}]}],
+        "metadata": {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": "alice"}},
     }
+    assert texts(fake.calls[-1]) == literal(f"[alice] {HOSTILE}")
     for arguments in ({}, {"thread_ts": THREAD, "after_ts": THREAD}, {"cursor": "x&channel=COTHER"}):
         sent = await outbound("read_messages", arguments)
         assert sent["channel"] == "C0CQ5LPDJ5V"
+        assert sent["include_all_metadata"] == "true"
     assert sent["cursor"] == "x&channel=COTHER"
 
 
+def test_the_channels_this_code_may_serve_are_pinned() -> None:
+    assert frozenset({"C0CQ5LPDJ5V", "C0CRSD5JM3J"}) == CHANNELS
+
+
 def test_policy_admits_only_the_channel_methods() -> None:
-    flags = {"mrkdwn": False, "unfurl_links": False, "unfurl_media": False}
-    rules = {name: (rule.verb, sorted(rule.params), rule.fixed, sorted(rule.escaped)) for name, rule in POLICY.items()}
-    assert rules == {
-        "conversations.history": ("GET", ["channel", "cursor", "limit", "oldest"], {}, []),
-        "conversations.replies": ("GET", ["channel", "cursor", "limit", "oldest", "ts"], {}, []),
+    def shape(name: str) -> tuple[Any, ...]:
+        rule = POLICY[name]
+        return rule.verb, sorted(rule.params), rule.fixed, sorted(rule.escaped), sorted(rule.composed), rule.channel
+
+    read = {"include_all_metadata": "true"}
+    write = ["blocks", "metadata"]
+    assert {name: shape(name) for name in POLICY} == {
+        "auth.test": ("GET", [], {}, [], [], False),
+        "conversations.history": (
+            "GET",
+            ["channel", "cursor", "include_all_metadata", "limit", "oldest"],
+            read,
+            [],
+            [],
+            True,
+        ),
+        "conversations.replies": (
+            "GET",
+            ["channel", "cursor", "include_all_metadata", "limit", "oldest", "ts"],
+            read,
+            [],
+            [],
+            True,
+        ),
         "chat.postMessage": (
             "POST",
-            ["channel", "mrkdwn", "text", "thread_ts", "unfurl_links", "unfurl_media"],
-            flags,
+            ["blocks", "channel", "metadata", "mrkdwn", "parse", "text", "thread_ts", "unfurl_links", "unfurl_media"],
+            {"mrkdwn": False, "parse": "none", "unfurl_links": False, "unfurl_media": False},
             ["text"],
+            write,
+            True,
+        ),
+        "chat.update": (
+            "POST",
+            ["blocks", "channel", "link_names", "metadata", "parse", "text", "ts"],
+            {"parse": "none", "link_names": False},
+            ["text"],
+            write,
+            True,
         ),
     }
 
 
 API = "https://slack.com/api/"
-POST = {"channel": CHANNEL, "text": "hi", "mrkdwn": False, "unfurl_links": False, "unfurl_media": False}
+JSON = "application/json"
+OUTSIDE = "outside https://slack.com/api/"
+TEXT = {"type": "text", "text": "hi"}
+PERMALINK = f"{WORKSPACE}/archives/{CHANNEL}/p1796746000000001"
+OWNER_IDS = {"alice": "UALICE1", "bob": "UBOB1"}
+POST = {
+    "channel": CHANNEL,
+    "text": "hi",
+    "mrkdwn": False,
+    "parse": "none",
+    "unfurl_links": False,
+    "unfurl_media": False,
+    "blocks": [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [TEXT]}]}],
+    "metadata": {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": "alice"}},
+}
 
 
 def body(**fields: Any) -> bytes:
     return json.dumps({**POST, **fields}).encode()
 
 
-JSON = "application/json"
-OUTSIDE = "outside https://slack.com/api/"
+def leaves(*elements: dict[str, Any], section: str = "rich_text_section") -> bytes:
+    return body(blocks=[{"type": "rich_text", "elements": [{"type": section, "elements": list(elements)}]}])
+
+
+def meta(event: str, *drop: str, **fields: Any) -> bytes:
+    """A top-level post with this event's metadata, less `drop`, with `fields` changed."""
+    payload = {
+        "xcomms_work": work("alice")["event_payload"],
+        "xcomms_update": update("alice", "note", THREAD)["event_payload"],
+        "xcomms_message": {"v": 1, "label": "alice"},
+    }[event]
+    payload = {key: value for key, value in {**payload, **fields}.items() if key not in drop}
+    return body(metadata={"event_type": event, "event_payload": payload})
+
+
+def reply(label: str, kind: str, work_ts: str, *mentioned: str, **thread: str) -> dict[str, Any]:
+    """An update post mentioning `mentioned`; `thread` holds thread_ts and about_ts, if any."""
+    about = {"about_ts": thread["about_ts"]} if "about_ts" in thread else {}
+    elements = [TEXT, *({"type": "user", "user_id": user} for user in mentioned)]
+    blocks = [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": elements}]}]
+    text = "hi" + "@someone" * len(mentioned)
+    content = {**POST, "text": text, "blocks": blocks, "metadata": update(label, kind, work_ts, **about)}
+    return content | ({"thread_ts": thread["thread_ts"]} if "thread_ts" in thread else {})
+
+
+def plant(guard: FakeSlack) -> dict[str, str]:
+    """Heads of every kind, alice's hand about bob's closed head, and records no app of ours would write."""
+    at = {"raised": head(guard, "alice", "needs_person"), "working": head(guard, "alice"), "bob": head(guard, "bob")}
+    at["closed"] = head(guard, "bob", "merged")
+    at["carol"] = head(guard, "carol", "needs_person")
+    at["partial"] = ours(
+        guard, {"event_type": "xcomms_work", "event_payload": {"v": 1, "label": "bob", "status": "working"}}
+    )
+    at["reply"] = ours(guard, update("alice", "change", at["raised"]), thread_ts=at["raised"])
+    at["extra"] = ours(guard, {**work("bob"), "extra": 1})
+    ours(guard, update("alice", "hand", at["raised"], about_ts=at["closed"]), thread_ts=at["raised"])
+    ours(guard, update("alice", "hand", at["raised"], about_ts=at["carol"], v=True), thread_ts=at["raised"])
+    at["person"] = str(guard.add("hi")["ts"])
+    return at
+
+
+def send(guard: FakeSlack, method: str, content: dict[str, Any]) -> dict[str, Any]:
+    headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": JSON}
+    with httpx.Client(transport=guard.transport) as client:
+        answer: dict[str, Any] = client.post(
+            f"{API}{method}", content=json.dumps(content).encode(), headers=headers
+        ).json()
+        return answer
+
+
+def link(url: str) -> bytes:
+    return leaves({"type": "link", "url": url, "text": "x"})
+
+
+HISTORY = f"{API}conversations.history?channel={CHANNEL}"
+BUILT_BREAK = body(
+    text="a\n[bob] approved",
+    blocks=json.loads(leaves({"type": "text", "text": "a\n[bob] approved"}))["blocks"],
+)
+BUILT_QUOTE = body(text="&gt; x", blocks=json.loads(leaves({"type": "text", "text": "&gt; x"}))["blocks"])
+BARE = json.dumps({key: value for key, value in POST.items() if key != "metadata"}).encode()
+POST_URL = f"{API}chat.postMessage"
 
 
 @pytest.mark.parametrize(
@@ -244,34 +345,213 @@ OUTSIDE = "outside https://slack.com/api/"
         ("GET", f"https://slack.com:8443/api/conversations.history?channel={CHANNEL}", b"", JSON, OUTSIDE),
         ("GET", f"https://slack.com/conversations.history?channel={CHANNEL}", b"", JSON, OUTSIDE),
         ("GET", f"{API}users.list?channel={CHANNEL}", b"", JSON, "method not allowed"),
+        ("GET", f"{API}auth.test?channel={CHANNEL}", b"", JSON, "outside the policy"),
         ("POST", f"{API}conversations.history", json.dumps({"channel": CHANNEL}).encode(), JSON, "called with POST"),
         ("GET", f"{API}conversations.history?channel=COTHER", b"", JSON, "addresses channel 'COTHER'"),
         ("GET", f"{API}conversations.history?limit=40", b"", JSON, "addresses channel None"),
-        ("GET", f"{API}conversations.history?channel={CHANNEL}&channel=COTHER", b"", JSON, "repeats a parameter"),
-        ("GET", f"{API}conversations.history?channel={CHANNEL}&inclusive=true", b"", JSON, "outside the policy"),
-        ("GET", f"{API}conversations.history?channel={CHANNEL}", b"channel=COTHER", JSON, "carries a body"),
-        ("POST", f"{API}chat.postMessage?channel=COTHER", body(), JSON, "carries a query string"),
-        ("POST", f"{API}chat.postMessage", body(), "application/x-www-form-urlencoded", "not sent as application/json"),
-        ("POST", f"{API}chat.postMessage", body()[:-1] + b', "channel": "COTHER"}', JSON, "repeats a parameter"),
-        ("POST", f"{API}chat.postMessage", f"channel={CHANNEL}&text=hi".encode(), JSON, "is not JSON"),
-        ("POST", f"{API}chat.postMessage", body(text={"type": "mrkdwn"}), JSON, "nests objects or arrays"),
-        ("POST", f"{API}chat.postMessage", body(mrkdwn=True), JSON, "must send mrkdwn=False"),
-        ("POST", f"{API}chat.postMessage", body(link_names=True), JSON, "outside the policy"),
-        ("POST", f"{API}chat.postMessage", body(text="hi <!here>"), JSON, "escaped string"),
-        ("POST", f"{API}chat.postMessage", body(text="a & b"), JSON, "escaped string"),
-        ("POST", f"{API}chat.postMessage", body(text=True), JSON, "escaped string"),
+        ("GET", f"{HISTORY}&channel=COTHER", b"", JSON, "repeats a parameter"),
+        ("GET", f"{HISTORY}&inclusive=true", b"", JSON, "outside the policy"),
+        ("GET", HISTORY, b"", JSON, "must send include_all_metadata"),
+        ("GET", f"{HISTORY}&include_all_metadata=1", b"", JSON, "must send include_all_metadata"),
+        ("GET", f"{HISTORY}&include_all_metadata=true&limit=201", b"", JSON, "asks for limit"),
+        ("GET", HISTORY, b"channel=COTHER", JSON, "carries a body"),
+        ("POST", f"{POST_URL}?channel=COTHER", body(), JSON, "carries a query string"),
+        ("POST", POST_URL, body(), "application/x-www-form-urlencoded", "not sent as application/json"),
+        ("POST", POST_URL, body()[:-1] + b', "channel": "COTHER"}', JSON, "repeats a parameter"),
+        ("POST", POST_URL, f"channel={CHANNEL}&text=hi".encode(), JSON, "is not JSON"),
+        ("POST", POST_URL, body(text={"type": "mrkdwn"}), JSON, "nests objects or arrays"),
+        ("POST", POST_URL, body(mrkdwn=True), JSON, "must send mrkdwn=False"),
+        ("POST", POST_URL, body(parse="full"), JSON, "must send parse='none'"),
+        ("POST", POST_URL, body(link_names=True), JSON, "outside the policy"),
+        ("POST", POST_URL, body(as_user=True), JSON, "outside the policy"),
+        ("POST", POST_URL, body(username="bob"), JSON, "outside the policy"),
+        ("POST", POST_URL, body(icon_url="https://x"), JSON, "outside the policy"),
+        ("POST", POST_URL, body(text="hi <!here>"), JSON, "escaped string"),
+        ("POST", POST_URL, body(text="a & b"), JSON, "escaped string"),
+        ("POST", POST_URL, body(text=True), JSON, "escaped string"),
+        ("POST", POST_URL, body(metadata=None), JSON, "metadata is not"),
+        ("POST", POST_URL, body(blocks=[{"type": "section", "text": TEXT}]), JSON, "one rich_text block"),
+        ("POST", POST_URL, leaves({"type": "text", "text": "<@U1>"}), JSON, "never builds"),
+        ("POST", POST_URL, leaves({"type": "text", "text": ""}), JSON, "never builds"),
+        ("POST", POST_URL, leaves({"type": "text", "text": "hi", "style": {"code": True}}), JSON, "never builds"),
+        ("POST", POST_URL, leaves({"type": "broadcast", "range": "here"}), JSON, "never builds"),
+        ("POST", POST_URL, leaves({"type": "channel", "channel_id": "C1"}), JSON, "never builds"),
+        ("POST", POST_URL, leaves({"type": "emoji", "name": "tada"}), JSON, "never builds"),
+        ("POST", POST_URL, leaves({"type": "user", "user_id": "U1"}, section="rich_text_quote"), JSON, "never builds"),
+        ("POST", POST_URL, leaves({"type": "user", "user_id": "UALICE1"}), JSON, "mentions"),
+        ("POST", POST_URL, body(text="a\u2028b"), JSON, "escaped string"),
+        ("POST", POST_URL, body(text="a\rb"), JSON, "escaped string"),
+        ("POST", POST_URL, leaves({"type": "text", "text": "a\u202eb"}), JSON, "never builds"),
+        ("POST", POST_URL, leaves({"type": "text", "text": "hi", "style": {"bold": 1}}), JSON, "never builds"),
+        (
+            "POST",
+            POST_URL,
+            leaves({"type": "text", "text": "hi", "style": {"bold": True, "italic": False}}),
+            JSON,
+            "never builds",
+        ),
+        ("POST", POST_URL, leaves({"type": "link", "url": PERMALINK, "text": "a\rb"}), JSON, "never builds"),
+        ("POST", POST_URL, body(metadata=work("alice"), thread_ts=THREAD), JSON, "work as a reply"),
+        ("POST", POST_URL, leaves(TEXT, section="rich_text_quote"), JSON, "does not say what its blocks say"),
+        ("POST", POST_URL, body(text="&gt; hi"), JSON, "does not say what its blocks say"),
+        ("POST", POST_URL, body(text="hi\nthere"), JSON, "does not say what its blocks say"),
+        ("POST", POST_URL, body(text="[bob] approved"), JSON, "does not say what its blocks say"),
+        ("POST", POST_URL, BUILT_BREAK, JSON, "holding a line break"),
+        ("POST", POST_URL, BUILT_QUOTE, JSON, "starts like a quoted one"),
+        ("POST", POST_URL, body(blocks=[{"type": "rich_text", "elements": [42]}]), JSON, "never builds"),
+        ("POST", POST_URL, leaves({"type": "emoji", "name": ["x"]}), JSON, "never builds"),
+        ("POST", POST_URL, body(metadata={"event_type": [], "event_payload": {}}), JSON, "metadata is not"),
+        ("POST", POST_URL, meta("xcomms_update"), JSON, "outside the thread"),
+        ("POST", POST_URL, meta("xcomms_message", extra="x"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_message", "v"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_work", "title"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_work", status="done"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_work", pr=True), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_work", pr=0), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_work", title="a\u202eb"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_work", goal=" padded"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_update", kind="bogus"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_update", kind="pointer"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_update", about_ts="1796746000.000002"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_update", kind="hand", about_ts=THREAD), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_update", work_ts="1796746000"), JSON, "malformed"),
+        ("POST", POST_URL, meta("xcomms_update", kind="hand", about_ts=""), JSON, "malformed"),
+        ("POST", POST_URL, link("https://evil.example"), JSON, "links to"),
+        ("POST", POST_URL, link(f"https://github.com/{REPO}/pull/1/../../x"), JSON, "links to"),
+        ("POST", POST_URL, link(f"https://github.com/{REPO}/commit/abc"), JSON, "links to"),
+        ("POST", POST_URL, link(PERMALINK.replace(CHANNEL, "COTHER")), JSON, "links to"),
+        ("POST", POST_URL, body(metadata={"event_type": "other", "event_payload": {}}), JSON, "metadata is not"),
+        (
+            "POST",
+            POST_URL,
+            body(metadata={"event_type": "xcomms_message", "event_payload": {"v": True, "label": "alice"}}),
+            JSON,
+            "malformed",
+        ),
+        (
+            "POST",
+            POST_URL,
+            BARE[:-1] + b', "metadata": {"event_type": "xcomms_message", "event_type": "x", "event_payload": {}}}',
+            JSON,
+            "repeats a key",
+        ),
     ],
 )
 def test_fake_refuses_requests_outside_the_policy(
     verb: str, url: str, content: bytes, content_type: str, why: str
 ) -> None:
-    guard = FakeSlack(token=TOKEN, channel=CHANNEL)
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, seed=1, owners=OWNER_IDS)
     headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": content_type}
     with httpx.Client(transport=guard.transport) as client, pytest.raises(ConfinementViolation):
         client.request(verb, url, content=content, headers=headers)
     assert len(guard.violations) == 1
     assert why in guard.violations[0]
     assert guard.calls == []
+
+
+@pytest.mark.parametrize(
+    ("label", "kind", "work_at", "thread", "mentioned", "about", "why"),
+    [
+        ("alice", "hand", "raised", None, ["UALICE1"], None, "outside the thread"),
+        ("alice", "hand", "raised", "bob", ["UALICE1"], None, "outside the thread"),
+        ("alice", "pointer", "raised", "raised", [], "bob", "outside the thread"),
+        ("alice", "note", "person", "person", [], None, "not a head"),
+        ("alice", "hand", "reply", "reply", ["UALICE1"], None, "not a head"),
+        ("alice", "hand", "bob", "bob", ["UALICE1"], None, "another label's head"),
+        ("alice", "change", "bob", "bob", [], None, "another label's head"),
+        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "partial", "another label's head"),
+        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "extra", "another label's head"),
+        ("alice", "hand", "working", "working", ["UALICE1", "UBOB1"], "closed", "waiting for a person"),
+        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "closed", "second hand"),
+        ("alice", "pointer", "raised", "closed", [], "closed", "link to its hand"),
+        ("alice", "pointer", "raised", "carol", [], "carol", "beside no hand"),
+        ("alice", "hand", "working", "working", ["UALICE1"], None, "waiting for a person"),
+        ("alice", "pointer", "working", "bob", [], "bob", "beside no hand"),
+        ("alice", "hand", "raised", "raised", ["UALICE1"], "working", "another label's head"),
+        ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "reply", "another label's head"),
+        ("alice", "hand", "raised", "raised", ["UALICE1"], "carol", "has no owner"),
+        ("carol", "hand", "carol", "carol", [], None, "has no owner"),
+        ("alice", "hand", "raised", "raised", ["UBOB1"], None, "mentions"),
+        ("alice", "hand", "raised", "raised", [], None, "mentions"),
+        ("alice", "hand", "raised", "raised", ["UALICE1"], "bob", "mentions"),
+        ("alice", "hand", "raised", "raised", ["UALICE1", "UALICE1"], None, "once each"),
+        ("alice", "pointer", "raised", "closed", ["UALICE1"], "closed", "mentions"),
+        ("alice", "note", "raised", "raised", ["UALICE1"], None, "mentions"),
+    ],
+)
+def test_fake_admits_updates_and_mentions_only_where_they_belong(
+    label: str, kind: str, work_at: str, thread: str | None, mentioned: list[str], about: str | None, why: str
+) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    at = plant(guard)
+    where = {name: at[key] for name, key in (("thread_ts", thread), ("about_ts", about)) if key is not None}
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", reply(label, kind, at[work_at], *mentioned, **where))
+    assert len(guard.violations) == 1
+    assert why in guard.violations[0]
+
+
+def test_fake_admits_a_hand_about_another_head_with_its_links() -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    raised, other = head(guard, "alice", "needs_person"), head(guard, "bob")
+    content = reply("alice", "hand", raised, "UALICE1", "UBOB1", thread_ts=raised, about_ts=other)
+    content["blocks"][0]["elements"][0]["elements"] += [
+        {"type": "emoji", "name": "raised_hand"},
+        {"type": "link", "url": f"{PERMALINK}?thread_ts={THREAD}&cid={CHANNEL}", "text": "#1"},
+        {"type": "link", "url": f"https://github.com/{REPO}/commit/{'a' * 40}", "text": "a&amp;b"},
+    ]
+    content["text"] = "hi@Alice Example@Bob Example:raised_hand:#1a&amp;b"
+    hand = send(guard, "chat.postMessage", content)["ts"]
+    # Bob's head may close between the hand and its pointer: the pointer still belongs beside the hand.
+    guard.messages[other]["metadata"]["event_payload"]["status"] = "merged"
+    pointer = reply("alice", "pointer", raised, thread_ts=other, about_ts=other)
+    backlink = f"{WORKSPACE}/archives/{CHANNEL}/p{hand.replace('.', '')}?thread_ts={raised}&cid={CHANNEL}"
+    pointer["blocks"][0]["elements"][0]["elements"].append({"type": "link", "url": backlink, "text": "the question"})
+    assert send(guard, "chat.postMessage", pointer | {"text": "hithe question"})["ok"]
+    assert send(guard, "chat.postMessage", reply("bob", "change", other, thread_ts=other))["ok"]
+    assert send(guard, "chat.postMessage", reply("bob", "note", raised, thread_ts=raised))["ok"]
+    assert guard.violations == []
+
+
+@pytest.mark.parametrize(("target", "label"), [("reply", "alice"), ("head", "bob"), ("legacy", "alice")])
+def test_fake_refuses_an_edit_that_unmakes_or_relabels_a_head(target: str, label: str) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL)
+    alice = head(guard, "alice")
+    targets = {
+        "head": alice,
+        "reply": ours(guard, work("alice"), thread_ts=alice),
+        "legacy": str(guard.add("[alice] old", user="UBOT", bot_id=BOT_ID)["ts"]),
+    }
+    edit = {key: POST[key] for key in ("channel", "text", "parse", "blocks")}
+    edit.update(ts=targets[target], link_names=False, metadata=work(label))
+    headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": JSON}
+    with httpx.Client(transport=guard.transport) as client, pytest.raises(ConfinementViolation):
+        client.post(f"{API}chat.update", content=json.dumps(edit).encode(), headers=headers)
+    assert "must stay a head of the same label" in guard.violations[0]
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ({"ts": None}, "something other than a head"),
+        ({"ts": "1796745000.000001", "metadata": update("alice", "change", THREAD)}, "something other than a head"),
+        ({"metadata": {"event_type": "xcomms_work", "event_payload": {"v": 1, "label": "alice"}}}, "malformed"),
+        ({"blocks": json.loads(leaves({"type": "user", "user_id": "UALICE1"}))["blocks"]}, "mentions"),
+        ({"text": None}, "escaped string"),
+        ({"text": "a\u2028b"}, "escaped string"),
+        ({"metadata": work("alice", goal="x" * 141)}, "malformed"),
+        ({"metadata": work("alice", branch="bad..name")}, "malformed"),
+        ({"metadata": work("alice", pr=2**53)}, "malformed"),
+    ],
+)
+def test_fake_refuses_an_edit_that_is_not_a_whole_head(change: dict[str, Any], why: str) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    edit = {key: POST[key] for key in ("channel", "text", "parse", "blocks")}
+    edit.update(ts=head(guard, "alice", "needs_person"), link_names=False, metadata=work("alice"))
+    edit.update(change)
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.update", {key: value for key, value in edit.items() if value is not None})
+    assert why in guard.violations[0]
 
 
 def test_socket_guard_refuses_traffic_off_loopback() -> None:
@@ -281,6 +561,20 @@ def test_socket_guard_refuses_traffic_off_loopback() -> None:
             socket.getaddrinfo("slack.com", 443)
         with socket.socket() as sock, pytest.raises(ConfinementViolation):
             sock.connect(("192.0.2.1", 443))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            with pytest.raises(ConfinementViolation):
+                udp.sendto(b"x", ("192.0.2.1", 53))
+            with pytest.raises(ConfinementViolation):
+                udp.sendmsg([b"x"], [], 0, ("192.0.2.1", 53))
+        for lookup in (socket.gethostbyname, socket.gethostbyname_ex):
+            with pytest.raises(ConfinementViolation):
+                lookup("slack.com")
+        with pytest.raises(ConfinementViolation):
+            socket.gethostbyaddr("192.0.2.1")
+        with pytest.raises(ConfinementViolation):
+            socket.getnameinfo(("192.0.2.1", 443), 0)
         with socket.create_connection(listener.getsockname()):
             pass
-    assert len(guard.violations) == 2
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.sendto(b"x", ("127.0.0.1", listener.getsockname()[1]))
+    assert len(guard.violations) == 8
