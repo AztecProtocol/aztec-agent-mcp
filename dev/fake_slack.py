@@ -24,6 +24,7 @@ https://docs.slack.dev/reference/methods/chat.postMessage/
 https://docs.slack.dev/reference/methods/chat.update/
 https://docs.slack.dev/reference/scopes/chat.write.customize/
 https://docs.slack.dev/reference/events/message/bot_message/
+https://docs.slack.dev/reference/events/message/thread_broadcast/
 https://docs.slack.dev/legacy/legacy-authentication/legacy-oauth-scopes/ (the `x-oauth-scopes` header)
 https://docs.slack.dev/messaging/message-metadata/
 https://docs.slack.dev/reference/block-kit/blocks/rich-text-block/
@@ -44,6 +45,11 @@ them at all from a token without the scope, and requires them on every post from
 Observed on Slack: a post's `text` comes back with emoji characters as shortcodes (U+1F501, U+270B and U+1F449 as
 `:repeat:`, `:hand:` and `:point_right:`). The fake rewrites only those three, so any other emoji a caller writes reads
 back from Slack as a shortcode but from the fake as the character.
+
+Also not checked against real Slack: a thread reply also sent to the channel (`thread_broadcast`) is listed by history
+as well as by its thread. A file share or /me message is stored as planted, and the server reads both as Slack's own
+posts: an upload through the API and chat.meMessage are reported to carry a human-looking `user` and no bot or app
+field, so neither can yet be told from a person's.
 """
 
 import base64
@@ -91,6 +97,8 @@ MARKERS = {"change": "repeat", "hand": "hand", "pointer": "point_right"}
 # Every emoji element the composer builds; `_check_byline` holds the markers to their one place.
 ALL_EMOJI = EMOJI | frozenset(MARKERS.values())
 BREAK = {"type": "text", "text": "\n"}
+# A thread reply also sent to the channel: history lists it as well as its thread.
+BROADCAST = "thread_broadcast"
 # Slack hands a post's `text` back with emoji characters as shortcodes; these are the ones observed.
 SHORTCODES = {"\U0001f501": ":repeat:", "\u270b": ":hand:", "\U0001f449": ":point_right:"}
 # A head's field labels in order, each shown exactly when its metadata holds the field: besides a post's own label
@@ -725,7 +733,9 @@ class FakeSlack:
         }
 
     def _history(self, params: dict[str, Any]) -> dict[str, Any]:
-        top = [m for m in self.messages.values() if m.get("thread_ts", m["ts"]) == m["ts"]]
+        top = [
+            m for m in self.messages.values() if m.get("thread_ts", m["ts"]) == m["ts"] or m.get("subtype") == BROADCAST
+        ]
         return self._page(sorted(self._after(top, params), key=_ts, reverse=True), params, 100)
 
     def _replies(self, params: dict[str, Any]) -> dict[str, Any]:
