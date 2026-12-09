@@ -6,7 +6,7 @@ set -euo pipefail
 config="$(cd "$(dirname "$0")/.." && pwd)/.gitleaks.toml"
 
 usage() {
-  echo "usage: $0 <base>..<head> | --all" >&2
+  printf '%s\n' "usage: $0 <base>..<head> | --all" >&2
   exit 2
 }
 
@@ -18,7 +18,7 @@ else
   ends=()
   for end in "${1%%..*}" "${1#*..}"; do
     sha=$(git rev-parse --quiet --verify "$end^{commit}") || {
-      echo "not a commit: '$end'" >&2
+      printf '%s\n' "not a commit: '$end'" >&2
       exit 1
     }
     ends+=("$sha")
@@ -27,7 +27,7 @@ else
 fi
 # gitleaks reports success after scanning zero commits, so an empty scope must fail here.
 [ -n "$(git rev-list -n 1 "$scope" 2>/dev/null)" ] || {
-  echo "no commits in $1" >&2
+  printf '%s\n' "no commits in $1" >&2
   exit 1
 }
 command -v gitleaks >/dev/null || {
@@ -42,7 +42,7 @@ flags=(--no-banner --redact --ignore-gitleaks-allow --config "$config")
 if ! gitleaks git "${flags[@]}" --log-opts="--diff-merges=first-parent $scope" . ||
   ! git log --format=%B "$scope" | gitleaks stdin "${flags[@]}"; then
   quoted=$(printf '%q ' "${flags[@]}")
-  echo "To see the findings, run locally: gitleaks git --verbose ${quoted}--log-opts='--diff-merges=first-parent $scope' ." >&2
-  echo "and for commit messages: git log --format=%B $scope | gitleaks stdin --verbose ${quoted% }" >&2
+  printf '%s\n' "To see the findings, run locally: gitleaks git --verbose ${quoted}--log-opts='--diff-merges=first-parent $scope' ." >&2
+  printf '%s\n' "and for commit messages: git log --format=%B $scope | gitleaks stdin --verbose ${quoted% }" >&2
   exit 1
 fi
