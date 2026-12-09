@@ -84,9 +84,11 @@ WORDS = {"title": 60, "goal": 140, "reason": 200, "part_of": 80, "branch": 200}
 STATUS = frozenset({"working", "pr_open", "needs_person", "merged", "cancelled"})
 KINDS = frozenset({"note", "notice", "answer", "change", "hand", "pointer"})
 EMOJI = frozenset({"arrow_forward", "twisted_rightwards_arrows", "raised_hand", "white_check_mark", "x"})
-EMOJI |= {"repeat", "hand", "point_right"}
-# The only thing before a post's label: the emoji marker of a reply the server writes for a caller, by its kind.
+# The only thing before a post's label: the emoji marker of a reply the server writes for a caller, by its kind, and
+# nowhere else in any post.
 MARKERS = {"change": "repeat", "hand": "hand", "pointer": "point_right"}
+# Every emoji element the composer builds; `_check_byline` holds the markers to their one place.
+ALL_EMOJI = EMOJI | frozenset(MARKERS.values())
 BREAK = {"type": "text", "text": "\n"}
 # Slack hands a post's `text` back with emoji characters as shortcodes; these are the ones observed.
 SHORTCODES = {"\U0001f501": ":repeat:", "\u270b": ":hand:", "\U0001f449": ":point_right:"}
@@ -482,8 +484,9 @@ class FakeSlack:
         self._check_byline(method, params["blocks"][0]["elements"], event, payload)
 
     def _check_byline(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
-        """A post starts with its own label in bold, after its kind's marker if it has one, and styles nothing else but
-        a head's field labels, exactly those its metadata holds, each starting its line before a plain value."""
+        """A post starts with its own label in bold, after its kind's marker if it has one, carries no other marker, and
+        styles nothing else but a head's field labels, exactly those its metadata holds, each starting its line before
+        a plain value."""
         marker = MARKERS.get(payload.get("kind", "")) if event == "xcomms_update" else None
         label = {"type": "text", "text": f"[{payload['label']}]", "style": {"bold": True}}
         start = [{"type": "emoji", "name": marker}, {"type": "text", "text": " "}, label] if marker else [label]
@@ -498,6 +501,9 @@ class FakeSlack:
         elsewhere = any("style" in leaf for section in sections[1:] for leaf in section["elements"])
         if first[: len(start)] != start or not apart or not fields or elsewhere:
             self.violation(f"{method} does not start with {start!r} alone in bold and set apart: {sections!r}")
+        leaves = [leaf for section in sections for leaf in section["elements"]]
+        if sum(leaf["type"] == "emoji" and leaf["name"] in MARKERS.values() for leaf in leaves) != bool(marker):
+            self.violation(f"{method} carries a marker other than the one starting a reply of its kind: {sections!r}")
 
     def _check_blocks(self, method: str, blocks: Any) -> tuple[list[str], list[str]]:
         """The users mentioned and the URLs linked; anything the composer never builds is a violation."""
@@ -527,7 +533,7 @@ class FakeSlack:
                         continue
                 elif quote:
                     pass
-                elif kind == "emoji" and keys == {"type", "name"} and str(leaf["name"]) in EMOJI:
+                elif kind == "emoji" and keys == {"type", "name"} and str(leaf["name"]) in ALL_EMOJI:
                     continue
                 elif kind == "user" and keys == {"type", "user_id"} and isinstance(leaf["user_id"], str):
                     users.append(leaf["user_id"])

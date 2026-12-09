@@ -753,6 +753,24 @@ def test_fake_refuses_a_reply_marked_for_another_kind_or_not_at_all() -> None:
     assert len(guard.violations) == 3 and all("alone in bold" in why for why in guard.violations)
 
 
+@pytest.mark.parametrize(("event", "marker"), [("caller", "hand"), ("reply", "repeat"), ("head", "point_right")])
+def test_fake_refuses_a_marker_anywhere_but_first_on_a_reply_of_its_kind(event: str, marker: str) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    working = head(guard, "alice")
+    content = {
+        "caller": named(POST),
+        "reply": reply("alice", "change", working, thread_ts=working),
+        "head": named({**POST, "metadata": work("alice"), "blocks": post([*byline("alice"), SAID, *HEAD_FIELDS])}),
+    }[event]
+    if event == "head":
+        content["text"] = "[alice] hi\nGoal: a goal\nReason: why"
+    content["blocks"][0]["elements"][0]["elements"].append({"type": "emoji", "name": marker})
+    content["text"] += f":{marker}:"
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", content)
+    assert len(guard.violations) == 1 and "carries a marker" in guard.violations[0]
+
+
 def test_fake_admits_a_hand_about_a_head_without_an_owner_that_mentions_the_callers_owner_alone() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     raised, other = head(guard, "alice", "needs_person"), head(guard, "carol")
