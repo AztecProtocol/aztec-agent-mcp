@@ -7,8 +7,7 @@ from pydantic import Field
 from aztec_agent_mcp.context import ToolContext, caller
 from aztec_agent_mcp.heads import scan_heads
 from aztec_agent_mcp.limits import LIMITS
-from aztec_agent_mcp.tools.read_messages import author
-from aztec_agent_mcp.trust import provenance
+from aztec_agent_mcp.trust import author, provenance
 
 Days = Annotated[int, Field(ge=1, le=LIMITS["list_days_max"])]
 

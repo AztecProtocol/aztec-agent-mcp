@@ -6,7 +6,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 
 from aztec_agent_mcp import links
-from aztec_agent_mcp.compose import Inline, Line, Link, Quote, line, render
+from aztec_agent_mcp.compose import Inline, Link, line, render, said
 from aztec_agent_mcp.context import ToolContext, caller
 from aztec_agent_mcp.fields import Number, Sha, Ts, UpdateText
 from aztec_agent_mcp.heads import load_head
@@ -99,10 +99,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         if not head.open:
             raise ToolError(f"not_open: this head is {head.work.status}; post under an open one. Nothing posted.")
         linked = [await link(ref) for ref in refs or []]
-        # A body of several lines is quoted, so none of its lines can pass for a line the server wrote.
-        body: list[Line | Quote] = [line(f"[{label}] {text}")]
-        if "\n" in text:
-            body = [line(f"[{label}]"), Quote(text)]
+        body = said(label, text)
         if linked:
             parts: list[Inline | str] = ["Refs: "]
             for n, ref_link in enumerate(linked):

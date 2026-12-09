@@ -65,6 +65,15 @@ async def test_the_read_cap_ends_the_scan_and_says_so(server: Server, fake: Fake
     assert pages[0]["oldest"] == f"{fake.now() - 14 * DAY:.6f}"
 
 
+async def test_more_without_a_cursor_is_a_truncated_list(server: Server, fake: FakeSlack) -> None:
+    head(fake, "alice")
+    for n in range(250):
+        fake.add(f"chatter {n}")
+    fake.fail_next("conversations.history", cursorless=True)
+    assert await server.call("bob", "list_work") == {"heads": [], "truncated": True}
+    assert len(fake.calls) == 1
+
+
 async def test_a_failed_page_is_an_error_not_a_shorter_list(server: Server, fake: FakeSlack) -> None:
     head(fake, "alice")
     for n in range(250):

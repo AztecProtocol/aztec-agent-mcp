@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from aztec_agent_mcp.compose import QUOTED
 from dev.fake_slack import BOT_ID, BOT_USER, REPO, WORKSPACE, FakeSlack
 from tests.conftest import CHANNEL, THREAD, Server
 from tests.support import HOSTILE, REACH, head, literal, ours, update, work
@@ -40,7 +41,7 @@ async def test_text_stays_literal_and_refs_become_the_links_the_server_builds(se
     refs_line = f"Refs: PR #201 · post {reply} · post {THREAD}"
     assert fake.calls[-1].params == {
         "channel": CHANNEL,
-        "text": f"[alice]\n{literal(body)}\n{refs_line}",
+        "text": "\n".join(["[alice]", *(QUOTED + part for part in literal(body).split("\n")), refs_line]),
         "thread_ts": theirs,
         "mrkdwn": False,
         "parse": "none",
