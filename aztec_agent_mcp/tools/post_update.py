@@ -6,7 +6,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 
 from aztec_agent_mcp import links
-from aztec_agent_mcp.compose import Inline, Link, line, render, said
+from aztec_agent_mcp.compose import Inline, Link, Text, line, render, said
 from aztec_agent_mcp.context import ToolContext, caller
 from aztec_agent_mcp.fields import Number, Sha, Ts, UpdateText
 from aztec_agent_mcp.heads import load_head
@@ -107,7 +107,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         linked = [await link(ref) for ref in refs or []]
         body = said(label, text)
         if linked:
-            parts: list[Inline | str] = ["Refs: "]
+            parts: list[Inline | str] = [Text("Refs:", bold=True), " "]
             for n, ref_link in enumerate(linked):
                 parts += [*([" · "] if n else []), ref_link]
             body.append(line(*parts))
