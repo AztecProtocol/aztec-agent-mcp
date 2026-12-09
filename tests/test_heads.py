@@ -68,16 +68,16 @@ async def test_a_heads_field_labels_are_bold_and_its_values_and_fallback_stay_pl
     assert text == "\n".join(
         [
             "[alice] Guide",
+            "PR: #201",
             "Status: :twisted_rightwards_arrows: · PR open",
             f"Goal: {shown}",
             f"Reason: {shown}",
             f"Part of: {shown}",
-            "PR: #201",
         ]
     )
     leaves = blocks[0]["elements"][0]["elements"]
     styled = [leaf["text"] for leaf in leaves if "style" in leaf]
-    assert styled == ["[alice]", "Guide", "Status:", "Goal:", "Reason:", "Part of:", "PR:"]
+    assert styled == ["[alice]", "Guide", "PR:", "Status:", "Goal:", "Reason:", "Part of:"]
     for name in ("Goal:", "Reason:", "Part of:"):
         n = leaves.index({"type": "text", "text": name, "style": {"bold": True}})
         assert leaves[n - 1 : n + 2] == [
@@ -98,7 +98,7 @@ async def test_a_heads_title_is_one_bold_element_whatever_it_says(context: ToolC
         {"type": "text", "text": title, "style": {"bold": True}},
         {"type": "text", "text": "\n"},
     ]
-    assert text.splitlines()[:2] == [f"[alice] {escape(title)}", "Status: :arrow_forward: · Working"]
+    assert text.splitlines()[:3] == [f"[alice] {escape(title)}", "PR: none yet", "Status: :arrow_forward: · Working"]
 
 
 async def test_a_rendered_head_passes_the_fake_and_reads_back_whole(
@@ -108,7 +108,7 @@ async def test_a_rendered_head_passes_the_fake_and_reads_back_whole(
     blocks, text = render(render_head(work_, context.config.repo))
     posted = await context.slack.post(text=text, blocks=blocks, metadata=work_.metadata())
     assert GOAL in texts(fake.calls[-1])
-    assert text.splitlines()[:2] == ["[alice] Guide", "Status: :twisted_rightwards_arrows: · PR open"]
+    assert text.splitlines()[:3] == ["[alice] Guide", "PR: #201", "Status: :twisted_rightwards_arrows: · PR open"]
     assert provenance(fake.messages[posted["ts"]], context.identity).payload == work_
     read = (await server.call("bob", "read_messages"))["messages"][0]
     assert read["work"]["goal"] == GOAL

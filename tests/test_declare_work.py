@@ -59,6 +59,7 @@ async def check_one_head(server: Server, fake: FakeSlack, first: dict[str, Any],
     }
     assert posted["text"].splitlines() == [
         "Contributor guide",
+        "PR: none yet",
         "Status: :arrow_forward: · Working",
         "Goal: Make every README match the tree",
         "Reason: Stale ones mislead",

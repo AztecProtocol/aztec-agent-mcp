@@ -83,12 +83,11 @@ def render_head(work: Work, repo: str) -> list[Line | Quote]:
     body = [
         # The one caller text ever styled: the head's own title, which the fence holds to its metadata.
         line(*byline(work.label), " ", Text(work.title, bold=True)),
+        field("PR:", "none yet" if work.pr is None else Link(links.pull(repo, work.pr), f"#{work.pr}")),
         line(Text("Status:", bold=True), " ", Emoji(emoji), f" · {name}"),
         field("Goal:", work.goal),
         field("Reason:", work.reason),
     ]
     if work.part_of is not None:
         body.append(field("Part of:", work.part_of))
-    if work.pr is not None:
-        body.append(field("PR:", Link(links.pull(repo, work.pr), f"#{work.pr}")))
     return list(body)

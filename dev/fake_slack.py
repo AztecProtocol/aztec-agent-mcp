@@ -3,10 +3,10 @@
 The server exists so agents reach one channel and nothing else in the workspace. The fake enforces that on every
 request: `POLICY` lists the only methods, verbs and parameters allowed, and `channel` is the only channel. Every
 write is checked in full: one `rich_text` block of the four element types the server builds, printable text as
-written, starting with the post's own label after its kind's marker on a reply, bold there, on a head's title and
-field labels and on the line naming a change's or hand's quoted note, links only to this channel or the configured
-repository, and metadata of this app's three event types in exactly their shapes, and a fallback `text` that says
-what the blocks say, entity-escaped. Work is posted only at the
+written; a head exactly as the fake builds it from its metadata alone; any other post starting with its own label
+after its kind's marker on a reply, bold there and on the line naming a change's or hand's quoted note; links only
+to this channel or the configured repository; metadata of this app's three event types in exactly their shapes; and
+a fallback `text` that says what the blocks say, entity-escaped. Work is posted only at the
 top level and an update only in the thread of a head: a change or hand under its own label's head, a pointer
 under the other head of a hand its label raised, linking to that hand. `user` elements appear only in a hand
 raised in the thread of its label's head waiting for a person, about at most one head of another label, once per
@@ -93,6 +93,14 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 # The longest each text field of work may be.
 WORDS = {"title": 60, "goal": 140, "reason": 200, "part_of": 80, "branch": 200}
 STATUS = frozenset({"working", "pr_open", "needs_person", "merged", "cancelled"})
+# How a head shows each status: kept apart from the composer's table, so each checks the other.
+SHOWN = {
+    "working": ("arrow_forward", "Working"),
+    "pr_open": ("twisted_rightwards_arrows", "PR open"),
+    "needs_person": ("raised_hand", "Needs a person"),
+    "merged": ("white_check_mark", "Merged"),
+    "cancelled": ("x", "Cancelled"),
+}
 KINDS = frozenset({"note", "notice", "answer", "change", "hand", "pointer"})
 EMOJI = frozenset({"arrow_forward", "twisted_rightwards_arrows", "raised_hand", "white_check_mark", "x"})
 # The only thing before a post's label: the emoji marker of a reply the server writes for a caller, by its kind, and
@@ -105,9 +113,6 @@ BREAK = {"type": "text", "text": "\n"}
 BROADCAST = "thread_broadcast"
 # Slack hands a post's `text` back with emoji characters as shortcodes; these are the ones observed.
 SHORTCODES = {"\U0001f501": ":repeat:", "\u270b": ":hand:", "\U0001f449": ":point_right:"}
-# A head's field labels in order, each shown exactly when its metadata holds the field: besides a post's own label, a
-# head's title and a reply's lead, the only bold text the server writes.
-FIELDS = {"Status:": "status", "Goal:": "goal", "Reason:": "reason", "Part of:": "part_of", "PR:": "pr"}
 # What may name the quoted note of a change or a hand, on its own line right before the quote.
 LEADS = {"change": "Note:", "hand": "Question:"}
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
@@ -166,6 +171,14 @@ POLICY: dict[str, Rule] = {
     ),
 }
 UNESCAPED = re.compile(r"[<>]|&(?!(?:amp|lt|gt);)")
+
+
+def _bold(text: str) -> dict[str, Any]:
+    return {"type": "text", "text": text, "style": {"bold": True}}
+
+
+def _plain(text: str) -> dict[str, Any]:
+    return {"type": "text", "text": text}
 
 
 def _spaced(leaves: list[Any], n: int) -> bool:
@@ -297,6 +310,7 @@ class FakeSlack:
         self.channel = channel
         self.policy = policy
         self.scopes = scopes
+        self.repo = repo
         # Label to member id, as the host's owner files say: the only people a raised hand may mention.
         self.owners = dict(owners or {})
         self.messages: dict[str, dict[str, Any]] = {}
@@ -498,34 +512,45 @@ class FakeSlack:
         if method == "chat.update":
             self._check_edit(params)
         self._check_fallback(method, params["blocks"][0]["elements"], params["text"])
-        self._check_byline(method, params["blocks"][0]["elements"], event, payload)
+        if event == "xcomms_work":
+            if params["blocks"][0]["elements"] != [{"type": "rich_text_section", "elements": self._drawn(payload)}]:
+                self.violation(f"{method} does not show a head exactly as its metadata says: {params['blocks']!r}")
+        else:
+            self._check_byline(method, params["blocks"][0]["elements"], event, payload)
+
+    def _drawn(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        """A head as its metadata alone says it reads, row by row, from the fake's own tables: its label and its title
+        in bold, the one caller text ever styled, then its PR, status, goal, reason and part of, each after its bold
+        label."""
+        pr, emoji, name = payload.get("pr"), *SHOWN[payload["status"]]
+        link = {"type": "link", "url": f"https://github.com/{self.repo}/pull/{pr}", "text": f"#{pr}"}
+        rows = [
+            [_bold(f"[{payload['label']}]"), _plain(" "), _bold(payload["title"])],
+            [_bold("PR:"), *([_plain(" none yet")] if pr is None else [_plain(" "), link])],
+            [_bold("Status:"), _plain(" "), {"type": "emoji", "name": emoji}, _plain(f" · {name}")],
+            [_bold("Goal:"), _plain(f" {payload['goal']}")],
+            [_bold("Reason:"), _plain(f" {payload['reason']}")],
+        ]
+        if payload.get("part_of") is not None:
+            rows.append([_bold("Part of:"), _plain(f" {payload['part_of']}")])
+        return [leaf for n, row in enumerate(rows) for leaf in [*([BREAK] if n else []), *row]]
 
     def _check_byline(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
-        """A post starts with its own label in bold, after its kind's marker if it has one, carries no other marker, and
-        styles nothing else but a head's title, exactly its metadata's and alone on the rest of the first line, a
-        head's field labels, exactly those its metadata holds, each starting its line before a plain value, and its
-        kind's lead, once, alone on the last line before the quote it names."""
+        """A post other than a head starts with its own label in bold, after its kind's marker if it has one, carries no
+        other marker, and styles nothing else but its kind's lead, once, alone on the last line before the quote it
+        names."""
         marker = MARKERS.get(payload.get("kind", "")) if event == "xcomms_update" else None
         label = {"type": "text", "text": f"[{payload['label']}]", "style": {"bold": True}}
         start = [{"type": "emoji", "name": marker}, {"type": "text", "text": " "}, label] if marker else [label]
         first = sections[0]["elements"] if sections[0]["type"] == "rich_text_section" else []
         apart = len(first) > len(start) and (first[len(start)] == BREAK or _spaced(first, len(start)))
         styled = [n for n, leaf in enumerate(first) if "style" in leaf][1:]
-        head = event == "xcomms_work"  # caller text styled in one place: a head's title, exactly its metadata's
-        title = [{"type": "text", "text": " "}, {"type": "text", "text": payload.get("title"), "style": {"bold": True}}]
-        titled = not head or first[1:4] == [*title, BREAK]
-        styled = styled[1:] if head else styled
         quoted = len(sections) > 1 and sections[1]["type"] == "rich_text_quote"
         lead = LEADS.get(payload.get("kind", "")) if event == "xcomms_update" and quoted else None
         if lead and first[-3:] == [BREAK, {"type": "text", "text": lead, "style": {"bold": True}}, BREAK]:
             styled = styled[:-1]
-        held = [name for name, key in FIELDS.items() if event == "xcomms_work" and payload.get(key) is not None]
-        fields = [first[n] for n in styled] == [
-            {"type": "text", "text": name, "style": {"bold": True}} for name in held
-        ]
-        fields = fields and all(first[n - 1] == BREAK and _spaced(first, n + 1) for n in styled)
         elsewhere = any("style" in leaf for section in sections[1:] for leaf in section["elements"])
-        if first[: len(start)] != start or not apart or not titled or not fields or elsewhere:
+        if first[: len(start)] != start or not apart or styled or elsewhere:
             self.violation(f"{method} does not start with {start!r} alone in bold and set apart: {sections!r}")
         leaves = [leaf for section in sections for leaf in section["elements"]]
         if sum(leaf["type"] == "emoji" and leaf["name"] in MARKERS.values() for leaf in leaves) != bool(marker):
