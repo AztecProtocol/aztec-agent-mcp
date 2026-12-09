@@ -41,7 +41,7 @@ exclude = ["server.py", "agent_keys.py", "sync_keys.py", "verify.py"]
 select = ["E", "F", "W", "I", "UP", "B", "S", "SIM", "RUF", "ASYNC"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S101", "S105"]
+"tests/*" = ["S101", "S105", "S603"]
 # Fake Slack tokens, and a subprocess whose argv is fixed.
 "dev/*" = ["S105", "S603"]
 # Host copies: only the findings they carry today.
