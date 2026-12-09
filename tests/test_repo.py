@@ -50,7 +50,12 @@ def test_repository_copies_match_host_manifest() -> None:
 def test_strict_typing_exempts_only_pinned_python_files() -> None:
     mypy = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["mypy"]
     pinned = {Path(path).stem for path in HOST_FILES if path.endswith(".py")} | {"sync_keys"}
+    # A new global option must be added here on purpose: some (ignore_errors, exclude, follow_imports) weaken strict.
+    allowed = {"files", "python_version", "strict", "explicit_package_bases", "enable_error_code", "overrides"}
+    assert mypy.keys() <= allowed
     assert mypy["strict"] is True
+    assert mypy["files"] == ["."]
+    assert "ignore-without-code" in mypy["enable_error_code"]
     for override in mypy.get("overrides", []):
         assert override.keys() == {"module", "ignore_errors"}
         assert set(override["module"]) <= pinned
