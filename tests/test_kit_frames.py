@@ -27,6 +27,7 @@ LIST = (
     ' "$d/p.tgz"'
 )
 HOST_PATHS = {"/var/lib/aztec-agent-mcp-host": "var", "/opt/aztec-agent-mcp-host": "opt", "/run/": "run/"}
+PRODUCTION = "example-org/example-production"
 
 
 @pytest.fixture(scope="module")
@@ -56,6 +57,28 @@ def host(clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Simple
     return SimpleNamespace(commit=commit, kit=deployctl.build(commit)[2])
 
 
+def here() -> ModuleType:
+    """The kit's relctl as committed here, for what it renders."""
+    spec = importlib.util.spec_from_file_location("relctl_here", ROOT / "deploy" / "relctl.py")
+    assert spec is not None and spec.loader is not None
+    relctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(relctl)
+    return relctl
+
+
+def install(tmp: Path, kit: str) -> Path:
+    """Kit K's files where the frames look for them on scratch paths."""
+    installed = tmp / "opt" / "kits" / kit
+    installed.mkdir(parents=True)
+    for name in deployctl.KIT:
+        shutil.copyfile(ROOT / "deploy" / name, installed / name)
+    return installed / "relctl.py"
+
+
+def relctl_line(script: str) -> str:
+    return script.rstrip("\n").split("\n")[-1]
+
+
 def run(script: str, tmp: Path, last: str) -> subprocess.CompletedProcess[str]:
     """The frame on scratch paths, its root-only relctl line replaced by `last`; the payload line is left as is."""
     lines, payload = script.rstrip("\n").split("\n"), False
@@ -82,7 +105,7 @@ def accepted(relctl: Path, line: str, tmp: Path) -> list[tuple[Any, ...]]:
 
         return record
 
-    for name in ("setup", "deploy", "teardown", "expect"):
+    for name in ("setup", "deploy", "teardown", "restore_legacy", "expect"):
         setattr(module, name, stub(name))
     argv = shlex.split(line)
     assert argv[:2] == ["/usr/bin/python3", "-IB"]
@@ -97,10 +120,7 @@ def test_the_setup_frame_installs_the_real_kit_and_relctl_accepts_its_line(
 ) -> None:
     record_state(host, {"kit": None, "kit_commit": None, "commit": None})
     script, notes, _ = dry(capsys, "setup", "--env", "staging", "--commit", host.commit)
-    spec = importlib.util.spec_from_file_location("relctl_here", ROOT / "deploy" / "relctl.py")
-    assert spec is not None and spec.loader is not None
-    relctl = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(relctl)
+    relctl = here()
     for path, text in relctl.rendered(
         relctl.Env("staging"), REPO, Path("/opt/aztec-agent-mcp-host/kits", host.kit)
     ).items():
@@ -111,8 +131,7 @@ def test_the_setup_frame_installs_the_real_kit_and_relctl_accepts_its_line(
     expected = {name: (ROOT / "deploy" / name).read_bytes() for name in deployctl.KIT}
     assert {p.name: p.read_bytes() for p in installed.iterdir()} == {**expected, "COMMIT": f"{host.commit}\n".encode()}
     assert list((tmp_path / "var" / "incoming").iterdir()) == []  # the frame's trap removed its run dir
-    line = script.rstrip("\n").split("\n")[-1]
-    assert accepted(installed / "relctl.py", line, tmp_path) == [
+    assert accepted(installed / "relctl.py", relctl_line(script), tmp_path) == [
         ("expect", "staging", "none", None),
         ("setup", "staging", REPO),
     ]
@@ -129,21 +148,67 @@ def test_the_deploy_frame_delivers_the_release_and_relctl_accepts_deploy_and_tea
         [f'RESULT {{"result":"refused","reason":"kit {host.kit} is not installed: run setup first"}}'],
     )
     assert list((tmp_path / "var" / "incoming").iterdir()) == []  # and its trap removed the run dir
-    installed = tmp_path / "opt" / "kits" / host.kit
-    installed.mkdir(parents=True)
-    for name in deployctl.KIT:
-        shutil.copyfile(ROOT / "deploy" / name, installed / name)
+    kit = install(tmp_path, host.kit)
     ran = run(script, tmp_path, LIST)  # deploy's payload is exactly the package and its requirements, never the kit
     package = git(deployctl.ROOT, "ls-files", "aztec_agent_mcp").split()
     assert (ran.returncode, ran.stdout.split()) == (0, sorted([*package, "requirements.host.txt"])), ran.stderr
-    kit = ROOT / "deploy" / "relctl.py"
-    assert accepted(kit, script.rstrip("\n").split("\n")[-1], tmp_path) == [
+    assert accepted(kit, relctl_line(script), tmp_path) == [
         ("expect", "staging", host.kit, "none"),
         ("deploy", "staging", host.commit, Path("$d/p.tgz")),
     ]
     record_state(host, {"kit": host.kit, "kit_commit": host.commit, "commit": host.commit})
     script, _, _ = dry(capsys, "teardown", "--env", "staging")
-    assert accepted(kit, script.rstrip("\n").split("\n")[-1], tmp_path) == [
+    assert accepted(kit, relctl_line(script), tmp_path) == [
         ("expect", "staging", host.kit, host.commit),  # bound to the commit status recorded
         ("teardown", "staging"),
+    ]
+
+
+def test_production_setup_installs_the_real_kit_and_lists_what_it_renders_and_the_first_split_writes(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    write_local(deployctl.ROOT, production=PRODUCTION)
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None, "caddyfile": "legacy"}, env="production")
+    script, notes, _ = dry(capsys, "setup", "--env", "production", "--commit", host.commit)
+    relctl = here()
+    env = relctl.Env("production")
+    files = relctl.rendered(env, PRODUCTION, Path("/opt/aztec-agent-mcp-host/kits", host.kit))
+    files["production's fragment, from the split"] = relctl.fragment(env, False)
+    for path, text in files.items():
+        assert f"== {path} sha256 {hashlib.sha256(text.encode()).hexdigest()}\n{text}" in notes
+    ran = run(script, tmp_path, LIST)
+    assert (ran.returncode, ran.stdout.split()) == (0, sorted(deployctl.KIT)), ran.stderr
+    installed = tmp_path / "opt" / "kits" / host.kit
+    assert (installed / "COMMIT").read_text() == f"{host.commit}\n"
+    assert accepted(installed / "relctl.py", relctl_line(script), tmp_path) == [
+        ("expect", "production", "none", None),
+        ("setup", "production", PRODUCTION),
+    ]
+
+
+def test_the_adoption_and_restore_legacy_frames_reach_relctl_and_show_the_kits_own_fragment_change(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    relctl, adopting = here(), {"kit": host.kit, "kit_commit": host.commit, "commit": None, "fragment": "tcp"}
+    tcp = f"        reverse_proxy {relctl.LEGACY_UPSTREAM}\n"
+    unix = f"        reverse_proxy unix/{relctl.Env('production').sock} {{\n"
+    record_state(host, adopting, env="production")
+    script, notes, _ = dry(capsys, "deploy", "--env", "production", "--commit", host.commit)
+    assert f"\n-{tcp}" in notes and f"\n+{unix}" in notes
+    kit = install(tmp_path, host.kit)
+    ran = run(script, tmp_path, LIST)
+    package = git(deployctl.ROOT, "ls-files", "aztec_agent_mcp").split()
+    assert (ran.returncode, ran.stdout.split()) == (0, sorted([*package, "requirements.host.txt"])), ran.stderr
+    assert accepted(kit, relctl_line(script), tmp_path) == [
+        ("expect", "production", host.kit, "none"),
+        ("deploy", "production", host.commit, Path("$d/p.tgz")),
+    ]
+    record_state(host, {**adopting, "commit": host.commit, "fragment": "unix"}, env="production")
+    script, notes, _ = dry(capsys, "restore-legacy", "--env", "production")
+    assert f"\n-{unix}" in notes and f"\n+{tcp}" in notes
+    ran = run(script, tmp_path, "echo reached")  # the lock and the kit check pass, with no payload to deliver
+    assert (ran.returncode, ran.stdout) == (0, "reached\n"), ran.stderr
+    assert accepted(kit, relctl_line(script), tmp_path) == [
+        ("expect", "production", host.kit, host.commit),
+        ("restore_legacy", "production"),
     ]

@@ -127,6 +127,23 @@ def test_a_fresh_host_settles_owners_before_keys_and_mirrors_ownerless_labels(
     assert capsys.readouterr().err == ""
 
 
+def test_a_label_s_first_owner_never_inherits_a_digest_issued_before_it(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (host.keys / "agent-b").write_text(digest("earlier"))
+    write = sync_keys.write
+
+    def full(path: Path, text: str) -> None:
+        if path.parent == host.keys:
+            raise OSError(28, "No space left on device")
+        write(path, text)
+
+    monkeypatch.setattr(sync_keys, "write", full)
+    with pytest.raises(OSError):
+        host.refresh(StubSSM(keys=[{"agent-b": key("agent-b")}], owners=[{"agent-b": owner("Owner", "UOWNER")}]))
+    assert host.files() == {"owners/agent-b.json": owner_file("Owner", "UOWNER")}
+
+
 def test_a_label_never_changes_hands(host: Host, capsys: pytest.CaptureFixture[str]) -> None:
     (host.keys / "alpha").write_text(digest("alpha"))
     kept = {"alpha.json": owner_file("Alpha", "UALPHA"), "retired.json": owner_file("Retired", "URETIRED")}

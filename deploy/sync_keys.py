@@ -54,6 +54,7 @@ def refresh(ssm: Any, prefix: str, keys_dir: Path, owners_dir: Path) -> int:
         return 1
     # Owners settle before keys, and their files are never deleted: a retired label's file records whom it belonged to.
     accepted: set[str] = set()
+    fresh = {label: hashlib.sha256(v.partition(".")[2].encode()).hexdigest() + "\n" for label, v in keys.items()}
     for label, value in owners.items():
         record = owner(value)
         if record is None or not LABEL.fullmatch(label):
@@ -64,6 +65,9 @@ def refresh(ssm: Any, prefix: str, keys_dir: Path, owners_dir: Path) -> int:
         if (held := owner(current)) and held["user_id"] != record["user_id"]:
             print(f"sync_keys: refused to reassign owner of {label}; the old owner file is kept", file=sys.stderr)
             continue
+        old = keys_dir / label
+        if held is None and old.is_file() and old.read_text() != fresh.get(label):
+            old.unlink()  # issued before this owner: never theirs, even if its replacement fails to land
         if current != text.encode():
             write(path, text)
         accepted.add(label)

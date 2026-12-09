@@ -28,7 +28,9 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 REPO = "example-org/example-repo"
 A, B = "a" * 40, "b" * 40
-STAGING = "aztec-agent-mcp-staging"
+STAGING, PRODUCTION = "aztec-agent-mcp-staging", "aztec-agent-mcp-production"
+LEGACY_UNITS = ("aztec-agent-mcp.service", "aztec-agent-mcp-keys.service", "aztec-agent-mcp-keys.timer")
+MUTATING = ("start", "restart", "stop", "enable", "disable", "daemon-reload")
 
 
 def load() -> ModuleType:
@@ -52,11 +54,60 @@ class Host:
         self.running: dict[str, str | None] = {}
         self.active: set[str] = set()
         self.printed = ""
+        self.memory = 2048
+        self.production = relctl.Env("production", root)
+        self.enabled: set[str] = set()
+        self.loaded: str | None = None  # production's upstream as Caddy last loaded it
+        self.legacy_host, self.at, self.kill = False, 0, 0
+        self.token = "xoxb-fixture"  # Parameter Store's value
         (root / "run").mkdir(parents=True)
         self.staging.caddy.mkdir(parents=True)
         (self.staging.caddy / "Caddyfile").write_text(relctl.LEGACY_CADDYFILE)
         self.staging.cfg.mkdir(parents=True)
         (self.staging.cfg / "slack-bot-token").write_text("xoxb-fixture")
+
+    def get_parameter(self, **_: Any) -> dict[str, Any]:
+        if "ssm" in self.fail:
+            raise TimeoutError
+        return {"Parameter": {"Value": self.token}}
+
+    def seed_legacy(self) -> None:
+        """Production as it runs before releases: the legacy service on its port, its key mirror on a timer."""
+        self.legacy_host, self.loaded = True, "tcp"
+        self.production.units.mkdir(parents=True, exist_ok=True)
+        for name in LEGACY_UNITS:
+            (self.production.units / name).write_text("# legacy\n")
+        self.enabled |= {LEGACY_UNITS[0], LEGACY_UNITS[2]}
+        self.active |= {LEGACY_UNITS[0], LEGACY_UNITS[2]}
+        (self.production.cfg / "keys").mkdir(parents=True)
+        (self.production.cfg / "keys/agent-a").write_text("a" * 64 + "\n")
+        (self.production.cfg / "slack-bot-token").write_text("xoxb-fixture")
+
+    def route(self) -> str | None:
+        """Production's upstream as Caddy would load it from disk now."""
+        main = (self.staging.caddy / "Caddyfile").read_text()
+        return "tcp" if main == relctl.LEGACY_CADDYFILE else relctl.upstream(self.production)
+
+    def served(self, after_reboot: bool = False) -> bool:
+        """Whether production answers: as Caddy runs now, or as the files on disk would start after a reboot."""
+        if not self.legacy_host:
+            return True
+        route, up = (self.route(), self.enabled) if after_reboot else (self.loaded, self.active | set(self.running))
+        if route == "tcp":
+            return LEGACY_UNITS[0] in up
+        release = self.production.target("current")
+        units = {f"{PRODUCTION}.service", f"{PRODUCTION}.socket"}
+        healthy = (
+            release is not None and not (self.production.rel / "releases" / release / "aztec_agent_mcp/BROKEN").exists()
+        )
+        running = units <= self.enabled if after_reboot else self.running.get(f"{PRODUCTION}.service") == release
+        return route == "unix" and healthy and running
+
+    def cut(self, path: Path | None = None) -> None:
+        if path is None or (self.root in path.parents and not path.name.startswith(".")):
+            self.at += 1
+            if self.at == self.kill:
+                raise Killed
 
     def act(self, *argv: str, lock: bool = True) -> dict[str, Any]:
         out = io.StringIO()
@@ -72,6 +123,8 @@ class Host:
 
     def sh(self, *argv: str, stdin: Any = None, check: bool = True) -> subprocess.CompletedProcess[str]:
         self.calls.append(argv)
+        if Path(argv[0]).name == "systemctl" and argv[1] in MUTATING:
+            self.cut()
         code, out = self.answer(argv, stdin)
         if check and code:
             raise relctl.Refused("failed", f"{argv[0]} exited {code}")
@@ -106,37 +159,65 @@ class Host:
     def systemctl(self, verb: str, units: list[str], now: bool) -> tuple[int, str]:
         if verb == "list-units":
             return 0, "amcp-build-staging-x.service loaded active running\n" if "build-unit" in self.fail else ""
+        odd = {  # what systemd can answer in passing: a transitional state, or nothing at all
+            ("is-active", LEGACY_UNITS[0], "legacy-activating"): "activating\n",
+            ("is-active", LEGACY_UNITS[2], "legacy-timer-deactivating"): "deactivating\n",
+            ("is-enabled", LEGACY_UNITS[2], "legacy-timer-empty"): "",
+        }
+        for (asked, unit, fault), answer in odd.items():
+            if (verb, units[:1]) == (asked, [unit]) and fault in self.fail:
+                return 0, answer
         if verb == "is-active":
             return 0, "active\n" if units[0] in self.active | set(self.running) else "inactive\n"
+        if verb == "is-enabled":
+            return 0, "enabled\n" if units[0] in self.enabled else "disabled\n"
         if verb == "disable" and not all((self.staging.units / unit).is_file() for unit in units):
             return 1, ""  # systemd fails the whole call, before `--now` stops anything, when one unit file is missing
         for unit in units:
             env = relctl.Env("staging" if unit.startswith(STAGING) else "production", self.root)
-            if unit.endswith("-keys.service") and verb == "start":
+            if unit == LEGACY_UNITS[2] and verb == "disable" and "legacy-disable" in self.fail:
+                return 1, ""
+            if unit == LEGACY_UNITS[1] and verb == "start":  # the earlier mirror republishes what it holds
+                (env.cfg / "keys/agent-a").write_text("a" * 64 + "\n")
+            elif unit.endswith("-keys.service") and verb == "start":
                 if "keys" in self.fail:
                     return 1, ""
                 (env.cfg / "keys").mkdir(parents=True, exist_ok=True)
                 (env.cfg / "keys/commission").write_text("digest\n")
-            elif (verb in ("stop", "disable") and now) or verb == "stop":
-                if "stuck" in self.fail:
-                    continue
-                self.running.pop(unit, None)
-                self.active.discard(unit)
+                if "digest" in self.fail:
+                    (env.cfg / "keys/agent-a").write_text("b" * 64 + "\n")
+            elif verb == "disable" or verb == "stop":
+                self.enabled -= {unit} if verb == "disable" else set()
+                stuck = "stuck" in self.fail or ("kit-stuck" in self.fail and unit == f"{PRODUCTION}-keys.timer")
+                if (now or verb == "stop") and not stuck:
+                    self.running.pop(unit, None)
+                    self.active.discard(unit)
+            elif unit == "caddy.service" and verb == "restart":
+                self.loaded = self.route()
             elif unit.endswith(".socket") and verb == "start":
                 if unit not in self.active and unit.replace(".socket", ".service") in self.running:
                     return 1, ""  # systemd refuses an Accept=no socket while its service runs
                 self.active.add(unit)
             elif unit.endswith(".service") and unit != "caddy.service" and verb in ("start", "restart"):
                 self.running[unit] = env.target("current")
-            elif verb == "enable" and now:
-                if "timer" in self.fail:
+            elif verb == "enable":
+                if "timer" in self.fail and now and unit != LEGACY_UNITS[2]:
                     return 1, ""
-                self.active.add(unit)
+                if "legacy-enable" in self.fail and unit == LEGACY_UNITS[0]:
+                    return 1, ""
+                if "timer-half" in self.fail and now and unit == f"{PRODUCTION}-keys.timer":
+                    self.enabled.add(unit)
+                    self.active.add(unit)
+                    return 1, ""  # started, then reported failed
+                self.enabled.add(unit)
+                if now and not (unit == LEGACY_UNITS[0] and "legacy-down" in self.fail):
+                    self.active.add(unit)
         return 0, ""
 
     def verify(self, env: Any, phase: str) -> None:
         release = self.running.get(f"{env.unit}.service")
         broken = release is None or release != env.target("current") or (phase == "public" and "public" in self.fail)
+        broken = broken or (env.name == "production" and phase == "public" and not self.served())
         broken = broken or (env.rel / "releases" / str(release) / "aztec_agent_mcp/BROKEN").exists()
         env.checks.append({"name": f"verify-{phase}", "ok": not broken, "ms": 0})
         if broken:
@@ -145,9 +226,30 @@ class Host:
     def probe(self, url: str, method: str, expect: int, seconds: int) -> None:
         if "probe" in self.fail and "staging" in url:
             raise relctl.Refused("failed", f"{url} answered 502, expected {expect}")
+        legacy = LEGACY_UNITS[0] in self.active
+        legacy = legacy and "legacy-probe" not in self.fail
+        if (url == relctl.PROBE[0] and not self.served()) or (relctl.LEGACY_UPSTREAM in url and not legacy):
+            raise relctl.Refused("failed", f"{url} answered nothing, expected {expect}")
+
+    def slack(self, env: Any) -> None:
+        if "slack" in self.fail:
+            raise relctl.Refused("refused", "slack: invalid_auth; nothing changed")
 
     def restarts(self) -> int:
         return self.calls.count(("systemctl", "restart", "caddy.service"))
+
+
+class Closed:
+    """A socket to Caddy's admin port, which never answers."""
+
+    def __enter__(self) -> "Closed":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def connect_ex(self, _: object) -> int:
+        return 111
 
 
 @pytest.fixture
@@ -159,7 +261,10 @@ def stand_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "root"
     host = Host(tmp_path / name)
     interpreter = tmp_path / "python3.12"
     interpreter.touch()
-    seams: dict[str, Any] = {"sh": host.sh, "verify": host.verify, "probe": host.probe, "admin_open": lambda: False}
+    seams: dict[str, Any] = {"sh": host.sh, "verify": host.verify, "probe": host.probe, "slack": host.slack}
+    seams |= {"socket": SimpleNamespace(socket=Closed), "available": lambda: host.memory}
+    ssm = SimpleNamespace(client=lambda *_, **__: SimpleNamespace(get_parameter=host.get_parameter))
+    seams |= {"importlib": SimpleNamespace(import_module=lambda _: ssm)}
     seams |= {"OWNER": (os.getuid(), os.getgid()), "INTERPRETER": os.path.realpath(interpreter)}
     for name, value in seams.items():
         monkeypatch.setattr(relctl, name, value)
@@ -183,11 +288,13 @@ def tgz(path: Path, members: list[Member]) -> Path:
     return path
 
 
-def ship(host: Host, commit: str, *extra: str, broken: bool = False, planted: tuple[Any, ...] = ()) -> dict[str, Any]:
+def ship(
+    host: Host, commit: str, *extra: str, broken: bool = False, planted: tuple[Any, ...] = (), env: str = "staging"
+) -> dict[str, Any]:
     names = ["aztec_agent_mcp/__init__.py", "requirements.host.txt", "outside.txt"]
     names += ["aztec_agent_mcp/BROKEN"] if broken else []
-    payload = tgz(host.root.parent / f"{commit[:8]}.tgz", [member(name) for name in names] + list(planted))
-    return host.act("deploy", "--commit", commit, "--payload", str(payload), *extra)
+    payload = tgz(host.root.parent / f"{host.root.name}-{commit[:8]}.tgz", [member(n) for n in names] + list(planted))
+    return host.act("deploy", "--env", env, "--commit", commit, "--payload", str(payload), *extra)
 
 
 def setup(host: Host, env: str = "staging") -> dict[str, Any]:
@@ -276,13 +383,290 @@ def test_a_failed_first_deploy_leaves_staging_stopped_and_empty(host: Host) -> N
     assert ship(host, B)["result"] == "deployed"
 
 
-def test_production_runs_only_status(host: Host) -> None:
-    for argv in (("setup", "--repo", REPO), ("deploy", "--commit", A), ("teardown",)):
-        result = host.act(argv[0], "--env", "production", *argv[1:])
-        assert (result["result"], result["code"]) == ("refused", 1)
-    assert host.calls == []
+def test_teardown_is_staging_s_and_restore_legacy_production_s(host: Host) -> None:
+    for argv in (("teardown", "--env", "production"), ("restore-legacy", "--env", "staging")):
+        assert (host.act(*argv)["result"], host.calls) == ("refused", [])
+    host.seed_legacy()
     status = host.act("status", "--env", "production", lock=False)
-    assert (status["result"], status["caddyfile"], status["kit"]) == ("ok", "legacy", None)
+    assert (status["caddyfile"], status["kit"], status["mode"], status["release_absent"]) == (
+        "legacy",
+        None,
+        "unknown",
+        True,
+    )
+    assert status["legacy"] == {
+        LEGACY_UNITS[0]: "active/enabled",
+        LEGACY_UNITS[1]: "inactive/disabled",
+        LEGACY_UNITS[2]: "active/enabled",
+    }
+    assert status["mem_available_mb"] == host.memory
+
+
+def test_production_adopts_releases_beside_legacy_and_can_return_to_it(host: Host) -> None:
+    host.seed_legacy()
+    assert setup(host, "production")["result"] == "ok"
+    assert {name: (host.production.units / name).read_text() for name in LEGACY_UNITS} == dict.fromkeys(
+        LEGACY_UNITS, "# legacy\n"
+    )
+    assert (host.production.cfg / "release.toml").is_file() and not (host.production.cfg / "config.toml").exists()
+    assert (
+        LEGACY_UNITS[2] not in host.enabled | host.active and f"{PRODUCTION}-keys.timer" in host.enabled & host.active
+    )
+    assert (
+        host.production.cfg / "keys/agent-a"
+    ).read_text() == "a" * 64 + "\n"  # the kit's mirror kept legacy's digest
+    status = host.act("status", "--env", "production", lock=False)
+    assert (status["mode"], status["fragment"], status["release_absent"]) == ("legacy", "tcp", True)
+    assert (ship(host, A, env="production")["result"], host.served(), host.served(after_reboot=True)) == (
+        "deployed",
+        True,
+        True,
+    )
+    status = host.act("status", "--env", "production", lock=False)
+    assert (status["mode"], status["fragment"], status["legacy"][LEGACY_UNITS[0]]) == (
+        "release",
+        "unix",
+        "inactive/disabled",
+    )
+    assert host.act("deploy", "--env", "production", "--commit", A)["result"] == "unchanged"
+    unit = (host.production.units / f"{PRODUCTION}.service").read_text()
+    assert f"Requires={PRODUCTION}.socket\nAfter={PRODUCTION}.socket network-online.target\n" in unit
+    assert f"LoadCredential=slack-bot-token:{host.production.cfg}/slack-bot-token\n" in unit
+    for _ in range(2):  # the second finds `current` already gone and converges all the same
+        assert host.act("restore-legacy", "--env", "production")["result"] == "ok"
+        status = host.act("status", "--env", "production", lock=False)
+        assert (status["mode"], status["fragment"], status["release_absent"], status["commit"]) == (
+            "legacy",
+            "tcp",
+            True,
+            None,
+        )
+    assert (host.production.rel / "releases" / A / ".complete").is_file()
+    assert host.act("deploy", "--env", "production", "--commit", A)["result"] == "deployed"  # the kept release, again
+
+
+def test_restore_legacy_waits_for_the_host_lock_and_the_reviewed_release(host: Host) -> None:
+    host.seed_legacy()
+    setup(host, "production")
+    ship(host, A, env="production")
+    with open(host.root / "run/aztec-agent-mcp-host.lock") as held:
+        relctl.fcntl.flock(held, relctl.fcntl.LOCK_EX)
+        assert host.act("restore-legacy", "--env", "production", lock=False)["result"] == "busy"
+    assert host.act("restore-legacy", "--env", "production", "--expect-current", B)["result"] == "stale"
+    assert host.act("status", "--env", "production", lock=False)["mode"] == "release"
+
+
+@pytest.mark.parametrize("action", ["setup", "deploy", "restore-legacy"])
+def test_a_kill_at_any_step_of_a_production_action_leaves_it_served_and_a_retry_converges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    write, link, unlink, current = relctl.write, relctl.link, Path.unlink, list[Host]()
+
+    def cut(path: Path) -> None:
+        for each in current:
+            each.cut(path)
+
+    def writing(path: Path, text: str, mode: int = 0o644) -> bool:
+        cut(path)
+        return bool(write(path, text, mode))
+
+    def linking(path: Path, target: str) -> None:
+        cut(path)
+        link(path, target)
+
+    def unlinking(path: Path, missing_ok: bool = False) -> None:
+        cut(path)
+        unlink(path, missing_ok=missing_ok)
+
+    def run(host: Host) -> dict[str, Any]:
+        if action == "setup":
+            return setup(host, "production")
+        if action == "deploy":
+            return ship(host, A, env="production")
+        return host.act("restore-legacy", "--env", "production")
+
+    for kill in count(1):
+        host = stand_in(tmp_path, monkeypatch, f"{action}-{kill}")
+        current.clear()
+        host.seed_legacy()
+        if action != "setup":
+            setup(host, "production")
+        if action == "restore-legacy":
+            ship(host, A, env="production")
+        monkeypatch.setattr(relctl, "write", writing)
+        monkeypatch.setattr(relctl, "link", linking)
+        monkeypatch.setattr(Path, "unlink", unlinking)
+        current[:], host.at, host.kill = [host], 0, kill
+        try:
+            run(host)
+            break  # past the last step: every point was cut
+        except Killed:
+            pass
+        assert host.served() and host.served(after_reboot=True), (action, kill)
+        assert not {LEGACY_UNITS[2], f"{PRODUCTION}-keys.timer"} <= host.active  # never two key mirrors
+        host.kill = 0
+        if action == "setup":  # a legacy timer that does not stop is never joined by the kit's
+            host.fail.add("legacy-disable")
+            setup(host, "production")
+            assert not {LEGACY_UNITS[2], f"{PRODUCTION}-keys.timer"} <= host.active, (action, kill)
+            host.fail.discard("legacy-disable")
+        if action == "deploy":  # a restore that cannot reach legacy leaves the route as it found it
+            host.fail.add("legacy-probe")
+            assert host.act("restore-legacy", "--env", "production")["result"] == "broken", (action, kill)
+            assert host.served() and host.served(after_reboot=True), (action, kill)
+            host.fail.discard("legacy-probe")
+        assert run(host)["result"] in ("ok", "deployed", "unchanged"), (action, kill)
+        assert host.served() and host.served(after_reboot=True)
+        assert host.act("status", "--env", "production", lock=False)["mode"] == (
+            "release" if action == "deploy" else "legacy"
+        )
+    assert kill > 6
+
+
+@pytest.mark.parametrize("fault", ["digest", "timer-half", "unreadable"])
+def test_a_failed_first_hand_over_gives_the_mirror_back_to_legacy_at_once(
+    host: Host, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    host.seed_legacy()
+    host.fail.add(fault)
+    if fault == "unreadable":
+
+        def unreadable(env: Any) -> dict[str, bytes]:
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(relctl, "digests", unreadable)
+    assert setup(host, "production")["result"] == "failed"
+    assert LEGACY_UNITS[2] in host.enabled & host.active
+    assert f"{PRODUCTION}-keys.timer" not in host.enabled | host.active
+    assert not list(host.production.units.glob(f"{PRODUCTION}-keys.*"))
+    assert (host.production.cfg / "keys/agent-a").read_text() == "a" * 64 + "\n"  # now, not at the next tick
+
+
+@pytest.mark.parametrize("fault", ["legacy-disable", "legacy-timer-empty", "legacy-timer-deactivating"])
+def test_a_legacy_key_timer_not_plainly_stopped_and_disabled_refuses_the_hand_over(host: Host, fault: str) -> None:
+    host.seed_legacy()
+    host.fail.add(fault)
+    assert setup(host, "production")["result"] == "failed"
+    assert LEGACY_UNITS[2] in host.enabled & host.active
+    assert f"{PRODUCTION}-keys.timer" not in host.enabled | host.active
+    assert not list(host.production.units.glob(f"{PRODUCTION}-keys.*"))
+
+
+def test_a_failed_retry_after_a_cut_that_left_the_kit_s_units_gives_the_mirror_back_to_legacy(host: Host) -> None:
+    host.seed_legacy()
+    host.production.units.mkdir(parents=True, exist_ok=True)
+    for name, text in relctl.keys_units(host.production, relctl.KIT).items():  # a first setup cut after writing them
+        (host.production.units / name).write_text(text)
+    host.enabled.discard(LEGACY_UNITS[2])  # and after stopping legacy's timer
+    host.active.discard(LEGACY_UNITS[2])
+    host.fail.add("keys")
+    assert setup(host, "production")["result"] == "failed"
+    assert LEGACY_UNITS[2] in host.enabled & host.active and f"{PRODUCTION}-keys.timer" not in host.active
+
+
+def test_a_key_unit_that_cannot_be_written_leaves_none_of_the_kit_s(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.seed_legacy()
+    write = relctl.write
+
+    def full(path: Path, text: str, mode: int = 0o644) -> bool:
+        if path.name == f"{PRODUCTION}-keys.timer":
+            raise OSError(28, "No space left on device")
+        return bool(write(path, text, mode))
+
+    monkeypatch.setattr(relctl, "write", full)
+    assert setup(host, "production")["result"] == "failed"
+    assert not list(host.production.units.glob(f"{PRODUCTION}-keys.*")) and LEGACY_UNITS[2] in host.active
+
+
+def test_a_kit_key_timer_that_does_not_stop_keeps_legacy_s_off_and_is_broken(host: Host) -> None:
+    host.seed_legacy()
+    host.fail |= {"timer-half", "kit-stuck"}
+    result = setup(host, "production")
+    assert result["result"] == "broken" and "mirror" in result["reason"]
+    assert LEGACY_UNITS[2] not in host.enabled | host.active and f"{PRODUCTION}-keys.timer" in host.active
+
+
+def test_a_restore_that_cannot_reach_legacy_keeps_the_legacy_caddy_still_routes_to(host: Host) -> None:
+    host.seed_legacy()
+    setup(host, "production")
+    ship(host, A, env="production")
+    host.loaded = "tcp"  # an adoption killed between the fragment's rename and Caddy's restart
+    host.enabled.add(LEGACY_UNITS[0])
+    host.active.add(LEGACY_UNITS[0])
+    host.fail.add("legacy-probe")
+    assert host.act("restore-legacy", "--env", "production")["result"] == "broken"
+    assert host.served() and host.served(after_reboot=True) and LEGACY_UNITS[0] in host.enabled & host.active
+
+
+@pytest.mark.parametrize("fault", ["another-commit", "slack", "memory"])
+def test_a_production_deploy_refuses_before_writing_anything(host: Host, fault: str) -> None:
+    host.seed_legacy()
+    setup(host, "production")
+    if fault == "another-commit":  # an adoption of B was cut short
+        relctl.link(host.production.rel / "current", f"releases/{B}")
+    host.fail.add(fault)
+    host.memory = 100 if fault == "memory" else host.memory
+    result = ship(host, A, env="production")
+    assert (result["result"], result["mem_available_mb"]) == ("refused", host.memory)
+    assert not (host.production.rel / "releases" / A).exists() and not list(
+        host.production.units.glob(f"{PRODUCTION}.*")
+    )
+    assert host.served() and host.loaded == "tcp"
+
+
+def test_a_deploy_adopts_while_caddy_routes_elsewhere_even_with_legacy_down(host: Host) -> None:
+    host.seed_legacy()
+    setup(host, "production")
+    host.enabled.discard(LEGACY_UNITS[0])
+    host.active.discard(LEGACY_UNITS[0])
+    assert ship(host, A, env="production")["result"] == "deployed"
+    assert host.act("status", "--env", "production", lock=False)["mode"] == "release" and host.served()
+
+
+def test_a_failed_adoption_returns_production_to_legacy(host: Host) -> None:
+    host.seed_legacy()
+    setup(host, "production")
+    assert ship(host, A, broken=True, env="production")["result"] == "rolled_back"
+    status = host.act("status", "--env", "production", lock=False)
+    assert (status["mode"], status["release_absent"], host.served(after_reboot=True)) == ("legacy", True, True)
+
+
+@pytest.mark.parametrize("fault", ["legacy-down", "legacy-enable"])
+def test_restore_legacy_that_cannot_start_legacy_leaves_the_release_serving(host: Host, fault: str) -> None:
+    host.seed_legacy()
+    setup(host, "production")
+    ship(host, A, env="production")
+    if fault == "legacy-enable":  # started by hand, so its port answers, but it would not start at boot
+        host.active.add(LEGACY_UNITS[0])
+    host.fail.add(fault)
+    assert host.act("restore-legacy", "--env", "production")["result"] == "broken"
+    assert relctl.upstream(host.production) == "unix" and host.served() and host.served(after_reboot=True)
+
+
+def test_a_restore_that_cannot_reach_legacy_leaves_it_enabled_for_a_retry(host: Host) -> None:
+    host.seed_legacy()
+    setup(host, "production")
+    ship(host, A, env="production")
+    host.fail |= {"legacy-activating", "legacy-probe"}
+    assert host.act("restore-legacy", "--env", "production")["result"] == "broken"
+    assert LEGACY_UNITS[0] in host.enabled and relctl.upstream(host.production) == "unix"
+    assert host.served() and host.served(after_reboot=True)
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+def test_a_build_masks_both_configs_and_the_other_tree_but_never_its_own_candidate(host: Host, env: str) -> None:
+    host.seed_legacy()
+    setup(host, env)
+    assert ship(host, A, env=env)["result"] == "deployed"
+    props = [arg for argv in host.calls if argv[0] == "systemd-run" for arg in argv]
+    candidate = Path(next(p for p in props if p.startswith("ReadWritePaths=")).partition("=")[2])
+    masked = [p.partition("=")[2].split() for p in props if p.startswith("InaccessiblePaths=")]
+    hidden = {Path(word.removeprefix("-")) for words in masked for word in words}
+    assert not hidden & {candidate, *candidate.parents}  # systemd allows no writable path below a masked one
+    other = host.staging if env == "production" else host.production
+    assert {host.staging.cfg, host.production.cfg, other.rel} <= hidden
 
 
 def test_setup_refuses_an_unknown_caddyfile_before_changing_anything(host: Host) -> None:
@@ -306,8 +690,9 @@ class Killed(BaseException):
     """A SIGKILL between two writes: nothing in relctl may catch it."""
 
 
+@pytest.mark.parametrize("had", [None, "[Service]\nOOMScoreAdjust=-400\n"])
 def test_a_kill_between_any_two_caddy_writes_leaves_production_served(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, had: str | None
 ) -> None:
     write, unlink, step = relctl.write, Path.unlink, {"at": 0, "kill": 0}
 
@@ -328,6 +713,10 @@ def test_a_kill_between_any_two_caddy_writes_leaves_production_served(
     production = relctl.site(relctl.ENVS["production"]["host"], relctl.LEGACY_UPSTREAM)
     for kill in count(1):
         host = stand_in(tmp_path, monkeypatch, f"kill-{kill}")
+        dropin = host.staging.units / "caddy.service.d" / "aztec-agent-mcp.conf"
+        if had is not None:
+            dropin.parent.mkdir(parents=True)
+            dropin.write_text(had)
         monkeypatch.setattr(relctl, "write", writing)
         monkeypatch.setattr(Path, "unlink", unlinking)
         host.fail.add("probe")  # staging's probe fails, so the forward writes are followed by the restoring ones
@@ -342,17 +731,16 @@ def test_a_kill_between_any_two_caddy_writes_leaves_production_served(
         assert caddy["Caddyfile"] == relctl.LEGACY_CADDYFILE or (
             caddy["Caddyfile"] == relctl.MAIN_CADDYFILE and fragment == production
         )
+        assert dropin.read_text() in (had, relctl.DROPIN) if had else True  # never removed when it was there
         imported = {text for name, text in caddy.items() if fnmatch.fnmatchcase(name, "aztec-agent-mcp*.caddy")}
         assert imported <= {production, relctl.site(host.staging.host, f"unix/{host.staging.sock}")}
         host.fail.clear()
         step["kill"] = 0
         assert setup(host)["result"] == "ok"  # and a retry converges
-        dropin = host.staging.units / "caddy.service.d" / "aztec-agent-mcp.conf"
+        rendered = relctl.rendered(host.staging, REPO, relctl.KIT)
         assert {p: p.read_text() for p in [*host.staging.caddy.iterdir(), dropin]} == {
-            p: t
-            for p, t in relctl.rendered(host.staging, REPO, relctl.KIT).items()
-            if p.parent in (dropin.parent, host.staging.caddy)
-        }
+            p: t for p, t in rendered.items() if p.parent in (dropin.parent, host.staging.caddy)
+        } | {relctl.Env("production", host.root).fragment: production}
     assert kill > 8  # four writes forward, four restoring
 
 
@@ -402,17 +790,80 @@ def test_the_build_refuses_what_a_release_could_plant(host: Host, planted: Any, 
     assert list((host.staging.rel / "releases").iterdir()) == [] and not host.running
 
 
-def test_every_address_rule_is_literal_prefixes_which_systemd_run_requires(host: Host) -> None:
+def test_address_rules_are_exactly_these_literal_prefixes_which_systemd_run_requires(host: Host) -> None:
     """systemd-run takes a symbolic name (localhost, any, link-local, multicast) only as a rule's whole value."""
+    deny = {"127.0.0.0/8", "::1/128", "10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16"}
+    deny |= {"169.254.0.0/16", "fc00::/7", "fe80::/10"}
+    metadata = {"169.254.169.254/32", "fd00:ec2::254/128"}
+
+    def addresses(lines: Any) -> dict[str, set[str]]:
+        rules: dict[str, set[str]] = {"IPAddressDeny": set(), "IPAddressAllow": set()}
+        for key, _, value in (line.partition("=") for line in lines if line.startswith("IPAddress")):
+            assert all(ipaddress.ip_network(word) for word in value.split())  # a name raises ValueError
+            rules[key] |= set(value.split())
+        return rules
+
     setup(host)
     assert ship(host, A)["result"] == "deployed"
-    rules = [arg for argv in host.calls if argv[0] == "systemd-run" for arg in argv if arg.startswith("IPAddress")]
-    texts = relctl.rendered(host.staging, REPO, relctl.KIT).values()
-    units = [line for text in texts for line in text.splitlines() if line.startswith("IPAddress")]
-    assert rules and units
-    for rule in rules + units:
-        for word in rule.partition("=")[2].split():
-            ipaddress.ip_network(word)  # a name raises ValueError
+    build = [arg for argv in host.calls if argv[0] == "systemd-run" for arg in argv]
+    assert addresses(build) == {"IPAddressDeny": deny, "IPAddressAllow": {"127.0.0.53"}}
+    service = relctl.service_unit(host.staging).splitlines()
+    assert addresses(service) == {"IPAddressDeny": deny | metadata, "IPAddressAllow": {"127.0.0.53"}}
+    service = relctl.service_unit(host.production).splitlines()
+    assert addresses(service) == {"IPAddressDeny": metadata, "IPAddressAllow": set()}
+
+
+def test_production_s_token_keeps_legacy_s_value_and_is_closed_before_its_directory_opens(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.seed_legacy()
+    host.token = "xoxb-rotated"
+    token = host.production.cfg / "slack-bot-token"
+    token.chmod(0o644)
+    host.production.cfg.chmod(0o700)
+    order: list[Path] = []
+    chmod = os.chmod
+
+    def recorded(path: Path, mode: int) -> None:
+        order.append(Path(path))
+        chmod(path, mode)
+
+    monkeypatch.setattr(relctl.os, "chmod", recorded)
+    assert setup(host, "production")["result"] == "ok"
+    assert (token.read_text(), token.stat().st_mode & 0o777) == ("xoxb-fixture", 0o600)
+    assert order.index(token) < order.index(host.production.cfg)
+
+
+def test_a_failed_kit_upgrade_keeps_one_key_mirror(host: Host) -> None:
+    host.seed_legacy()
+    assert setup(host, "production")["result"] == "ok"
+    host.fail.add("keys")
+    assert setup(host, "production")["result"] == "failed"
+    assert LEGACY_UNITS[2] not in host.active and f"{PRODUCTION}-keys.timer" in host.active
+    assert len(list(host.production.units.glob(f"{PRODUCTION}-keys.*"))) == 2  # the earlier text, put back
+
+
+@pytest.mark.parametrize("case", ["unchanged", "rotated", "unreadable"])
+def test_setup_mirrors_the_slack_token_and_keeps_it_when_the_read_fails(host: Host, case: str) -> None:
+    token = host.staging.cfg / "slack-bot-token"
+    setup(host)
+    token.chmod(0o644)
+    inode = token.stat().st_ino
+    host.token = "xoxb-rotated" if case == "rotated" else host.token
+    host.fail |= {"ssm"} if case == "unreadable" else set()
+    result = setup(host)
+    assert result["result"] == "ok" and "xoxb-" not in host.printed
+    assert (token.read_text(), token.stat().st_mode & 0o777) == (
+        host.token if case == "rotated" else "xoxb-fixture",
+        0o600,
+    )
+    assert (token.stat().st_ino == inode) == (case != "rotated")  # replaced only when the value differs
+    failed = [check for check in result["checks"] if not check["ok"]]
+    assert failed == (
+        [{"name": "slack-token", "ok": False, "ms": 0, "detail": "TimeoutError; kept the token here"}]
+        if case == "unreadable"
+        else []
+    )
 
 
 @pytest.mark.parametrize(
@@ -516,10 +967,15 @@ def test_verify_runs_the_kit_checker_for_staging(host: Host, monkeypatch: pytest
     monkeypatch.setattr(relctl, "sh", sh)
     env = relctl.Env("staging", host.root)
     VERIFY(env, "local")
-    other = ("--other", "tcp:127.0.0.1:8765", "--production-channel", relctl.ENVS["production"]["channel"])
-    checker = ("/usr/bin/python3", "-IB", str(relctl.KIT / "verify.py"))
-    assert seen == [(*checker, "--env", "staging", "--phase", "local", *other)]
-    assert env.checks == [{"name": "tools", "ok": True}]
+    production = relctl.Env("production", host.root)
+    production.fragment.parent.mkdir(parents=True, exist_ok=True)
+    production.fragment.write_text(relctl.fragment(production, True))
+    VERIFY(env, "local")  # once production runs releases, legacy's port is closed and its socket answers
+    checker = ("/usr/bin/python3", "-IB", str(relctl.KIT / "verify.py"), "--env", "staging", "--phase", "local")
+    tail = ("--production-channel", relctl.ENVS["production"]["channel"])
+    others = ("tcp:127.0.0.1:8765", "unix:/run/aztec-agent-mcp/app.sock")  # both are verify.py's choices
+    assert seen == [(*checker, "--other", other, *tail) for other in others]
+    assert env.checks == [{"name": "tools", "ok": True}] * 2
     code = 1
     with pytest.raises(relctl.Refused):
         VERIFY(env, "public")

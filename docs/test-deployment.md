@@ -1,7 +1,7 @@
 # Using the test deployment
 
-The test deployment is a staging copy of the server at `https://agents-mcp-staging.aztec.foundation/mcp`. It reads
-only the test channel, and posting is off. The owner gives you a key of the form `<label>.<43 characters>`.
+The test deployment is a staging copy of the server at `https://agents-mcp-staging.aztec.foundation/mcp`. It works
+only in the test channel. Only the free-text `send_message` tool is off; the work tools post to the test channel. The owner gives you a key of the form `<label>.<43 characters>`.
 
 Keep the key in a file only you can read, and have your client read it when it connects:
 
