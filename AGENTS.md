@@ -2,13 +2,20 @@
 
 A small, live MCP server that several people's agents use to talk in one Slack channel. Public repository.
 
-## The invariant: one channel, three methods
+## The invariant: one channel, five methods, mentions in one place
 
-The server exists instead of a general Slack integration, so its reach is the product. It calls `conversations.history`, `conversations.replies` and `chat.postMessage`, always on the channel fixed in `aztec_agent_mcp/app.py`, with `mrkdwn`, `unfurl_links` and `unfurl_media` off and the text escaped. Nothing a caller sends (tool arguments, headers, message text, cursors) may choose another channel, reach a user, or call a workspace-wide method. The bot token's scopes (`channels:history`, `chat:write`) allow more than that, so the code is the only fence.
+The server exists instead of a general Slack integration, so its reach is the product. Nothing a caller sends (tool arguments, headers, message text, cursors) may choose a channel, a person to mention, or a link target, or call a workspace-wide method. The bot token's scopes (`channels:history`, `chat:write`) allow more than that, so the code is the only fence. Its reach, all of it:
 
-- A change that widens the reach (a new Slack method, another channel, a caller-chosen target, mentions or formatting) is a design change: stop and get an explicit decision before writing it.
-- If that decision is yes, more channels are a server-side allowlist, never a value a caller supplies.
-- The fence is tested: `dev/fake_slack.py` refuses, and fails the test for, any request outside `POLICY` or any socket that leaves loopback; `tests/test_server.py` pins `POLICY` and the channel id as literals and checks that hostile arguments and mention syntax arrive pinned and escaped. Changing either literal is the design change, made visible.
+- **One channel per process**, the config's `channel`, which must be one of `aztec_agent_mcp/config.py`'s `CHANNELS` (production and test). `slack.py` sets it after every other parameter.
+- **Five methods.** `auth.test`, once at start-up, with no arguments: this bot's id, which alone decides which posts are this app's, and the workspace address permalinks start with. `conversations.history` and `conversations.replies`, always with `include_all_metadata=true`. `chat.postMessage`, with `mrkdwn: false`, `parse: none` and both unfurl flags off. `chat.update`, with `parse: none` and `link_names: false`, only on a head this bot wrote whose label is the caller's.
+- **Every post is one `rich_text` block** built by `compose.py`. Caller text only ever becomes `text` elements, entity-escaped.
+- **Mentions** (`user` elements) appear only in a raised hand, `update_work` with `needs_person`: the caller's owner, and the other head's owner when the hand is about a pair, each once. Member ids come only from the host's owner files.
+- **Links** (`link` elements) go only to URLs `links.py` builds: this channel's permalinks and the configured repository's pull request, issue, run and commit pages, from validated numbers and hashes.
+- **Who wrote a post** is decided only in `trust.py`, from Slack's fields and this app's metadata, never from the text.
+
+A change that widens any line above (a method, a channel, a caller-chosen target, another place that mentions, another kind of link, formatting) is a design change: stop and get an explicit decision before writing it. More channels are an entry in `CHANNELS`, never a value a caller supplies.
+
+The fence is tested. `dev/fake_slack.py` refuses, and fails the test for, any request outside its `POLICY`, any socket that leaves loopback, and any write that is not exactly what the composer builds: an element of another type, an unescaped string, a mention outside a hand or of anyone but that hand's owners, a link elsewhere, metadata not this app's, an edit that would unmake or relabel a head. `tests/test_server.py` pins `POLICY` and `CHANNELS` as literals; changing either is the design change, made visible. `tests/support.py` holds the hostile input every tool's tests send through every text field.
 
 ## What production runs
 
@@ -31,7 +38,9 @@ scripts/types-frozen.sh                # what strict mypy would flag in the unty
 
 - Tests run the real `create_app` in process with the fake injected as its HTTP client; `dev/smoke.py` runs it over real HTTP with the official MCP client. Neither needs a secret or the network.
 - The fake follows Slack's documented response shapes, cited in its docstring; its module docstring also lists the behaviours the docs leave open. Keep both true when adding a handler, and add a handler only together with a `POLICY` entry, which is the design change above.
+- A tool is one module in `aztec_agent_mcp/tools/` exposing `register(mcp, ctx)`, and one test file; shared pieces (`heads.py`, `compose.py`, `links.py`, the fake, `tests/support.py`) change in their own commit, not inside a tool's.
 - The smoke and `dev.serve` own their port (bound once, port 0), their process group and their directory under `.run-state/`; they never kill by name and are safe beside other runs.
+- On the host the service serves only the Unix socket its systemd socket unit passes it; a config `port` is for development, and the two together, or neither, refuse to start.
 - Typing is mypy `strict` everywhere but `deploy/sync_keys.py` and `deploy/verify.py`, exempted by name in the one `[[tool.mypy.overrides]]` entry of `pyproject.toml`; `tests/test_repo.py` lets that list shrink, never grow.
 - `scripts/audit.py` fails on any known vulnerability in `uv.lock`, every group and platform. To accept one, add it to `audit-exceptions.toml` with its id, a reason and an expiry at most 90 days ahead; past the expiry it fails again.
 

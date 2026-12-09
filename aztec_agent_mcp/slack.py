@@ -1,0 +1,134 @@
+"""The only path to Slack: five methods, always on the configured channel, with markup and previews pinned off."""
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+from mcp.server.mcpserver.exceptions import ToolError
+
+from aztec_agent_mcp.limits import LIMITS
+
+API = "https://slack.com/api/"
+WORKSPACE = re.compile(r"https://[a-z0-9][a-z0-9-]*(?:\.enterprise)?\.slack\.com/")
+WRITES = frozenset({"chat.postMessage", "chat.update"})
+# Pinned on every write, after the caller's values, so nothing a tool passes can turn markup, previews or name
+# linking back on. chat.update takes no mrkdwn or unfurl flags.
+PINNED = {
+    "chat.postMessage": {"mrkdwn": False, "parse": "none", "unfurl_links": False, "unfurl_media": False},
+    "chat.update": {"parse": "none", "link_names": False},
+}
+
+
+class SlackError(ToolError):
+    """A failed Slack call; `error` is Slack's error code when it answered with one."""
+
+    def __init__(self, message: str, error: str | None = None) -> None:
+        super().__init__(message)
+        self.error = error
+
+
+@dataclass(frozen=True)
+class Scan:
+    messages: list[dict[str, Any]]
+    # False when the page cap or `stop` ended the scan before Slack ran out of messages.
+    complete: bool
+
+
+@dataclass(frozen=True)
+class Identity:
+    """This app as Slack knows it: `bot_id` decides which posts are ours; `workspace` roots every permalink."""
+
+    bot_id: str
+    user_id: str
+    workspace: str
+
+
+async def _send(client: httpx.AsyncClient, token: str, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    url = API + method
+    headers = {"Authorization": f"Bearer {token}"}
+    writing = method in WRITES
+    detail = " Check the channel before resending." if writing else ""
+    try:
+        if writing:
+            response = await client.post(url, headers=headers, json=params)
+        else:
+            response = await client.get(url, headers=headers, params=params)
+    except httpx.RequestError:
+        raise SlackError(f"Slack did not respond.{detail}") from None
+    if response.status_code == 429:
+        delay = response.headers.get("Retry-After", "60")
+        raise SlackError(f"Slack rate limit. Retry after {delay} seconds.", "ratelimited")
+    if not response.is_success:
+        raise SlackError(f"Slack returned HTTP {response.status_code}.{detail}")
+    data: dict[str, Any] = response.json()
+    if not data.get("ok"):
+        error = str(data.get("error", "unknown_error"))
+        raise SlackError(f"Slack rejected the request ({error}).", error)
+    return data
+
+
+async def identify(token: str, client: httpx.AsyncClient) -> Identity:
+    """Ask Slack who this token is, once at start-up; a token that is not a bot's cannot serve."""
+    if not token.startswith("xoxb-"):
+        raise ValueError("A dedicated Slack bot token is required.")
+    data = await _send(client, token, "auth.test", {})
+    bot_id, user_id, url = data.get("bot_id"), data.get("user_id"), data.get("url")
+    if not (isinstance(bot_id, str) and bot_id and isinstance(user_id, str) and user_id):
+        raise ValueError("auth.test did not name a bot")
+    if not isinstance(url, str) or not WORKSPACE.fullmatch(url):
+        raise ValueError("auth.test returned an unexpected workspace address")
+    return Identity(bot_id, user_id, url.rstrip("/"))
+
+
+class Slack:
+    def __init__(self, token: str, channel: str, client: httpx.AsyncClient) -> None:
+        if not token.startswith("xoxb-"):
+            raise ValueError("A dedicated Slack bot token is required.")
+        self._token = token
+        self._channel = channel
+        self._client = client
+
+    async def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        params = {**params, **PINNED.get(method, {}), "channel": self._channel}
+        if method not in WRITES:
+            params["include_all_metadata"] = "true"
+        data = await _send(self._client, self._token, method, params)
+        # Slack accepts a post whose metadata it refuses, answers ok, and says so only in a warning; such a post
+        # reads as legacy and can never be edited as work.
+        warnings = [str(data.get("warning", "")), *data.get("response_metadata", {}).get("warnings", [])]
+        if method in WRITES and any("metadata" in warning for warning in warnings):
+            raise SlackError(f"Slack saved the post without its metadata ({', '.join(filter(None, warnings))}).")
+        return data
+
+    async def history(self, **params: Any) -> dict[str, Any]:
+        return await self._call("conversations.history", params)
+
+    async def replies(self, ts: str, **params: Any) -> dict[str, Any]:
+        return await self._call("conversations.replies", {**params, "ts": ts})
+
+    async def post(self, **params: Any) -> dict[str, Any]:
+        return await self._call("chat.postMessage", params)
+
+    async def update(self, ts: str, **params: Any) -> dict[str, Any]:
+        return await self._call("chat.update", {**params, "ts": ts})
+
+    async def scan(
+        self, method: str, pages: int, stop: Callable[[dict[str, Any]], bool] | None = None, **params: Any
+    ) -> Scan:
+        """History or a thread, oldest bound by `params`, read page by page until Slack has no more, a message
+        satisfies `stop`, or `pages` pages were read."""
+        messages: list[dict[str, Any]] = []
+        cursor: str | None = None
+        for _ in range(pages):
+            request = {**params, "limit": LIMITS["page_size"], **({"cursor": cursor} if cursor else {})}
+            data = await self._call(method, request)
+            page = list(data.get("messages", []))
+            messages.extend(page)
+            cursor = data.get("response_metadata", {}).get("next_cursor") or None
+            if cursor is None:
+                return Scan(messages, complete=True)
+            if stop is not None and any(stop(message) for message in page):
+                break
+        return Scan(messages, complete=False)

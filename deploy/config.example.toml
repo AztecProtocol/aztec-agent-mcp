@@ -1,0 +1,7 @@
+# /etc/aztec-agent-mcp/config.toml: one per deployment, written on the host. The listening socket comes from the unit.
+channel = "C0CQ5LPDJ5V"          # one of aztec_agent_mcp.config.CHANNELS
+repo = "example-org/example-repo" # the repository pr, issue, run and commit links point to
+public_origin = "https://mcp.example.org"
+keys_dir = "/etc/aztec-agent-mcp/keys"
+owners_dir = "/etc/aztec-agent-mcp/owners"
+send_message = false

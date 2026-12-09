@@ -12,12 +12,19 @@ import httpx
 import pytest
 from starlette.types import ASGIApp, Message
 
-from aztec_agent_mcp.app import CHANNEL, create_app
+from aztec_agent_mcp.app import create_app
+from aztec_agent_mcp.config import Config
+from aztec_agent_mcp.context import ToolContext
 from aztec_agent_mcp.keys import issue
-from dev.fake_slack import FakeSlack, guard_sockets
+from aztec_agent_mcp.slack import Slack, identify
+from dev.fake_slack import REPO, FakeSlack, guard_sockets
+from tests.support import OWNERS, write_owners
 
 TOKEN = "xoxb-fixture"
 ORIGIN = "https://mcp.example.org"
+CHANNEL = "C0CQ5LPDJ5V"
+# carol authenticates but has no owner on record.
+LABELS = ("alice", "bob", "carol")
 # The ts of the fake's first seeded message.
 THREAD = "1796746000.000001"
 
@@ -78,7 +85,19 @@ def anyio_backend() -> str:
 
 @pytest.fixture
 def fake() -> FakeSlack:
-    return FakeSlack(token=TOKEN, channel=CHANNEL, seed=1)
+    return FakeSlack(token=TOKEN, channel=CHANNEL, seed=1, owners={label: o.user_id for label, o in OWNERS.items()})
+
+
+@pytest.fixture
+def config(tmp_path: Path) -> Config:
+    return Config(
+        channel=CHANNEL,
+        repo=REPO,
+        public_origin=ORIGIN,
+        keys_dir=tmp_path / "keys",
+        owners_dir=tmp_path / "owners",
+        send_message=True,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -90,14 +109,32 @@ def confined(fake: FakeSlack) -> Iterator[None]:
     assert fake.violations == []
 
 
-@pytest.fixture
-async def server(anyio_backend: str, fake: FakeSlack, tmp_path: Path) -> AsyncIterator[Server]:
-    keys_dir = tmp_path / "keys"
-    keys = {label: issue(keys_dir, label) for label in ("alice", "bob")}
+@asynccontextmanager
+async def serving(fake: FakeSlack, config: Config) -> AsyncIterator[Server]:
+    keys = {label: issue(config.keys_dir, label) for label in LABELS}
+    write_owners(config.owners_dir, OWNERS)
     async with httpx.AsyncClient(transport=fake.transport) as upstream:
-        app = create_app(TOKEN, ORIGIN, keys_dir, upstream)
+        identity = await identify(TOKEN, upstream)
+        fake.calls.clear()
+        app = create_app(config, identity, Slack(TOKEN, config.channel, upstream), clock=fake.now)
         async with (
             app_lifespan(app),
             httpx.AsyncClient(base_url=ORIGIN, transport=httpx.ASGITransport(app=app)) as http,
         ):
-            yield Server(http, keys_dir, keys)
+            yield Server(http, config.keys_dir, keys)
+
+
+@pytest.fixture
+async def server(anyio_backend: str, fake: FakeSlack, config: Config) -> AsyncIterator[Server]:
+    async with serving(fake, config) as running:
+        yield running
+
+
+@pytest.fixture
+async def context(anyio_backend: str, fake: FakeSlack, config: Config) -> AsyncIterator[ToolContext]:
+    """What a tool sees, for testing the shared pieces without going through MCP."""
+    write_owners(config.owners_dir, OWNERS)
+    async with httpx.AsyncClient(transport=fake.transport) as upstream:
+        identity = await identify(TOKEN, upstream)
+        fake.calls.clear()
+        yield ToolContext(config, identity, Slack(TOKEN, config.channel, upstream), clock=fake.now)

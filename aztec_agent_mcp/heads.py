@@ -1,0 +1,88 @@
+"""Work heads: the top-level posts `declare_work` writes, which the other work tools read, edit and reply under."""
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from mcp.server.mcpserver.exceptions import ToolError
+
+from aztec_agent_mcp import links
+from aztec_agent_mcp.compose import Emoji, EmojiName, Line, Link, Quote, Text, line
+from aztec_agent_mcp.context import ToolContext
+from aztec_agent_mcp.metadata import OPEN, Work
+from aztec_agent_mcp.slack import Identity, SlackError
+from aztec_agent_mcp.trust import provenance
+
+DAY = 86_400
+STATUS: dict[str, tuple[EmojiName, str]] = {
+    "working": ("arrow_forward", "Working"),
+    "pr_open": ("twisted_rightwards_arrows", "PR open"),
+    "needs_person": ("raised_hand", "Needs a person"),
+    "merged": ("white_check_mark", "Merged"),
+    "cancelled": ("x", "Cancelled"),
+}
+NOT_A_HEAD = "not_a_head: ts is not a work head of this app in this channel."
+
+
+@dataclass(frozen=True)
+class Head:
+    ts: str
+    work: Work
+    # As Slack returned it: reply_count and latest_reply come from here.
+    message: Mapping[str, Any]
+
+    @property
+    def open(self) -> bool:
+        return self.work.status in OPEN
+
+
+def as_head(message: Mapping[str, Any], identity: Identity) -> Head | None:
+    payload = provenance(message, identity).payload
+    return Head(str(message["ts"]), payload, message) if isinstance(payload, Work) else None
+
+
+async def load_head(ctx: ToolContext, ts: str) -> Head:
+    """The head posted at `ts`, or `not_a_head`. Slack answers a reply's ts with its thread or the reply itself;
+    either way the first message is not a top-level post with that ts, so both are refused."""
+    try:
+        data = await ctx.slack.replies(ts, limit=1)
+    except SlackError as error:
+        if error.error in ("thread_not_found", "message_not_found"):
+            raise ToolError(NOT_A_HEAD) from None
+        raise
+    messages = data.get("messages") or [{}]
+    first = messages[0]
+    head = as_head(first, ctx.identity) if first.get("ts") == ts else None
+    if head is None:
+        raise ToolError(NOT_A_HEAD)
+    return head
+
+
+async def scan_heads(
+    ctx: ToolContext, days: int, pages: int, stop: Callable[[Head], bool] | None = None
+) -> tuple[list[Head], bool]:
+    """The heads posted in the last `days` days, newest first, and whether the whole window was read."""
+
+    def stop_message(message: Mapping[str, Any]) -> bool:
+        head = as_head(message, ctx.identity)
+        return stop is not None and head is not None and stop(head)
+
+    oldest = f"{ctx.clock() - days * DAY:.6f}"
+    scan = await ctx.slack.scan("conversations.history", pages, stop_message if stop else None, oldest=oldest)
+    heads = [head for message in scan.messages if (head := as_head(message, ctx.identity)) is not None]
+    return heads, scan.complete
+
+
+def render_head(work: Work, repo: str) -> list[Line | Quote]:
+    emoji, name = STATUS[work.status]
+    body = [
+        line(f"[{work.label}] ", Text(work.title, bold=True)),
+        line("Status: ", Emoji(emoji), f" · {name}"),
+        line(f"Goal: {work.goal}"),
+        line(f"Reason: {work.reason}"),
+    ]
+    if work.part_of is not None:
+        body.append(line(f"Part of: {work.part_of}"))
+    if work.pr is not None:
+        body.append(line("PR: ", Link(links.pull(repo, work.pr), f"#{work.pr}")))
+    return list(body)

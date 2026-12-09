@@ -1,0 +1,222 @@
+"""The pieces every tool relies on: configuration, owners, field validation, links and the listening socket."""
+
+import asyncio
+import dataclasses
+import json
+import os
+import socket
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import uvicorn
+from pydantic import TypeAdapter, ValidationError
+
+from aztec_agent_mcp import links
+from aztec_agent_mcp.__main__ import listener
+from aztec_agent_mcp.app import create_app
+from aztec_agent_mcp.config import Config, load
+from aztec_agent_mcp.fields import Branch, Number, Title
+from aztec_agent_mcp.keys import issue
+from aztec_agent_mcp.owners import owner
+from aztec_agent_mcp.slack import Slack, identify
+from dev.fake_slack import FakeSlack
+from tests.conftest import CHANNEL, ORIGIN, TOKEN
+from tests.support import NOT_ONE_LINE, OWNERS, write_owners
+
+GOOD = {
+    "channel": CHANNEL,
+    "repo": "example-org/example-repo",
+    "public_origin": ORIGIN,
+    "keys_dir": "/etc/aztec-agent-mcp/keys",
+    "owners_dir": "/etc/aztec-agent-mcp/owners",
+}
+
+
+def toml(values: dict[str, Any]) -> str:
+    return "\n".join(f"{key} = {json.dumps(value)}" for key, value in values.items())
+
+
+def test_the_example_config_loads() -> None:
+    config = load(Path(__file__).parent.parent / "deploy/config.example.toml")
+    assert config.port is None and config.send_message is False
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"channel": "COTHER00001"},
+        {"repo": "owner/.."},
+        {"repo": "owner/name/extra"},
+        {"public_origin": "http://mcp.example.org"},
+        {"public_origin": "https://mcp.example.org/"},
+        {"public_origin": "https://mcp.example.org:8443"},
+        {"public_origin": "https://agent@mcp.example.org"},
+        {"public_origin": "https://mcp.example.org?next=1"},
+        {"keys_dir": "keys"},
+        {"port": 65536},
+        {"port": "8765"},
+        {"send_message": "yes"},
+        {"channels": [CHANNEL]},
+        {"repo": None},
+    ],
+)
+def test_a_config_outside_its_bounds_refuses_to_load(tmp_path: Path, change: dict[str, Any]) -> None:
+    values = {key: value for key, value in {**GOOD, **change}.items() if value is not None}
+    (tmp_path / "config.toml").write_text(toml(values))
+    with pytest.raises(ValueError):
+        load(tmp_path / "config.toml")
+
+
+@pytest.mark.parametrize(
+    ("content", "found"),
+    [
+        ('{"name": "Ann Example", "user_id": "UANN1"}', True),
+        ('{"name": "Ann Example", "user_id": "WANN1"}', True),
+        ('{"name": "Ann Example", "user_id": "UANN1"', False),
+        ('{"name": "Ann Example", "user_id": "uann1"}', False),
+        ('{"name": "Ann Example", "user_id": "<@UANN1>"}', False),
+        ('{"name": "Ann Example", "user_id": "UANN1", "admin": true}', False),
+        ('{"name": "", "user_id": "UANN1"}', False),
+        ('{"name": "Ann\\u202eExample", "user_id": "UANN1"}', False),
+        ('["Ann Example", "UANN1"]', False),
+        ("", False),
+    ],
+)
+def test_an_owner_file_is_used_only_when_whole_and_well_formed(tmp_path: Path, content: str, found: bool) -> None:
+    (tmp_path / "ann.json").write_text(content)
+    assert (owner(tmp_path, "ann") is not None) is found
+    assert owner(tmp_path, "nobody") is None
+    assert owner(tmp_path, "../ann") is None
+
+
+@pytest.mark.parametrize("value", NOT_ONE_LINE)
+def test_one_line_fields_refuse_line_tricks(value: str) -> None:
+    with pytest.raises(ValidationError):
+        TypeAdapter(Title).validate_python(value)
+
+
+def test_one_line_fields_trim_and_bound() -> None:
+    assert TypeAdapter(Title).validate_python("  Contributor guide  ") == "Contributor guide"
+    for value in ("   ", "x" * 61):
+        with pytest.raises(ValidationError):
+            TypeAdapter(Title).validate_python(value)
+
+
+@pytest.mark.parametrize(
+    ("value", "valid"),
+    [
+        ("feat/contributor-guide", True),
+        ("release-1.2", True),
+        ("-x", False),
+        ("feat/../main", False),
+        ("feat//x", False),
+        ("feat/", False),
+        ("feat.lock", False),
+        ("a b", False),
+        ("a\nb", False),
+        ("x" * 201, False),
+    ],
+)
+def test_branches_are_plain_git_ref_names(value: str, valid: bool) -> None:
+    try:
+        TypeAdapter(Branch).validate_python(value)
+    except ValidationError:
+        assert not valid
+    else:
+        assert valid
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, 1.0, "1", 2**53])
+def test_numbers_are_strict_positive_integers(value: Any) -> None:
+    with pytest.raises(ValidationError):
+        TypeAdapter(Number).validate_python(value)
+
+
+def test_links_are_built_only_from_validated_values() -> None:
+    workspace = "https://fake-workspace.slack.com"
+    assert links.permalink(workspace, CHANNEL, "1796746000.000002", "1796746000.000001").value == (
+        f"{workspace}/archives/{CHANNEL}/p1796746000000002?thread_ts=1796746000.000001&cid={CHANNEL}"
+    )
+    assert links.permalink(workspace, CHANNEL, "1796746000.000001", "1796746000.000001").value.endswith("000001")
+    assert links.pull("o/r", 201).value == "https://github.com/o/r/pull/201"
+    refused: list[Callable[[], links.Url]] = [
+        lambda: links.permalink(workspace, CHANNEL, "1796746000.000001/../x"),
+        lambda: links.pull("o/r", True),
+        lambda: links.issue("o/r", 0),
+        lambda: links.commit("o/r", "abc"),
+        lambda: links.commit("o/r", "../../x" + "a" * 33),
+    ]
+    for build in refused:
+        with pytest.raises(ValueError):
+            build()
+
+
+def unix_listener(path: Path) -> socket.socket:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.bind(str(path))
+    sock.listen()
+    return sock
+
+
+@pytest.mark.parametrize(
+    ("port", "environ", "fd"),
+    [
+        (None, {}, "listening"),
+        (None, {"LISTEN_PID": "1", "LISTEN_FDS": "1"}, "listening"),
+        (None, {"LISTEN_PID": "self", "LISTEN_FDS": "2"}, "listening"),
+        (None, {"LISTEN_PID": "self", "LISTEN_FDS": "1"}, "unbound"),
+        (None, {"LISTEN_PID": "self", "LISTEN_FDS": "1"}, "tcp"),
+        (None, {"LISTEN_PID": "self", "LISTEN_FDS": "1"}, "closed"),
+        (0, {"LISTEN_PID": "self", "LISTEN_FDS": "1"}, "listening"),
+    ],
+)
+def test_the_service_listens_only_where_it_is_told(
+    config: Config, tmp_path: Path, port: int | None, environ: dict[str, str], fd: str
+) -> None:
+    environ = {key: str(os.getpid()) if value == "self" else value for key, value in environ.items()}
+    sockets = {
+        "listening": unix_listener(tmp_path / "s"),
+        "unbound": socket.socket(socket.AF_UNIX, socket.SOCK_STREAM),
+        "tcp": socket.create_server(("127.0.0.1", 0)),
+    }
+    closed = os.open(os.devnull, os.O_RDONLY)
+    os.close(closed)
+    number = closed if fd == "closed" else sockets[fd].fileno()
+    try:
+        with pytest.raises(SystemExit):
+            listener(dataclasses.replace(config, port=port), environ, os.getpid(), number)
+    finally:
+        for sock in sockets.values():
+            sock.close()
+
+
+@pytest.mark.anyio
+async def test_the_service_answers_on_the_socket_systemd_passes(
+    anyio_backend: str, fake: FakeSlack, config: Config, tmp_path: Path
+) -> None:
+    path = tmp_path / "mcp.sock"
+    environ = {"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "1"}
+    sock = listener(config, environ, os.getpid(), unix_listener(path).detach())
+    key = issue(config.keys_dir, "alice")
+    write_owners(config.owners_dir, OWNERS)
+    async with httpx.AsyncClient(transport=fake.transport) as upstream:
+        app = create_app(config, await identify(TOKEN, upstream), Slack(TOKEN, CHANNEL, upstream))
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
+        # The socket already listens, so a connection made before the server starts waits in its backlog.
+        serving = asyncio.ensure_future(server.serve(sockets=[sock]))
+        try:
+            transport = httpx.AsyncHTTPTransport(uds=str(path))
+            host = ORIGIN.replace("https://", "http://")
+            async with httpx.AsyncClient(transport=transport, base_url=host) as http:
+                assert (await http.get("/other")).status_code == 404
+                call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+                call["params"] = {"name": "whoami", "arguments": {}}
+                headers = {"Authorization": f"Bearer {key}", "Accept": "application/json, text/event-stream"}
+                answer = (await http.post("/mcp", json=call, headers=headers)).json()["result"]
+                assert json.loads(answer["content"][0]["text"])["label"] == "alice"
+        finally:
+            server.should_exit = True
+            await serving
