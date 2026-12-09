@@ -25,7 +25,10 @@ One VM serves two environments behind one Caddy: production at `agents-mcp.aztec
 `deployctl` writes both into Parameter Store from a workstation, printing what it would write unless given `--apply --target <env>`. The mirror picks a change up on its next run, about a minute later, and the service reads it on its next use: nothing restarts.
 
 - `issue --env <env> --label <label> --name <name> --user-id <member id>` starts a label: a new key and, beside it, its owner (`--no-owner` for a key nobody owns). It refuses a label that already has a key, since replacing one would cut off whoever holds it.
-- `own` takes the same arguments and gives a label that already has a key the owner it lacks. It writes `<prefix>/owners/<label>` alone, after checking by name that the key exists: the key is never read, decrypted or replaced, so its holder keeps using it. An identical record is left as it is; a record for another member is refused, since a label never changes hands, and so is one naming the same member differently.
+- `own --env <env> --label <label> --name <name> --user-id <member id>`, with no `--no-owner`, gives a label that already has a key the owner it lacks. It writes `<prefix>/owners/<label>` alone, after checking by name that the key exists: the key is never read, decrypted or replaced, so its holder keeps using it. An identical record is left as it is; a record for another member is refused, since a label never changes hands, and so is one naming the same member differently.
+- `commission`, the label commissioning authenticates as, never takes an owner, since losing its key as below would stop every deploy: it is issued with `--no-owner`.
+
+An owner record is hard to undo, so check the member id before `--apply`. The mirror never deletes an owner file it wrote on the host. If the record in Parameter Store is later deleted, made invalid or changed to another member, the mirror withholds the label's key and deletes its digest, so the label stops authenticating, until the record names the same member again or the host's owner file is removed by hand. A changed name alone is applied.
 
 ## Production and its earlier layout
 

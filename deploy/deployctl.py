@@ -40,6 +40,9 @@ ROOT, CACHE = Path(__file__).resolve().parent.parent, Path.home() / ".cache" / "
 URLS = {e: f"https://agents-mcp{s}.aztec.foundation/mcp" for e, s in (("production", ""), ("staging", "-staging"))}
 PREFIX = {"production": "/aztec-agent-mcp", "staging": "/aztec-agent-mcp-staging"}
 KIT = ("kit_extract.py", "relctl.py", "sync_keys.py", "verify.py")
+# The label commissioning authenticates as, which never takes an owner: once one is mirrored, deleting the record or
+# changing its member makes the mirror withhold this label's key and delete its digest, and commissioning stops.
+COMMISSION = "commission"
 OPT, MAX_BASE64 = "/opt/aztec-agent-mcp-host", 48 * 1024
 # The fetched main itself: a local branch or a fetched tag named origin/main would take precedence over it.
 MAIN = "refs/remotes/origin/main"
@@ -327,6 +330,8 @@ def member(args: argparse.Namespace) -> tuple[str, str, str, dict[str, str] | No
     if not LABEL.fullmatch(label) or mixed:
         hint = ", or --no-owner" * (args.action == "issue")
         raise Refused(f"{args.action} needs --label, then --user-id and a --name of 1 to {NAME_MAX} characters{hint}")
+    if label == COMMISSION and not alone:
+        raise Refused(f"{COMMISSION} never takes an owner: issue it with --no-owner")
     if args.apply and args.target != args.env:
         raise Refused("--target must equal --env")
     key, owner = (f"{PREFIX[args.env]}/{tree}/{label}" for tree in ("client-keys", "owners"))
@@ -380,8 +385,12 @@ def own(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         return 0
     ssm = connect(cfg)
     named = [{"Key": "Name", "Option": "Equals", "Values": [key]}]
-    pages = ssm.get_paginator("describe_parameters").paginate(ParameterFilters=named)
-    if not any(found["Name"] == key for page in pages for found in page["Parameters"]):
+    try:
+        pages = ssm.get_paginator("describe_parameters").paginate(ParameterFilters=named)
+        found = any(parameter["Name"] == key for page in pages for parameter in page["Parameters"])
+    except Exception as error:
+        raise Refused(f"looking up {key}: {code(error)}") from None
+    if not found:
         raise Refused(f"{key} does not exist: a new label takes issue")
     current, held = holder(ssm, owner)
     if held and current != record:

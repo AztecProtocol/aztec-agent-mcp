@@ -140,6 +140,7 @@ class FakeSSM:
         self.deleted: list[str] = []
         self.owners: dict[str, str] = {}
         self.keys: set[str] = set()
+        self.fail_lookup: Exception | None = None
         self.fail_owner_put = False
         self.invocations: list[dict[str, Any]] = []
         self.reads: list[dict[str, Any]] = []
@@ -175,6 +176,8 @@ class FakeSSM:
     def describe(self, **request: Any) -> Any:
         """DescribeParameters: names and types, never a value; first an empty page, which a filtered call may return."""
         self.reads.append(request)
+        if self.fail_lookup is not None:
+            raise self.fail_lookup
         [named] = request["ParameterFilters"]
         assert named.keys() == {"Key", "Option", "Values"} and (named["Key"], named["Option"]) == ("Name", "Equals")
         yield {"Parameters": [], "NextToken": "t"}
@@ -758,8 +761,8 @@ KEY, OWNER = "/aztec-agent-mcp-staging/client-keys/tester", "/aztec-agent-mcp-st
 RECORD = json.dumps({"name": "Test Person", "user_id": USER})
 
 
-def own(*extra: str, user: str = USER) -> list[str]:
-    return ["own", *issue(*extra, user=user)[1:]]
+def own(*extra: str, label: str = "tester", user: str = USER) -> list[str]:
+    return ["own", *issue(*extra, label=label, user=user)[1:]]
 
 
 def test_own_writes_only_the_owner_of_a_label_whose_key_exists(
@@ -801,6 +804,26 @@ def test_own_never_overwrites_an_owner(
     assert deployctl.main(own("--apply", "--target", "staging")) == code
     captured = capsys.readouterr()
     assert said in (captured.out if code == 0 else captured.err) and host.ssm.puts == []
+
+
+@pytest.mark.parametrize("error", [FakeError("AccessDeniedException", "on UFAKE1"), RuntimeError("UFAKE1")])
+def test_own_refuses_a_failed_key_lookup_naming_only_its_code(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], error: Exception
+) -> None:
+    host.ssm.fail_lookup = error
+    assert deployctl.main(own("--apply", "--target", "staging")) == 2
+    err = capsys.readouterr().err
+    assert f"looking up {KEY}: {deployctl.code(error)}" in err and "UFAKE1" not in err and host.ssm.puts == []
+
+
+def test_the_commissioning_label_never_takes_an_owner(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for argv in (own(label=deployctl.COMMISSION), issue(label=deployctl.COMMISSION)):
+        assert deployctl.main([*argv, "--apply", "--target", "staging"]) == 2
+        assert "never takes an owner" in capsys.readouterr().err
+    assert host.sessions == []
+    assert deployctl.main(["issue", "--env", "staging", "--label", deployctl.COMMISSION, "--no-owner"]) == 0
 
 
 @pytest.mark.parametrize(
@@ -855,7 +878,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 448
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 457
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 
