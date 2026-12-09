@@ -85,7 +85,7 @@ def accepted(relctl: Path, line: str, tmp: Path) -> list[tuple[Any, ...]]:
     for name in ("setup", "deploy", "teardown", "expect"):
         setattr(module, name, stub(name))
     argv = shlex.split(line)
-    assert argv[:2] == ["/usr/bin/python3", "-I"]
+    assert argv[:2] == ["/usr/bin/python3", "-IB"]
     with open(tmp / "lock", "w") as lock, contextlib.redirect_stdout(io.StringIO()):  # keep RESULT off the capture
         argv[argv.index("--lock-fd") + 1] = str(lock.fileno())
         assert module.main(argv[3:], tmp / "host") == 0
@@ -123,6 +123,16 @@ def test_the_deploy_frame_delivers_the_release_and_relctl_accepts_deploy_and_tea
 ) -> None:
     record_state(host, {"kit": host.kit, "kit_commit": host.commit, "commit": None})
     script, _, _ = dry(capsys, "deploy", "--env", "staging", "--commit", host.commit)
+    missing = run(script, tmp_path, LIST)  # kit K is not installed: the frame refuses before running anything
+    assert (missing.returncode, missing.stdout.splitlines()) == (
+        1,
+        [f'RESULT {{"result":"refused","reason":"kit {host.kit} is not installed: run setup first"}}'],
+    )
+    assert list((tmp_path / "var" / "incoming").iterdir()) == []  # and its trap removed the run dir
+    installed = tmp_path / "opt" / "kits" / host.kit
+    installed.mkdir(parents=True)
+    for name in deployctl.KIT:
+        shutil.copyfile(ROOT / "deploy" / name, installed / name)
     ran = run(script, tmp_path, LIST)  # deploy's payload is exactly the package and its requirements, never the kit
     package = git(deployctl.ROOT, "ls-files", "aztec_agent_mcp").split()
     assert (ran.returncode, ran.stdout.split()) == (0, sorted([*package, "requirements.host.txt"])), ran.stderr
