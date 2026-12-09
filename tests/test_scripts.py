@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -40,7 +41,7 @@ SAMPLES = [
 
 
 @needs_gitleaks
-def test_each_rule_flags_its_samples(tmp_path):
+def test_each_rule_flags_its_samples(tmp_path: Path) -> None:
     samples, report = tmp_path / "samples", tmp_path / "report.json"
     samples.mkdir()
     for n, (_, sample) in enumerate(SAMPLES):
@@ -53,8 +54,28 @@ def test_each_rule_flags_its_samples(tmp_path):
     assert {(f"{n}.txt", rule) for n, (rule, _) in enumerate(SAMPLES)} <= found
 
 
+@dataclass(frozen=True)
+class Repo:
+    path: Path
+    env: dict[str, str]
+
+    def __call__(self, *command: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(command, cwd=self.path, env=self.env, capture_output=True, text=True, check=False)
+
+    def git(self, *args: str) -> str:
+        result = self("git", *args)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    def commit(self, name: str, text: str, message: str = "change") -> str:
+        (self.path / name).write_text(text + "\n")
+        self.git("add", name)
+        self.git("commit", "-q", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+
 @pytest.fixture
-def repo(tmp_path):
+def repo(tmp_path: Path) -> Repo:
     env = {
         "PATH": os.environ["PATH"],
         "HOME": str(tmp_path),
@@ -65,31 +86,16 @@ def repo(tmp_path):
         "GIT_COMMITTER_NAME": "test",
         "GIT_COMMITTER_EMAIL": "test@example.invalid",
     }
-
-    def run(*command: str) -> subprocess.CompletedProcess:
-        return subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True, check=False)
-
-    def git(*args: str) -> str:
-        result = run("git", *args)
-        assert result.returncode == 0, result.stderr
-        return result.stdout.strip()
-
-    def commit(name: str, text: str, message: str = "change") -> str:
-        (tmp_path / name).write_text(text + "\n")
-        git("add", name)
-        git("commit", "-q", "-m", message)
-        return git("rev-parse", "HEAD")
-
-    git("init", "-q", "-b", "main")
-    run.git, run.commit = git, commit
-    return run
+    repo = Repo(tmp_path, env)
+    repo.git("init", "-q", "-b", "main")
+    return repo
 
 
-def scan(repo, scope: str) -> subprocess.CompletedProcess:
+def scan(repo: Repo, scope: str) -> subprocess.CompletedProcess[str]:
     return repo(str(SCAN), scope)
 
 
-def flagged(result: subprocess.CompletedProcess) -> None:
+def flagged(result: subprocess.CompletedProcess[str]) -> None:
     # Exit 1 alone could be gitleaks failing; its summary line proves it found something.
     assert result.returncode == 1, result.stderr
     assert "leaks found: 1" in result.stderr
@@ -104,21 +110,21 @@ def flagged(result: subprocess.CompletedProcess) -> None:
         ("HEAD", "usage:"),
     ],
 )
-def test_scan_refuses_a_range_it_cannot_resolve_or_that_is_empty(repo, scope, refusal):
+def test_scan_refuses_a_range_it_cannot_resolve_or_that_is_empty(repo: Repo, scope: str, refusal: str) -> None:
     repo.commit("a.txt", "clean")
     result = scan(repo, scope)
     assert result.returncode != 0
     assert refusal in result.stderr
 
 
-def test_scan_refuses_a_repository_without_commits(repo):
+def test_scan_refuses_a_repository_without_commits(repo: Repo) -> None:
     result = scan(repo, "--all")
     assert result.returncode != 0
     assert "no commits in --all" in result.stderr
 
 
 @needs_gitleaks
-def test_a_value_added_only_in_a_merge_is_flagged(repo):
+def test_a_value_added_only_in_a_merge_is_flagged(repo: Repo) -> None:
     repo.commit("README", "clean")
     repo.git("checkout", "-q", "-b", "topic")
     repo.commit("topic.txt", "clean")
@@ -133,7 +139,7 @@ def test_a_value_added_only_in_a_merge_is_flagged(repo):
 
 
 @needs_gitleaks
-def test_a_value_only_in_a_commit_message_is_flagged(repo):
+def test_a_value_only_in_a_commit_message_is_flagged(repo: Repo) -> None:
     base = repo.commit("README", "clean")
     repo.commit("notes.txt", "clean", message=f"fix the path {HOME_PATH}")
     flagged(scan(repo, f"{base}..HEAD"))

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any
 
 import httpx
 import pytest
+from starlette.types import ASGIApp, Message
 
 from agent_keys import issue
 from dev.fake_slack import FakeSlack, guard_sockets
@@ -36,23 +38,27 @@ class Server:
     async def call(self, label: str, tool: str, **arguments: Any) -> dict[str, Any]:
         result = await self._tool(label, tool, arguments)
         assert not result["isError"], result
-        return json.loads(result["content"][0]["text"])
+        data: dict[str, Any] = json.loads(result["content"][0]["text"])
+        return data
 
     async def error(self, label: str, tool: str, **arguments: Any) -> str:
         result = await self._tool(label, tool, arguments)
         assert result["isError"], result
-        return result["content"][0]["text"].removeprefix(f"Error executing tool {tool}: ")
+        text: str = result["content"][0]["text"]
+        return text.removeprefix(f"Error executing tool {tool}: ")
 
     async def _tool(self, label: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         response = await self.rpc(self.keys[label], "tools/call", {"name": tool, "arguments": arguments})
         assert response.status_code == 200, response.text
-        return response.json()["result"]
+        result: dict[str, Any] = response.json()["result"]
+        return result
 
 
 @asynccontextmanager
-async def app_lifespan(app):
-    incoming, outgoing = asyncio.Queue(), asyncio.Queue()
-    task = asyncio.create_task(
+async def app_lifespan(app: ASGIApp) -> AsyncIterator[None]:
+    incoming: asyncio.Queue[Message] = asyncio.Queue()
+    outgoing: asyncio.Queue[Message] = asyncio.Queue()
+    task = asyncio.ensure_future(
         app({"type": "lifespan", "asgi": {"version": "3.0"}, "state": {}}, incoming.get, outgoing.put)
     )
     await incoming.put({"type": "lifespan.startup"})
@@ -66,17 +72,17 @@ async def app_lifespan(app):
 
 
 @pytest.fixture
-def anyio_backend():
+def anyio_backend() -> str:
     return "asyncio"
 
 
 @pytest.fixture
-def fake():
+def fake() -> FakeSlack:
     return FakeSlack(token=TOKEN, channel=CHANNEL, seed=1)
 
 
 @pytest.fixture(autouse=True)
-def confined(fake):
+def confined(fake: FakeSlack) -> Iterator[None]:
     # The server reports an exception from its Slack client as a tool error, so a violation
     # it swallowed is caught here.
     with guard_sockets(fake):
@@ -85,7 +91,7 @@ def confined(fake):
 
 
 @pytest.fixture
-async def server(anyio_backend, fake, tmp_path):
+async def server(anyio_backend: str, fake: FakeSlack, tmp_path: Path) -> AsyncIterator[Server]:
     keys_dir = tmp_path / "keys"
     keys = {label: issue(keys_dir, label) for label in ("alice", "bob")}
     async with httpx.AsyncClient(transport=fake.transport) as upstream:

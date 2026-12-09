@@ -18,11 +18,13 @@ import tempfile
 import time
 import traceback
 from pathlib import Path
+from typing import Any, NoReturn
 
 import httpx
 import httpx2
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
+from mcp.types import TextContent
 
 from agent_keys import issue
 from dev.serve import ORIGIN, VIOLATION_EXIT
@@ -57,14 +59,17 @@ def describe(error: Exception) -> str:
     return "".join(traceback.format_exception(error))
 
 
-async def call(client: Client, tool: str, **arguments) -> dict:
+async def call(client: Client, tool: str, **arguments: Any) -> dict[str, Any]:
     result = await client.call_tool(tool, arguments)
-    text = result.content[0].text
-    check(not result.is_error, f"{tool} failed: {text}")
-    return json.loads(text)
+    content = result.content[0]
+    if not isinstance(content, TextContent):
+        raise SmokeFailure(f"{tool} returned {content.type} content")
+    check(not result.is_error, f"{tool} failed: {content.text}")
+    data: dict[str, Any] = json.loads(content.text)
+    return data
 
 
-async def wait_ready(url: str, child: subprocess.Popen) -> None:
+async def wait_ready(url: str, child: subprocess.Popen[bytes]) -> None:
     async with httpx.AsyncClient(trust_env=False, timeout=1) as http:
         while True:
             check(child.poll() is None, f"server exited during startup with status {child.returncode}")
@@ -74,7 +79,7 @@ async def wait_ready(url: str, child: subprocess.Popen) -> None:
             await asyncio.sleep(0.05)
 
 
-async def exercise(url: str, keys: dict[str, str], child: subprocess.Popen) -> None:
+async def exercise(url: str, keys: dict[str, str], child: subprocess.Popen[bytes]) -> None:
     await wait_ready(url, child)
 
     def headers(label: str) -> dict[str, str]:
@@ -112,7 +117,7 @@ async def exercise(url: str, keys: dict[str, str], child: subprocess.Popen) -> N
         check(misdirected.status_code == 421, f"request for another host got HTTP {misdirected.status_code}")
 
 
-def start(run_dir: Path, keys_dir: Path) -> tuple[subprocess.Popen, str]:
+def start(run_dir: Path, keys_dir: Path) -> tuple[subprocess.Popen[bytes], str]:
     # The socket is bound and listening before the server starts, so no port can be lost to
     # another process between choosing it and serving on it.
     with socket.create_server(("127.0.0.1", 0)) as listener, (run_dir / "serve.log").open("wb") as log:
@@ -130,7 +135,7 @@ def start(run_dir: Path, keys_dir: Path) -> tuple[subprocess.Popen, str]:
         return child, f"http://127.0.0.1:{listener.getsockname()[1]}/mcp"
 
 
-def stop(child: subprocess.Popen, kill_at: float) -> int | None:
+def stop(child: subprocess.Popen[bytes], kill_at: float) -> int | None:
     """SIGTERM the server's process group, SIGKILL it at `kill_at`; its exit status, or None if it outlives both."""
     if child.poll() is None:
         os.killpg(child.pid, signal.SIGTERM)
@@ -144,7 +149,7 @@ def stop(child: subprocess.Popen, kill_at: float) -> int | None:
         return None
 
 
-def interrupt(*_):
+def interrupt(*_: object) -> NoReturn:
     raise KeyboardInterrupt
 
 

@@ -4,6 +4,7 @@ import runpy
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, NoReturn
 
 import pytest
 
@@ -22,21 +23,21 @@ class AlreadyExistsError(Exception):
 class StubSSM:
     exceptions = SimpleNamespace(ParameterNotFound=NotFoundError, ParameterAlreadyExists=AlreadyExistsError)
 
-    def __init__(self):
-        self.written = []
+    def __init__(self) -> None:
+        self.written: list[dict[str, Any]] = []
 
-    def get_parameter(self, Name, **_):
+    def get_parameter(self, Name: str, **_: object) -> NoReturn:
         raise NotFoundError(Name)
 
-    def put_parameter(self, **parameter):
+    def put_parameter(self, **parameter: Any) -> None:
         self.written.append(parameter)
 
-    def get_paginator(self, _):
+    def get_paginator(self, _: str) -> SimpleNamespace:
         return SimpleNamespace(paginate=lambda **_: [{"Parameters": []}])
 
 
 @pytest.fixture
-def ssm(monkeypatch):
+def ssm(monkeypatch: pytest.MonkeyPatch) -> StubSSM:
     stub = StubSSM()
     monkeypatch.setitem(sys.modules, "boto3", SimpleNamespace(client=lambda *_, **__: stub))
     # The script owns /etc/aztec-agent-mcp/keys on the host; keep the test off the filesystem.
@@ -45,12 +46,12 @@ def ssm(monkeypatch):
     return stub
 
 
-def run(monkeypatch, *argv):
+def run(monkeypatch: pytest.MonkeyPatch, *argv: str) -> None:
     monkeypatch.setattr(sys, "argv", ["sync_keys.py", *argv])
     runpy.run_path(str(ROOT / "sync_keys.py"), run_name="__main__")
 
 
-def test_initial_seeds_exactly_the_given_labels(monkeypatch, ssm):
+def test_initial_seeds_exactly_the_given_labels(monkeypatch: pytest.MonkeyPatch, ssm: StubSSM) -> None:
     run(monkeypatch, "initial")
     assert ssm.written == []
     run(monkeypatch, "initial", "alpha", "beta")
@@ -64,7 +65,7 @@ def test_initial_seeds_exactly_the_given_labels(monkeypatch, ssm):
 
 
 @pytest.mark.parametrize("argv", [("initial", "alpha", "../Bad"), ("issue", "alpha", "beta")])
-def test_invalid_label_writes_nothing(monkeypatch, ssm, argv):
+def test_invalid_label_writes_nothing(monkeypatch: pytest.MonkeyPatch, ssm: StubSSM, argv: tuple[str, ...]) -> None:
     with pytest.raises(SystemExit) as exit_info:
         run(monkeypatch, *argv)
     assert exit_info.value.code == 2

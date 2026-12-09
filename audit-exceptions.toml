@@ -1,0 +1,10 @@
+# Known vulnerabilities that scripts/audit.py lets pass. Every other one fails the audit.
+#
+# Each entry needs exactly these three keys. An entry applies through its expiry date, at
+# most 90 days ahead, and is ignored after it, so the audit fails again until it is renewed
+# or the dependency is fixed. Any id OSV knows works, aliases included (GHSA, CVE, PYSEC).
+#
+# [[exception]]
+# id = "GHSA-xxxx-xxxx-xxxx"
+# reason = "Why this service cannot reach the vulnerable code, and what ends the exception."
+# expires = 2027-03-31

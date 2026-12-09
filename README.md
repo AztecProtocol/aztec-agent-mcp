@@ -32,12 +32,13 @@ Use Streamable HTTP at `https://agents-mcp.aztec.foundation/mcp`. Set the `Autho
 You need [uv](https://docs.astral.sh/uv/) 0.13.12 (`pyproject.toml` requires that version) and Python 3.12. Nothing below needs a secret or reaches Slack: the tests and the local server run against a fake Slack on loopback.
 
 ```sh
-scripts/check.sh                       # lint, format, tests, then the smoke over HTTP: one verdict in seconds
+scripts/check.sh                       # lint, format, strict types, tests, then the smoke over HTTP: one verdict in seconds
 uv run python -m dev.serve             # the real server against a fake Slack; prints a URL, keys and a client config
 scripts/scan-commits.sh main..HEAD     # gitleaks over your commits, with this repository's rules
 scripts/lint-actions.sh                # actionlint and shellcheck
+scripts/audit.py                       # every locked package against known vulnerabilities (OSV); exceptions in audit-exceptions.toml
 ```
 
 The host installs `requirements.txt` with `pip install --only-binary=:all:`; `pyproject.toml` lists the same pins, and `uv.lock` resolves to the versions the host runs.
 
-CI runs three workflows on every pull request: `server` (job `status` passes when both the uv check and an install made the way the host makes it pass), `gitleaks` (job `scan`, every new commit) and `actionlint` (job `actionlint`).
+CI runs five workflows on every pull request: `server` (job `status` passes when both the uv check and an install made the way the host makes it pass), `gitleaks` (job `scan`, every new commit), `actionlint` (job `actionlint`), `audit` (job `audit`, also weekly) and `pr-title` (job `title`: the title must be a conventional commit header such as `fix(scope): summary`, because the squash merge makes it the commit subject).
