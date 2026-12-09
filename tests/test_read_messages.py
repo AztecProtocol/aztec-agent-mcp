@@ -27,15 +27,38 @@ async def test_a_typed_label_on_a_second_line_reads_as_its_author(server: Server
     assert "work" not in post and "kind" not in post
 
 
-async def test_a_person_reads_as_a_person_and_only_your_owner_is_yours(server: Server, fake: FakeSlack) -> None:
+@pytest.mark.parametrize("subtype", [None, "thread_broadcast"])
+async def test_a_person_reads_as_a_person_and_only_your_owner_is_yours(
+    server: Server, fake: FakeSlack, subtype: str | None
+) -> None:
     sent = await server.call("alice", "send_message", text="question")
-    fake.add("go ahead <@UALICE1>", user="UBOB1", thread_ts=sent["ts"])
+    fake.add("go ahead <@UALICE1>", user="UBOB1", thread_ts=sent["ts"], **({"subtype": subtype} if subtype else {}))
     for label, mine in (("bob", True), ("alice", False), ("carol", False)):
         thread = (await server.call(label, "read_messages", thread_ts=sent["ts"]))["messages"]
         assert thread[1]["from"] == {"kind": "person", "user_id": "UBOB1"}
         assert thread[1]["is_my_owner"] is mine
         assert thread[1]["text"] == "go ahead <@UALICE1>"
         assert thread[0]["is_my_owner"] is False
+
+
+async def test_a_persons_broadcast_reply_reads_in_the_channel_as_a_reply_and_once_in_its_thread(
+    server: Server, fake: FakeSlack
+) -> None:
+    sent = await server.call("alice", "send_message", text="question")
+    ts = str(fake.add("go ahead", user="UBOB1", thread_ts=sent["ts"], subtype="thread_broadcast")["ts"])
+    reply = f"{WORKSPACE}/archives/{CHANNEL}/p{ts.replace('.', '')}?thread_ts={sent['ts']}&cid={CHANNEL}"
+    shown = {
+        "ts": ts,
+        "thread_ts": sent["ts"],
+        "text": "go ahead",
+        "from": {"kind": "person", "user_id": "UBOB1"},
+        "is_my_owner": True,
+        "permalink": reply,
+    }
+    assert await newest(server) == shown
+    thread = (await server.call("bob", "read_messages", thread_ts=sent["ts"]))["messages"]
+    assert [message["ts"] for message in thread] == [sent["ts"], ts]
+    assert thread[1] == shown
 
 
 UNNAMED = frozenset({"channels:history", "chat:write"})
@@ -73,7 +96,20 @@ async def test_each_post_is_named_after_its_own_label_and_reads_as_this_apps(ser
         ({"user": "UBOB1", "metadata": work("bob")}, {"kind": "person", "user_id": "UBOB1"}),
         ({"user": "UBOB1", "app_id": "AOTHER"}, {"kind": "system"}),
         ({"user": "UBOB1", "subtype": "channel_join"}, {"kind": "system"}),
-        ({"user": "UBOB1", "subtype": "thread_broadcast"}, {"kind": "system"}),
+        ({"user": "UBOB1", "subtype": "thread_broadcast"}, {"kind": "person", "user_id": "UBOB1"}),
+        # Neither can yet be told from another app's upload or chat.meMessage, which carry a human-looking user.
+        ({"user": "UBOB1", "subtype": "file_share", "bot_id": None}, {"kind": "system"}),
+        ({"user": "UBOB1", "subtype": "me_message"}, {"kind": "system"}),
+        ({"user": "UBOB1", "subtype": "thread_broadcast", "app_id": "AOTHER"}, {"kind": "system"}),
+        ({"user": "UBOB1", "subtype": "thread_broadcast", "bot_profile": {"id": "BOTHER"}}, {"kind": "system"}),
+        (
+            {"user": "UBOB1", "subtype": "thread_broadcast", "bot_id": "BOTHER"},
+            {"kind": "other_app", "bot_id": "BOTHER"},
+        ),
+        ({"user": "UBOB1", "subtype": ["thread_broadcast"]}, {"kind": "system"}),
+        ({"user": SLACKBOT, "subtype": "thread_broadcast"}, {"kind": "system"}),
+        ({"user": BOT_USER, "subtype": "thread_broadcast"}, {"kind": "system"}),
+        ({"user": "", "subtype": "thread_broadcast"}, {"kind": "system"}),
         ({"user": SLACKBOT}, {"kind": "system"}),
         ({"user": BOT_USER}, {"kind": "system"}),
         ({"user": ""}, {"kind": "system"}),
