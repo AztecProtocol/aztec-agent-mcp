@@ -80,6 +80,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+class ReadTimeoutError(TimeoutError):
+    """As botocore raises a read timeout: with a `response` attribute that is None."""
+
+    response = None
+
+
 class ClientError(Exception):
     """botocore's shape: the message may carry anything."""
 
@@ -273,6 +279,9 @@ def test_secrets_never_reach_the_output(world: World, capsys: pytest.CaptureFixt
     world.error = ClientError(f"denied while reading {KEY}")
     code, checks = commission(world, capsys)
     assert (code, checks[-1]["name"], checks[-1]["detail"]) == (1, "mcp", "AccessDeniedException")
+    world.error = ReadTimeoutError("Read timeout on endpoint URL")
+    code, checks = commission(world, capsys)
+    assert (code, checks[-1]["name"], checks[-1]["detail"]) == (1, "mcp", "ReadTimeoutError")
     world.error, world.history = None, {"ok": True, "messages": []}
     code, checks = commission(world, capsys)
     assert (code, checks[-1]["name"]) == (1, "token")
