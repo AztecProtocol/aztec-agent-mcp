@@ -1,5 +1,5 @@
-"""Install the root kit from a payload: `python3 -I - <payload> <kit digest> <commit>`, this file fed on stdin. Root
-unpacks no tree: it reads four named regular members, checks the reviewed digest, and renames a full dir in place."""
+"""Install the root kit: `python3 -I - <payload> <kit> <commit>`, this file on stdin. Root unpacks no tree: it reads
+four named regular members, checks the reviewed digest, and renames a full dir in place."""
 
 import gzip
 import hashlib
@@ -21,24 +21,24 @@ def refuse(reason: str) -> NoReturn:
 
 
 payload, kit, commit = sys.argv[1:4]
-with gzip.open(payload) as stream:
-    raw = stream.read(2**20 + 1)
-if len(raw) > 2**20:
-    refuse("payload is over 1 MiB uncompressed")
 files: dict[str, bytes] = {}
-with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
-    for member in tar.getmembers():
-        if member.name in NAMES:
-            reader = tar.extractfile(member)
-            unusual = member.name in files or not member.isreg() or member.issparse() or member.size > 2**18
-            if unusual or reader is None:
-                refuse(f"kit member {member.name} is not one plain file under 256 KiB")
-            files[member.name] = reader.read()
-if set(files) != set(NAMES):
-    refuse("the payload lacks a kit file")
-listing = "".join(f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n" for name in NAMES)
-if hashlib.sha256(listing.encode()).hexdigest() != kit:
-    refuse("the kit files do not match the reviewed digest")
+try:
+    with gzip.open(payload) as stream:
+        raw = stream.read(2**20 + 1)
+    if len(raw) > 2**20:
+        refuse("payload is over 1 MiB uncompressed")
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tar:  # "r:": nothing nested decompresses past the cap
+        for member in tar.getmembers():
+            if member.name in NAMES:
+                unusual = member.name in files or not member.isreg() or member.issparse() or member.size > 2**18
+                if unusual or (reader := tar.extractfile(member)) is None:  # checked first: a link is never followed
+                    refuse(f"kit member {member.name} is not one plain file under 256 KiB")
+                files[member.name] = reader.read()
+except (OSError, EOFError, tarfile.TarError):
+    refuse("the payload is not a readable gzip tar")
+listing = "".join(f"{hashlib.sha256(files[name]).hexdigest()}  {name}\n" for name in NAMES if name in files)
+if set(files) != set(NAMES) or hashlib.sha256(listing.encode()).hexdigest() != kit:
+    refuse("the payload's kit files are not the reviewed ones")
 os.makedirs(BASE, mode=0o755, exist_ok=True)
 if not os.path.isdir(os.path.join(BASE, kit)):
     fresh = tempfile.mkdtemp(dir=BASE, prefix=".new-")

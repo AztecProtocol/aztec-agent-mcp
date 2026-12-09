@@ -7,6 +7,7 @@ for it only `status` runs here. Prints one `RESULT <json>` line last.
 """
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import importlib
@@ -38,6 +39,9 @@ REPO = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}"  # exactly what th
 LEGACY_UPSTREAM = "127.0.0.1:8765"
 MAIN_CADDYFILE = "{\n    admin off\n    auto_https disable_redirects\n}\nimport aztec-agent-mcp*.caddy\n"
 DROPIN = "[Service]\nOOMScoreAdjust=-500\n"
+INTERPRETER = "/usr/bin/python3.12"
+OWNER = (0, 0)
+BUILDS = ("systemctl", "list-units", "--state=active,activating,deactivating", "--no-legend", "amcp-build-*")
 PRIVATE = "10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 fc00::/7 fe80::/10"
 STAGING_LIMITS = f"""IPAddressDeny=localhost {PRIVATE}
 IPAddressAllow=127.0.0.53
@@ -118,11 +122,15 @@ def write(path: Path, text: str, mode: int = 0o644) -> bool:
     if path.is_file() and not path.is_symlink() and path.read_text() == text:
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".")
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-        os.fchmod(f.fileno(), mode)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".")  # a dot name: never matched by `aztec-agent-mcp*.caddy`
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            os.fchmod(f.fileno(), mode)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
     return True
 
 
@@ -202,6 +210,10 @@ WantedBy=sockets.target
 """
 
 
+def app_units(env: Env) -> dict[str, str]:
+    return {f"{env.unit}.service": service_unit(env), f"{env.unit}.socket": socket_unit(env)}
+
+
 def keys_units(env: Env, kit: Path) -> dict[str, str]:
     service = f"""[Unit]
 Description=Mirror aztec-agent-mcp ({env.name}) keys and owners
@@ -229,7 +241,7 @@ def probe(url: str, method: str, expect: int, seconds: int) -> None:
                 status = response.status
         except urllib.error.HTTPError as error:
             status = error.code
-        except OSError:
+        except Exception:  # refused, reset or malformed: not up yet
             status = 0
         if status == expect:
             return
@@ -245,7 +257,10 @@ def apply_caddy(env: Env, changes: dict[str, str | None], probes: list[tuple[str
     saved = {n: (env.caddy / n).read_text() if (env.caddy / n).is_file() else None for n in names}
     wanted = {n: changes.get(n, saved[n]) for n in names}
     if wanted == saved:
-        return
+        with contextlib.suppress(Refused):  # Caddy may serve other bytes than these: restart onto them below
+            for check in probes:
+                probe(*check)
+            return
     with tempfile.TemporaryDirectory() as tmp:
         for item in env.caddy.glob("*"):
             if item.is_file():
@@ -258,10 +273,11 @@ def apply_caddy(env: Env, changes: dict[str, str | None], probes: list[tuple[str
         if sh("caddy", "validate", "--config", *validate, check=False).returncode:
             raise Refused("refused", "candidate Caddy configuration does not validate")
     dropin = env.units / "caddy.service.d" / "aztec-agent-mcp.conf"
-    had = dropin.is_file()
+    had = dropin.read_text() if dropin.is_file() else None
 
     def install(files: dict[str, str | None]) -> None:
-        for name, text in files.items():
+        # Fragments first, then the Caddyfile, then removals: a Caddyfile on disk never imports a missing fragment.
+        for name, text in sorted(files.items(), key=lambda item: (item[1] is None, item[0] == "Caddyfile")):
             if text is None:
                 (env.caddy / name).unlink(missing_ok=True)
             else:
@@ -274,13 +290,14 @@ def apply_caddy(env: Env, changes: dict[str, str | None], probes: list[tuple[str
         install(wanted)
         for url, method, expect, seconds in probes:
             probe(url, method, expect, seconds)
-    except Refused as failure:
+    except (Refused, OSError) as failure:
         try:
-            if not had:
-                dropin.unlink(missing_ok=True)
+            dropin.unlink(missing_ok=True)
+            if had is not None:
+                write(dropin, had)
             install(saved)
             probe(*probes[0])
-        except Refused:
+        except (Refused, OSError):
             raise Refused("broken", f"Caddy did not come back after restoring: {failure}") from failure
         raise
     env.checks.append({"name": "caddy", "ok": True, "ms": 0, "detail": "restarted"})
@@ -301,36 +318,35 @@ def verify(env: Env, phase: str) -> None:
 class Snap:
     current: str | None
     previous: str | None
-    unit: str | None
+    units: dict[str, str | None]
 
 
 def snapshot(env: Env) -> Snap:
-    unit = env.units / f"{env.unit}.service"
-    return Snap(env.target("current"), env.target("previous"), unit.read_text() if unit.is_file() else None)
+    units = {n: (env.units / n).read_text() if (env.units / n).is_file() else None for n in app_units(env)}
+    return Snap(env.target("current"), env.target("previous"), units)
 
 
-def kit_of(env: Env) -> str:
+def kit_of(env: Env) -> str | None:
     pointer = env.at(f"/opt/aztec-agent-mcp-host/{env.name}.kit")
-    return os.readlink(pointer).rsplit("/", 1)[-1] if pointer.is_symlink() else "none"
+    return os.readlink(pointer).rsplit("/", 1)[-1] if pointer.is_symlink() else None
 
 
 def expect(env: Env, kit: str | None, current: str | None = None) -> None:
-    if kit is not None and kit != kit_of(env):
-        raise Refused("stale", f"installed kit is {kit_of(env)}, the reviewed script expected {kit}")
+    if kit is not None and kit != (kit_of(env) or "none"):
+        raise Refused("stale", f"installed kit is {kit_of(env) or 'none'}, the reviewed script expected {kit}")
     if current is not None and current != (env.target("current") or "none"):
         raise Refused("stale", "the current release is not the one the reviewed script expected")
-    builds = sh("systemctl", "list-units", "--state=active", "--plain", "--no-legend", "amcp-build-*", check=False)
-    if builds.stdout.strip():
+    if sh(*BUILDS).stdout.strip():
         raise Refused("busy", "a build unit is still running")
-
-
-INTERPRETER = "/usr/bin/python3.12"
-OWNER = (0, 0)
 
 
 def seal(c: Path) -> None:
     """Refuse anything a build could plant for root to follow, then hand the tree to root, read-only for others."""
-    for top, dirs, files in os.walk(c):
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    for top, dirs, files in os.walk(c, onerror=fail):
         for name in dirs + files:
             p = Path(top) / name
             rel, st = p.relative_to(c).as_posix(), p.lstat()
@@ -344,7 +360,7 @@ def seal(c: Path) -> None:
             if not (regular or stat.S_ISDIR(st.st_mode)) or (regular and st.st_nlink > 1):
                 raise Refused("failed", f"unexpected node in the build: {rel}")
             os.lchown(p, *OWNER)
-            os.chmod(p, stat.S_IMODE(st.st_mode) & ~0o022)
+            os.chmod(p, stat.S_IMODE(st.st_mode) & 0o755)
     done = c / ".complete"
     if done.is_symlink() or not done.is_file():
         raise Refused("failed", "the build did not complete")
@@ -423,9 +439,11 @@ def deploy(env: Env, commit: str, payload: Path | None) -> str:
     """Build `commit` unless it is sealed here, then switch to it. Redeploying the previous commit is the rollback."""
     snap = snapshot(env)
     release = env.rel / "releases" / commit
-    if snap.current == commit and sealed(release):
-        verify(env, "local")
-        return "unchanged"
+    if snap.current == commit and sealed(release) and snap.units == app_units(env):
+        with contextlib.suppress(Refused):  # `current` names C, but another process may serve: switch again below
+            verify(env, "local")
+            verify(env, "public")
+            return "unchanged"
     if shutil.disk_usage(env.rel).free < 400 * 2**20:
         raise Refused("refused", "less than 400 MB free")
     sh("systemctl", "start", f"{env.unit}-keys.service")
@@ -440,8 +458,7 @@ def deploy(env: Env, commit: str, payload: Path | None) -> str:
 
 def switch(env: Env, snap: Snap, commit: str) -> str:
     try:
-        changed = write(env.units / f"{env.unit}.service", service_unit(env))
-        if write(env.units / f"{env.unit}.socket", socket_unit(env)) or changed:
+        if sum(write(env.units / name, text) for name, text in app_units(env).items()):  # sum, not any: write all
             sh("systemctl", "daemon-reload")
         if snap.current and snap.current != commit:
             link(env.rel / "previous", f"releases/{snap.current}")
@@ -456,7 +473,7 @@ def switch(env: Env, snap: Snap, commit: str) -> str:
             if old.name not in keep:
                 shutil.rmtree(old, ignore_errors=True)  # never follows links; releases/ is root's alone
         return "deployed"
-    except Refused as failure:
+    except (Refused, OSError) as failure:
         recover(env, snap)
         raise Refused("rolled_back" if snap.current else "failed", str(failure)) from failure
 
@@ -464,24 +481,25 @@ def switch(env: Env, snap: Snap, commit: str) -> str:
 def recover(env: Env, snap: Snap) -> None:
     """Put back the units and pointers `snap` saw; with no earlier release, leave the environment stopped and empty."""
     if snap.current is None:
-        sh("systemctl", "disable", "--now", f"{env.unit}.service", f"{env.unit}.socket", check=False)
-        for path in (env.rel / "current", env.rel / "previous", env.units / f"{env.unit}.service"):
+        sh("systemctl", "disable", "--now", *snap.units, check=False)
+        for path in [env.rel / "current", env.rel / "previous", *(env.units / name for name in snap.units)]:
             path.unlink(missing_ok=True)
-        (env.units / f"{env.unit}.socket").unlink(missing_ok=True)
         sh("systemctl", "daemon-reload")
         return
-    if snap.unit is not None:
-        write(env.units / f"{env.unit}.service", snap.unit)
-    sh("systemctl", "daemon-reload")
-    link(env.rel / "current", f"releases/{snap.current}")
-    if snap.previous:
-        link(env.rel / "previous", f"releases/{snap.previous}")
-    else:
-        (env.rel / "previous").unlink(missing_ok=True)
-    sh("systemctl", "restart", f"{env.unit}.service")
     try:
+        for name, text in snap.units.items():
+            if text is not None:
+                write(env.units / name, text)
+        sh("systemctl", "daemon-reload")
+        link(env.rel / "current", f"releases/{snap.current}")
+        if snap.previous:
+            link(env.rel / "previous", f"releases/{snap.previous}")
+        else:
+            (env.rel / "previous").unlink(missing_ok=True)
+        sh("systemctl", "restart", f"{env.unit}.service")
         verify(env, "local")
-    except Refused as failure:
+        verify(env, "public")
+    except (Refused, OSError) as failure:
         raise Refused("broken", "recovery did not come back healthy") from failure
 
 
@@ -490,14 +508,10 @@ def admin_open() -> bool:
         return admin.connect_ex(("127.0.0.1", 2019)) == 0
 
 
-def ensure_user(name: str) -> None:
-    if sh("id", "-u", name, check=False).returncode:
-        sh("useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", name)
-
-
 def fetch_token(env: Env) -> None:
     path = env.cfg / "slack-bot-token"
     if path.is_file():
+        os.chmod(path, 0o600)  # a token placed by hand keeps no looser mode
         return
     try:
         ssm = importlib.import_module("boto3").client("ssm", region_name="eu-west-2")
@@ -516,9 +530,7 @@ def rendered(env: Env, repo: str, kit: Path) -> dict[Path, str]:
     production = Env("production", env.root)
     return {
         env.cfg / "config.toml": config_toml(env, repo),
-        **{env.units / name: text for name, text in keys_units(env, kit).items()},
-        env.units / f"{env.unit}.service": service_unit(env),
-        env.units / f"{env.unit}.socket": socket_unit(env),
+        **{env.units / name: text for name, text in (keys_units(env, kit) | app_units(env)).items()},
         env.caddy / "Caddyfile": MAIN_CADDYFILE,
         production.fragment: site(production.host, LEGACY_UPSTREAM),
         env.fragment: site(env.host, f"unix/{env.sock}"),
@@ -534,7 +546,20 @@ def setup(env: Env, repo: str) -> str:
     live = main.read_text() if main.is_file() else None
     if live not in (MAIN_CADDYFILE, LEGACY_CADDYFILE):
         raise Refused("refused", "the live Caddyfile is neither the legacy one nor ours")
-    ensure_user(f"amcp-build-{env.name}")
+    production_host = str(ENVS["production"]["host"])
+    production = Env("production", env.root).fragment
+    changes: dict[str, str | None] = {
+        env.fragment.name: site(env.host, f"unix/{env.sock}"),
+        "Caddyfile": MAIN_CADDYFILE,
+    }
+    if live == LEGACY_CADDYFILE or not production.is_file():  # a split Caddyfile never stands without production's
+        changes[production.name] = site(production_host, LEGACY_UPSTREAM)
+    probes = [(f"https://{production_host}/mcp", "POST", 401, 60), (f"https://{env.host}/", "GET", 404, 120)]
+    apply_caddy(env, changes, probes)
+    if admin_open():
+        raise Refused("failed", "the Caddy admin endpoint is still open")
+    if sh("id", "-u", builder := f"amcp-build-{env.name}", check=False).returncode:
+        sh("useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", builder)
     for path in (env.rel / "releases", env.cfg / "keys", env.cfg / "owners"):
         path.mkdir(parents=True, exist_ok=True)
         for p in (path, path.parent):
@@ -554,27 +579,20 @@ def setup(env: Env, repo: str) -> str:
         sh("systemctl", "daemon-reload")
         raise Refused("failed", "the key mirror failed; previous keys units restored")
     sh("systemctl", "enable", "--now", f"{env.unit}-keys.timer")
-    production_host = str(ENVS["production"]["host"])
-    changes: dict[str, str | None] = {env.fragment.name: site(env.host, f"unix/{env.sock}")}
-    if live == LEGACY_CADDYFILE:
-        changes |= {
-            "Caddyfile": MAIN_CADDYFILE,
-            Env("production").fragment.name: site(production_host, LEGACY_UPSTREAM),
-        }
-    probes = [(f"https://{production_host}/mcp", "POST", 401, 60), (f"https://{env.host}/", "GET", 404, 120)]
-    apply_caddy(env, changes, probes)
-    if admin_open():
-        raise Refused("failed", "the Caddy admin endpoint is still open")
     link(env.at(f"/opt/aztec-agent-mcp-host/{env.name}.kit"), f"kits/{KIT.name}")
     return "ok"
 
 
 def teardown(env: Env) -> str:
-    """Stop and unregister the environment and drop its Caddy site; releases, config and keys stay on disk."""
+    """Stop and unregister the environment, drop its pointers and Caddy site; releases, config and keys stay on disk."""
     units = [f"{env.unit}-keys.timer", f"{env.unit}-keys.service", f"{env.unit}.service", f"{env.unit}.socket"]
-    sh("systemctl", "disable", "--now", *units, check=False)
-    for unit in units:
-        (env.units / unit).unlink(missing_ok=True)
+    for unit in units:  # one by one: a missing unit file fails the whole call before `--now` stops anything
+        sh("systemctl", "disable", "--now", unit, check=False)
+    if any(sh("systemctl", "is-active", u, check=False).stdout.strip() not in ("inactive", "failed") for u in units):
+        raise Refused("broken", "a staging unit did not stop; its files are kept")
+    pointers = [env.rel / "current", env.rel / "previous", env.at(f"/opt/aztec-agent-mcp-host/{env.name}.kit")]
+    for path in [*(env.units / unit for unit in units), *pointers]:
+        path.unlink(missing_ok=True)
     sh("systemctl", "daemon-reload")
     apply_caddy(env, {env.fragment.name: None}, [(f"https://{ENVS['production']['host']}/mcp", "POST", 401, 60)])
     return "ok"
@@ -584,7 +602,7 @@ def status(env: Env) -> dict[str, Any]:
     """Read-only: creates no file; a non-blocking shared probe of the host lock tells whether an action is running."""
     kit = kit_of(env)
     commit = env.at(f"/opt/aztec-agent-mcp-host/kits/{kit}/COMMIT")
-    busy = False
+    busy = bool(sh(*BUILDS).stdout.strip())
     try:
         with open(env.at("/run/aztec-agent-mcp-host.lock")) as lock:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -647,12 +665,12 @@ def main(argv: list[str] | None = None, root: Path = Path("/")) -> int:
             out |= status(env)
             out["result"] = "ok"
         code = 0
-    except Refused as stop:
-        out["result"], out["reason"] = stop.result, str(stop)[:300]
-        code = 75 if stop.result == "busy" else 1
+    except (Refused, OSError) as stop:
+        out["result"], out["reason"] = getattr(stop, "result", "failed"), str(stop)[:300]
+        code = 75 if out["result"] == "busy" else 1
     out |= {"commit": env.target("current"), "previous": env.target("previous"), "kit": kit_of(env)}
-    out["checks"] = env.checks
-    print("RESULT " + json.dumps(out, separators=(",", ":"))[:2000])
+    out["checks"] = env.checks[-16:]  # the latest explain the result; every field is bounded, so the line is too
+    print("RESULT " + json.dumps(out, separators=(",", ":")))
     return code
 
 

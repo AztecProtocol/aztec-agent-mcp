@@ -22,7 +22,7 @@ TOKEN = "xoxb-fake-token-secret-0002"
 PID = 4321
 HOSTNAME = "staging.example.org"
 ROOT = "/srv/aztec-agent-mcp-staging"
-REACTIONS = "channels:history,chat:write,reactions:read,reactions:write"
+SCOPES = "channels:history,chat:write"
 ARGV = ["--env", "staging", "--other", "unix:/run/aztec-agent-mcp/app.sock", "--production-channel", "C0CQ5LPDJ5V"]
 # ss can name one holder twice on a line; the second line is production's listener.
 SS = (
@@ -95,7 +95,7 @@ class World:
     parameters: list[dict[str, str]]
     error: Exception | None = None
     ss: str = SS
-    scopes: str = REACTIONS
+    scopes: str = SCOPES
     history: dict[str, Any] = field(default_factory=lambda: {"ok": False, "error": "not_in_channel"})
     ssm_calls: list[dict[str, Any]] = field(default_factory=list)
     output: str = ""
@@ -146,7 +146,8 @@ def world(tmp_path: Path) -> Iterator[World]:
     (cfg / "slack-bot-token").write_text(TOKEN + "\n")
     (tmp_path / "etc/aztec-agent-mcp/keys").mkdir(parents=True)
     (tmp_path / "etc/aztec-agent-mcp/keys/alice").write_text("b" * 64 + "\n")
-    (tools := tmp_path / ROOT[1:] / "current/aztec_agent_mcp/tools").mkdir(parents=True)
+    (tools := tmp_path / ROOT[1:] / "releases/0123abc/aztec_agent_mcp/tools").mkdir(parents=True)
+    (tmp_path / ROOT[1:] / "current").symlink_to("releases/0123abc")
     for name in ("__init__", "read_messages", "send_message", "whoami"):
         (tools / f"{name}.py").touch()
     (proc := tmp_path / f"proc/{PID}").mkdir(parents=True)
@@ -175,15 +176,17 @@ def commission(world: World, capsys: pytest.CaptureFixture[str], *argv: str) -> 
     return code, checks
 
 
-@pytest.mark.parametrize("scopes", ["chat:write,channels:history", REACTIONS])
+@pytest.mark.parametrize("scopes", ["chat:write,channels:history", "channels:history, chat:write"])
 def test_a_healthy_staging_release_passes_every_local_check(
     world: World, capsys: pytest.CaptureFixture[str], scopes: str
 ) -> None:
     world.scopes = scopes
+    for env in ("aztec-agent-mcp", "aztec-agent-mcp-staging"):  # a mirror's temporary file is never a digest
+        (world.fs / "etc" / env / "keys/.tmp0").write_text("")
     code, checks = commission(world, capsys)
     assert code == 0, checks
     assert [check["name"] for check in checks] == ["ready", "mcp", "separation", "token"]
-    assert repr(sorted(scopes.split(","))) in checks[-1]["detail"]
+    assert "['channels:history', 'chat:write']" in checks[-1]["detail"]
     path = "/aztec-agent-mcp-staging/client-keys"
     assert world.ssm_calls == [{"Path": path, "Recursive": False, "WithDecryption": True}]
     bearer = "Bearer " + KEY
@@ -196,6 +199,12 @@ def test_a_healthy_staging_release_passes_every_local_check(
     assert session == {("2025-11-25", "session-1")}
     assert [headers["Authorization"] for headers, _ in world.production.seen] == [bearer]
     assert KEY not in world.output and TOKEN not in world.output
+
+
+def repoint(world: World) -> None:
+    """`current` names another release than the one the process was started from."""
+    (world.fs / ROOT[1:] / "current").unlink()
+    (world.fs / ROOT[1:] / "current").symlink_to("releases/fedcba")
 
 
 @pytest.mark.parametrize(
@@ -211,11 +220,10 @@ def test_a_healthy_staging_release_passes_every_local_check(
             lambda w: (w.fs / "etc/aztec-agent-mcp/keys/copy").write_text("a" * 64), "separation", "1 key", id="shared"
         ),
         pytest.param(lambda w: setattr(w, "scopes", "chat:write"), "token", "['chat:write']", id="required-missing"),
-        pytest.param(
-            lambda w: setattr(w, "scopes", REACTIONS + ",channels:read"), "token", "channels:read", id="extra"
-        ),
+        pytest.param(lambda w: setattr(w, "scopes", SCOPES + ",reactions:read"), "token", "1 unexpected", id="extra"),
         pytest.param(lambda w: setattr(w, "history", {"ok": True}), "token", "answered ok", id="production-readable"),
         pytest.param(lambda w: setattr(w, "ss", SS.replace("pid=1,", "pid=2,", 1)), "ready", "PID 1", id="holders"),
+        pytest.param(repoint, "ready", "does not run fedcba", id="current-moved-without-a-restart"),
     ],
 )
 def test_a_broken_invariant_fails_its_check_and_stops_the_run(

@@ -16,7 +16,7 @@ from typing import Any, NamedTuple
 from urllib.request import HTTPSHandler, OpenerDirector, Request
 
 REQUIRED = {"channels:history", "chat:write"}  # the staging token holds all of these, and nothing outside ALLOWED
-ALLOWED = REQUIRED | {"reactions:read", "reactions:write"}
+ALLOWED = set(REQUIRED)
 INIT = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "commissioning", "version": "1"}}
 JSON = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
 
@@ -92,7 +92,8 @@ def checks(args: argparse.Namespace, host: Host) -> Iterator[str]:
     proc, venv = host.fs / f"proc/{pid}", f"{root}/current/venv/bin/python"
     need((proc / "exe").readlink() == Path("/usr/bin/python3.12"), f"PID {pid} does not run /usr/bin/python3.12")
     need((proc / "cmdline").read_bytes().split(b"\0")[0] == venv.encode(), f"PID {pid} was not started as {venv}")
-    need((cwd := (proc / "cwd").readlink()).parent == Path(root, "releases"), f"PID {pid} runs no release")
+    current = Path(root, "releases", (host.fs / root[1:] / "current").readlink().name)
+    need((cwd := (proc / "cwd").readlink()) == current, f"PID {pid} does not run {current.name}, the current release")
     yield f"anonymous 401; PID {pid} runs release {cwd.name} and shares {sock} with PID 1 alone"
     yield "mcp"
     paginator = host.client("ssm", region_name="eu-west-2").get_paginator("get_parameters_by_path")
@@ -106,12 +107,15 @@ def checks(args: argparse.Namespace, host: Host) -> Iterator[str]:
     want = {path.stem for path in tools} - (set() if config.get("send_message") is True else {"send_message"})
     names = {tool["name"] for tool in call("tools/list", {})["tools"]}
     need(names == want, f"tools/list lacks {sorted(want - names)} and has {len(names - want)} unexpected")
-    need(not call("tools/call", {"name": "read_messages", "arguments": {}}).get("isError"), "read_messages failed")
+    need(
+        not call("tools/call", {"name": "read_messages", "arguments": {"limit": 1}}).get("isError"),
+        "read_messages failed",
+    )
     yield f"initialize, the release's {len(names)} tools, and read_messages"
     yield "separation"
     other = (args.other if args.env == "staging" else None) or "none"  # production never sends its key
     peer = host.fs / "etc" / ("aztec-agent-mcp" if args.env == "staging" else "aztec-agent-mcp-staging")
-    keys = [{p.read_text().strip() for p in (d / "keys").glob("*") if p.is_file()} for d in (cfg, peer)]
+    keys = [{p.read_text().strip() for p in (d / "keys").glob("[!.]*") if p.is_file()} for d in (cfg, peer)]
     need(not keys[0] & keys[1], f"{len(keys[0] & keys[1])} key digests are in both environments")
     status = 401 if other == "none" else rpc("initialize", INIT, auth, other)[0]
     need(status == 401, f"{other} answered staging's commission key with HTTP {status}")
@@ -122,11 +126,13 @@ def checks(args: argparse.Namespace, host: Host) -> Iterator[str]:
         bearer = {"Authorization": "Bearer " + token}
         granted = host.urlopen(Request("https://slack.com/api/auth.test", headers=bearer), timeout=20).headers
         scopes = sorted({scope.strip() for scope in granted.get("x-oauth-scopes", "").split(",")})
-        need(REQUIRED <= set(scopes) <= ALLOWED, f"token scopes {scopes}")  # all of REQUIRED, nothing outside ALLOWED
+        shown = f"{sorted(set(scopes) & ALLOWED)} and {len(set(scopes) - ALLOWED)} unexpected"
+        need(REQUIRED <= set(scopes) <= ALLOWED, f"token scopes {shown}")  # all of REQUIRED, nothing outside ALLOWED
         url = f"https://slack.com/api/conversations.history?channel={channel}&limit=1"
         error = json.loads(host.urlopen(Request(url, headers=bearer), timeout=20).read(65536)).get("error")
-        need(channel and error in ("not_in_channel", "channel_not_found"), f"{channel} answered {error or 'ok'}")
-        yield f"scopes {scopes}; production's channel {channel}: {error}"
+        refused = error in ("not_in_channel", "channel_not_found")
+        need(channel and refused, f"{channel} answered {'ok' if error is None else 'another error'}")
+        yield f"scopes {shown}; production's channel {channel}: {error}"
 
 
 def main(argv: list[str] | None = None, host: Host | None = None) -> int:
@@ -138,11 +144,10 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
     args = parser.parse_args(argv)
     if host is None:  # one wall-clock deadline over every call, retry and read
         signal.alarm(60)
-        boto3: Any = importlib.import_module("boto3")  # apt's, on the host
         opener = OpenerDirector()  # HTTPS only, with no redirect, proxy or error handler: every answer comes back as is
         opener.add_handler(HTTPSHandler())
         run = functools.partial(subprocess.check_output, text=True, timeout=20)
-        host = Host(Path("/"), run, boto3.client, opener.open)
+        host = Host(Path("/"), run, importlib.import_module("boto3").client, opener.open)  # apt's boto3
     steps, results = checks(args, host), list[dict[str, Any]]()
     for name in steps:  # each check yields its name as it starts, then its detail once it passes
         start = time.monotonic()

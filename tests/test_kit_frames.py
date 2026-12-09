@@ -22,6 +22,10 @@ from tests.test_deployctl import REPO, git, record_state, write_local
 from tests.test_deployctl import dry_run as dry
 
 ROOT = Path(__file__).resolve().parent.parent
+LIST = (
+    '/usr/bin/python3 -I -c "import sys, tarfile; print(*sorted(tarfile.open(sys.argv[1]).getnames()), sep=chr(10))"'
+    ' "$d/p.tgz"'
+)
 HOST_PATHS = {"/var/lib/aztec-agent-mcp-host": "var", "/opt/aztec-agent-mcp-host": "opt", "/run/": "run/"}
 
 
@@ -101,8 +105,8 @@ def test_the_setup_frame_installs_the_real_kit_and_relctl_accepts_its_line(
         relctl.Env("staging"), REPO, Path("/opt/aztec-agent-mcp-host/kits", host.kit)
     ).items():
         assert f"== {path} sha256 {hashlib.sha256(text.encode()).hexdigest()}\n{text}" in notes
-    ran = run(script, tmp_path, "echo kit in place")
-    assert (ran.returncode, ran.stdout) == (0, "kit in place\n"), ran.stderr
+    ran = run(script, tmp_path, LIST)  # setup's payload is exactly the four kit files, never the package
+    assert (ran.returncode, ran.stdout.split()) == (0, sorted(deployctl.KIT)), ran.stderr
     installed = tmp_path / "opt" / "kits" / host.kit
     expected = {name: (ROOT / "deploy" / name).read_bytes() for name in deployctl.KIT}
     assert {p.name: p.read_bytes() for p in installed.iterdir()} == {**expected, "COMMIT": f"{host.commit}\n".encode()}
@@ -119,10 +123,9 @@ def test_the_deploy_frame_delivers_the_release_and_relctl_accepts_deploy_and_tea
 ) -> None:
     record_state(host, {"kit": host.kit, "kit_commit": host.commit, "commit": None})
     script, _, _ = dry(capsys, "deploy", "--env", "staging", "--commit", host.commit)
-    check = "import sys, tarfile; n = tarfile.open(sys.argv[1]).getnames(); print(sorted({m.split('/')[0] for m in n}))"
-    ran = run(script, tmp_path, f'/usr/bin/python3 -I -c "{check}" "$d/p.tgz"')
-    members = sorted(["aztec_agent_mcp", "requirements.host.txt", *deployctl.KIT])  # build keeps the first two only
-    assert (ran.returncode, ran.stdout) == (0, f"{members}\n"), ran.stderr
+    ran = run(script, tmp_path, LIST)  # deploy's payload is exactly the package and its requirements, never the kit
+    package = git(deployctl.ROOT, "ls-files", "aztec_agent_mcp").split()
+    assert (ran.returncode, ran.stdout.split()) == (0, sorted([*package, "requirements.host.txt"])), ran.stderr
     kit = ROOT / "deploy" / "relctl.py"
     assert accepted(kit, script.rstrip("\n").split("\n")[-1], tmp_path) == [
         ("expect", "staging", host.kit, "none"),

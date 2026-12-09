@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 
 from aztec_agent_mcp import keys as package
+from aztec_agent_mcp import owners as package_owners
 
 ROOT = Path(__file__).resolve().parent.parent
 PREFIX = "/aztec-agent-mcp-staging"
@@ -103,6 +104,39 @@ def host(tmp_path: Path) -> Host:
     host.keys.mkdir()
     host.owners.mkdir()
     return host
+
+
+def test_a_fresh_host_settles_owners_before_keys_and_mirrors_ownerless_labels(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    order: list[str] = []
+    write = sync_keys.write
+
+    def recorded(path: Path, text: str) -> None:
+        order.append(f"{path.parent.name}/{path.name}")
+        write(path, text)
+
+    monkeypatch.setattr(sync_keys, "write", recorded)
+    labels = ("agent-a", "agent-b", "commission", "test-noowner")
+    owned = {label: owner("Owner", "UOWNER") for label in labels[:2]}
+    ssm = StubSSM(keys=[{label: key(label) for label in labels}], owners=[owned])
+    for _ in range(2):  # the second sync rewrites no owner and refuses nothing
+        assert host.refresh(ssm) == 0
+    assert order == ["owners/agent-a.json", "owners/agent-b.json", *[f"keys/{label}" for label in labels] * 2]
+    assert sorted(p.name for p in host.owners.iterdir()) == ["agent-a.json", "agent-b.json"]
+    assert capsys.readouterr().err == ""
+
+
+def test_a_label_never_changes_hands(host: Host, capsys: pytest.CaptureFixture[str]) -> None:
+    (host.keys / "alpha").write_text(digest("alpha"))
+    kept = {"alpha.json": owner_file("Alpha", "UALPHA"), "retired.json": owner_file("Retired", "URETIRED")}
+    for name, text in kept.items():
+        (host.owners / name).write_text(text)
+    keys = {label: key(label) for label in ("alpha", "retired", "commission")}
+    assert host.refresh(StubSSM(keys=[keys], owners=[{"alpha": owner("Other", "UOTHER")}])) == 0
+    assert host.files() == {"keys/commission": digest("commission"), **{f"owners/{n}": t for n, t in kept.items()}}
+    err = capsys.readouterr().err
+    assert "refused to reassign owner of alpha" in err and "withheld key alpha" in err and "withheld key retired" in err
 
 
 def test_keys_publish_with_or_without_an_owner_and_stale_ones_go(host: Host) -> None:
@@ -199,6 +233,7 @@ def test_a_retired_label_keeps_its_owner_file(host: Host) -> None:
 def test_patterns_match_the_package() -> None:
     assert sync_keys.LABEL.pattern == package.LABEL.pattern
     assert sync_keys.SECRET.pattern == package.SECRET.pattern
+    assert sync_keys.USER_ID.pattern == package_owners.USER_ID.pattern and package_owners.NAME_MAX == 80
 
 
 @pytest.mark.parametrize(("env", "suffix"), [("production", ""), ("staging", "-staging")])

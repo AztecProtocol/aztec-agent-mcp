@@ -24,7 +24,6 @@ def fetch(ssm: Any, path: str, decrypt: bool) -> dict[str, str]:
 
 
 def write(path: Path, text: str) -> None:
-    """Replace path atomically with a root 0644 file holding text."""
     with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".", delete=False) as f:
         f.write(text)
         os.fchmod(f.fileno(), 0o644)
@@ -40,9 +39,8 @@ def owner(text: str | bytes) -> dict[str, str] | None:
     if not isinstance(record, dict) or record.keys() != {"name", "user_id"}:
         return None
     name, user_id = record["name"], record["user_id"]
-    if not (isinstance(name, str) and 0 < len(name) <= 80 and name.isprintable()):
-        return None
-    return record if isinstance(user_id, str) and USER_ID.fullmatch(user_id) else None
+    ok = isinstance(name, str) and 0 < len(name) <= 80 and name.isprintable() and isinstance(user_id, str)
+    return record if ok and USER_ID.fullmatch(user_id) else None
 
 
 def refresh(ssm: Any, prefix: str, keys_dir: Path, owners_dir: Path) -> int:
@@ -50,26 +48,12 @@ def refresh(ssm: Any, prefix: str, keys_dir: Path, owners_dir: Path) -> int:
     try:
         keys = fetch(ssm, f"{prefix}/client-keys", decrypt=True)
         owners = fetch(ssm, f"{prefix}/owners", decrypt=False)
-    except ssm.exceptions.ClientError as error:
-        # The message can quote request data; the code cannot.
-        print(f"sync_keys: read failed: {error.response.get('Error', {}).get('Code')}", file=sys.stderr)
+    except Exception as error:  # a message can quote request data; a code or a class cannot
+        code = getattr(error, "response", {}).get("Error", {}).get("Code") or type(error).__name__
+        print(f"sync_keys: read failed: {code}", file=sys.stderr)
         return 1
-    except Exception as error:
-        print(f"sync_keys: read failed: {type(error).__name__}", file=sys.stderr)
-        return 1
-    published: set[str] = set()
-    for label, value in keys.items():
-        name, _, secret = value.partition(".")
-        if name != label or not LABEL.fullmatch(label) or not SECRET.fullmatch(secret):
-            print(f"sync_keys: skipped invalid key {label!r}", file=sys.stderr)
-            continue
-        write(keys_dir / label, hashlib.sha256(secret.encode()).hexdigest() + "\n")
-        published.add(label)
-    # An invalid entry no longer holds the secret behind an old digest, so that digest goes too.
-    for path in keys_dir.iterdir():
-        if LABEL.fullmatch(path.name) and path.name not in published:
-            path.unlink(missing_ok=True)
-    # Owner files are never deleted: a retired label's file records whom it belonged to.
+    # Owners settle before keys, and their files are never deleted: a retired label's file records whom it belonged to.
+    accepted: set[str] = set()
     for label, value in owners.items():
         record = owner(value)
         if record is None or not LABEL.fullmatch(label):
@@ -79,8 +63,24 @@ def refresh(ssm: Any, prefix: str, keys_dir: Path, owners_dir: Path) -> int:
         current = path.read_bytes() if path.exists() else b""
         if (held := owner(current)) and held["user_id"] != record["user_id"]:
             print(f"sync_keys: refused to reassign owner of {label}; the old owner file is kept", file=sys.stderr)
-        elif current != text.encode():
+            continue
+        if current != text.encode():
             write(path, text)
+        accepted.add(label)
+    published: set[str] = set()
+    for label, value in keys.items():
+        name, _, secret = value.partition(".")
+        if name != label or not LABEL.fullmatch(label) or not SECRET.fullmatch(secret):
+            print(f"sync_keys: skipped invalid key {label!r}", file=sys.stderr)
+        elif label not in accepted and (owners_dir / f"{label}.json").exists():
+            print(f"sync_keys: withheld key {label}: its kept owner is not Parameter Store's", file=sys.stderr)
+        else:
+            write(keys_dir / label, hashlib.sha256(secret.encode()).hexdigest() + "\n")
+            published.add(label)
+    # A skipped or withheld entry no longer proves its label's holder, so an old digest for it goes too.
+    for path in keys_dir.iterdir():
+        if LABEL.fullmatch(path.name) and path.name not in published:
+            path.unlink(missing_ok=True)
     return 0
 
 

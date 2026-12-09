@@ -6,6 +6,7 @@ healthy (a release carrying `aztec_agent_mcp/BROKEN` never is), which is what `v
 """
 
 import contextlib
+import fnmatch
 import hashlib
 import importlib.util
 import io
@@ -15,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+from itertools import count
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, ClassVar
@@ -94,6 +96,9 @@ class Host:
             (venv / "lib64").symlink_to("lib")
             (venv / "bin/python").symlink_to(relctl.INTERPRETER)
             (venv / "bin/python3").symlink_to("python")
+            if "setuid" in self.fail:
+                (venv / "bin/tool").touch()
+                (venv / "bin/tool").chmod(0o4755)
         return 0, ""
 
     def systemctl(self, verb: str, units: list[str], now: bool) -> tuple[int, str]:
@@ -101,6 +106,8 @@ class Host:
             return 0, "amcp-build-staging-x.service loaded active running\n" if "build-unit" in self.fail else ""
         if verb == "is-active":
             return 0, "active\n" if units[0] in self.active | set(self.running) else "inactive\n"
+        if verb == "disable" and not all((self.staging.units / unit).is_file() for unit in units):
+            return 1, ""  # systemd fails the whole call, before `--now` stops anything, when one unit file is missing
         for unit in units:
             env = relctl.Env("staging" if unit.startswith(STAGING) else "production", self.root)
             if unit.endswith("-keys.service") and verb == "start":
@@ -109,6 +116,8 @@ class Host:
                 (env.cfg / "keys").mkdir(parents=True, exist_ok=True)
                 (env.cfg / "keys/commission").write_text("digest\n")
             elif (verb in ("stop", "disable") and now) or verb == "stop":
+                if "stuck" in self.fail:
+                    continue
                 self.running.pop(unit, None)
                 self.active.discard(unit)
             elif unit.endswith(".socket") and verb == "start":
@@ -123,7 +132,8 @@ class Host:
 
     def verify(self, env: Any, phase: str) -> None:
         release = self.running.get(f"{env.unit}.service")
-        broken = release is None or (env.rel / "releases" / release / "aztec_agent_mcp/BROKEN").exists()
+        broken = release is None or release != env.target("current") or (phase == "public" and "public" in self.fail)
+        broken = broken or (env.rel / "releases" / str(release) / "aztec_agent_mcp/BROKEN").exists()
         env.checks.append({"name": f"verify-{phase}", "ok": not broken, "ms": 0})
         if broken:
             raise relctl.Refused("failed", f"commissioning ({phase}) failed")
@@ -138,7 +148,11 @@ class Host:
 
 @pytest.fixture
 def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Host:
-    host = Host(tmp_path / "root")
+    return stand_in(tmp_path, monkeypatch)
+
+
+def stand_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "root") -> Host:
+    host = Host(tmp_path / name)
     interpreter = tmp_path / "python3.12"
     interpreter.touch()
     seams: dict[str, Any] = {"sh": host.sh, "verify": host.verify, "probe": host.probe, "admin_open": lambda: False}
@@ -178,9 +192,11 @@ def setup(host: Host, env: str = "staging") -> dict[str, Any]:
 
 def test_staging_setup_deploy_and_redeploy_of_the_previous_release(host: Host) -> None:
     assert setup(host)["result"] == "ok"
+    host.fail.add("setuid")
     assert ship(host, A)["result"] == "deployed"
     release = host.staging.rel / "releases" / A
     assert (release / ".complete").is_file() and not (release / "outside.txt").exists()
+    assert stat.S_IMODE((release / "venv/bin/tool").stat().st_mode) == 0o755  # the seal drops a planted setuid bit
     assert host.act("deploy", "--commit", A)["result"] == "unchanged"
     second = ship(host, B)
     assert (second["result"], second["commit"], second["previous"]) == ("deployed", B, A)
@@ -207,11 +223,35 @@ def test_staging_setup_deploy_and_redeploy_of_the_previous_release(host: Host) -
 def test_a_broken_release_rolls_back_to_the_running_one(host: Host) -> None:
     setup(host)
     ship(host, A)
-    unit = (host.staging.units / f"{STAGING}.service").read_text()
+    units = {name: f"# an older kit's\n{text}" for name, text in relctl.app_units(host.staging).items()}
+    for name, text in units.items():
+        (host.staging.units / name).write_text(text)
     result = ship(host, B, broken=True)
     assert (result["result"], result["code"], result["commit"], result["previous"]) == ("rolled_back", 1, A, None)
     assert host.running[f"{STAGING}.service"] == A
-    assert (host.staging.units / f"{STAGING}.service").read_text() == unit
+    assert {name: (host.staging.units / name).read_text() for name in units} == units
+
+
+def test_a_recovery_that_does_not_come_back_publicly_is_broken(host: Host) -> None:
+    setup(host)
+    ship(host, A)
+    host.fail.add("public")
+    assert (ship(host, B)["result"], host.running[f"{STAGING}.service"]) == ("broken", A)
+
+
+@pytest.mark.parametrize("drift", ["current-moved", "older-units"])
+def test_a_redeploy_of_the_current_commit_switches_when_the_host_drifted(host: Host, drift: str) -> None:
+    setup(host)
+    ship(host, A)
+    ship(host, B)
+    commit = A if drift == "current-moved" else B
+    if drift == "current-moved":  # killed after `current` moved, before the restart
+        relctl.link(host.staging.rel / "current", f"releases/{A}")
+    else:
+        (host.staging.units / f"{STAGING}.socket").write_text("[Socket]\n")
+    result = host.act("deploy", "--commit", commit)
+    assert (result["result"], result["commit"], host.running[f"{STAGING}.service"]) == ("deployed", commit, commit)
+    assert (host.staging.units / f"{STAGING}.socket").read_text() == relctl.socket_unit(host.staging)
 
 
 def test_a_failed_first_deploy_leaves_staging_stopped_and_empty(host: Host) -> None:
@@ -228,7 +268,7 @@ def test_production_runs_only_status(host: Host) -> None:
         assert (result["result"], result["code"]) == ("refused", 1)
     assert host.calls == []
     status = host.act("status", "--env", "production", lock=False)
-    assert (status["result"], status["caddyfile"], status["kit"]) == ("ok", "legacy", "none")
+    assert (status["result"], status["caddyfile"], status["kit"]) == ("ok", "legacy", None)
 
 
 def test_setup_refuses_an_unknown_caddyfile_before_changing_anything(host: Host) -> None:
@@ -246,6 +286,86 @@ def test_a_caddy_failure_leaves_the_live_tree_as_it_was(host: Host, fault: str, 
     assert (host.staging.caddy / "Caddyfile").read_text() == relctl.LEGACY_CADDYFILE
     assert not list(host.staging.units.glob("caddy.service.d/*"))
     assert host.restarts() == restarts
+
+
+class Killed(BaseException):
+    """A SIGKILL between two writes: nothing in relctl may catch it."""
+
+
+def test_a_kill_between_any_two_caddy_writes_leaves_production_served(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write, unlink, step = relctl.write, Path.unlink, {"at": 0, "kill": 0}
+
+    def cut(path: Path) -> None:
+        if path.parent.name in ("caddy", "caddy.service.d") and not path.name.startswith("."):
+            step["at"] += 1
+            if step["at"] == step["kill"]:
+                raise Killed
+
+    def writing(path: Path, text: str, mode: int = 0o644) -> bool:
+        cut(path)
+        return bool(write(path, text, mode))
+
+    def unlinking(path: Path, missing_ok: bool = False) -> None:
+        cut(path)
+        unlink(path, missing_ok=missing_ok)
+
+    production = relctl.site(relctl.ENVS["production"]["host"], relctl.LEGACY_UPSTREAM)
+    for kill in count(1):
+        host = stand_in(tmp_path, monkeypatch, f"kill-{kill}")
+        monkeypatch.setattr(relctl, "write", writing)
+        monkeypatch.setattr(Path, "unlink", unlinking)
+        host.fail.add("probe")  # staging's probe fails, so the forward writes are followed by the restoring ones
+        step.update(at=0, kill=kill)
+        try:
+            setup(host)
+            break  # past the last write: every point, both directions, was cut
+        except Killed:
+            pass
+        caddy = {p.name: p.read_text() for p in host.staging.caddy.iterdir()}
+        fragment = caddy.get(relctl.Env("production", host.root).fragment.name)
+        assert caddy["Caddyfile"] == relctl.LEGACY_CADDYFILE or (
+            caddy["Caddyfile"] == relctl.MAIN_CADDYFILE and fragment == production
+        )
+        imported = {text for name, text in caddy.items() if fnmatch.fnmatchcase(name, "aztec-agent-mcp*.caddy")}
+        assert imported <= {production, relctl.site(host.staging.host, f"unix/{host.staging.sock}")}
+        host.fail.clear()
+        step["kill"] = 0
+        assert setup(host)["result"] == "ok"  # and a retry converges
+        assert {p: p.read_text() for p in host.staging.caddy.iterdir()} == {
+            p: t for p, t in relctl.rendered(host.staging, REPO, relctl.KIT).items() if p.parent == host.staging.caddy
+        }
+    assert kill > 8  # four writes forward, four restoring
+
+
+def test_a_temporary_file_never_matches_the_import_and_never_outlives_a_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names: list[str] = []
+
+    def replace(source: str, target: Path) -> None:
+        names.append(Path(source).name)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(relctl.os, "replace", replace)
+    with pytest.raises(OSError):
+        relctl.write(tmp_path / "aztec-agent-mcp.caddy", "example.org {\n}\n")
+    assert names and not fnmatch.fnmatchcase(names[0], "aztec-agent-mcp*.caddy") and names[0].startswith(".")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_key_mirror_failure_after_the_split_keeps_it_and_a_retry_converges(host: Host) -> None:
+    host.fail.add("keys")
+    result = setup(host)
+    assert (result["result"], result["kit"]) == ("failed", None)
+    assert (host.staging.caddy / "Caddyfile").read_text() == relctl.MAIN_CADDYFILE
+    assert relctl.Env("production", host.root).fragment.is_file() and host.staging.fragment.is_file()
+    assert not list(host.staging.units.glob(f"{STAGING}-keys.*"))
+    restarts = host.restarts()
+    host.fail.clear()
+    assert (setup(host)["result"], host.restarts()) == ("ok", restarts)
+    assert host.act("status", lock=False)["kit"] == relctl.KIT.name
 
 
 @pytest.mark.parametrize(
@@ -286,17 +406,43 @@ def test_stale_or_busy_refuses_before_acting(
             outcome = host.act("deploy", "--commit", B, "--payload", str(payload), lock=False)
         else:
             outcome = ship(host, B, *extra)
+        busy = host.act("status", lock=False)["busy"]
     assert (outcome["result"], outcome["code"], outcome["commit"]) == (result, code, A)
+    assert busy == (result == "busy")
     assert not (host.staging.rel / "releases" / B).exists()
 
 
-def test_teardown_removes_staging_and_keeps_production_and_data(host: Host) -> None:
+@pytest.mark.parametrize("deployed", [True, False])
+def test_teardown_removes_staging_and_keeps_production_and_data(host: Host, deployed: bool) -> None:
+    setup(host)
+    if deployed:
+        ship(host, A)
+    result = host.act("teardown")
+    assert (result["result"], result["commit"], result["kit"]) == ("ok", None, None)
+    assert not list(host.staging.units.glob(f"{STAGING}*")) and not host.staging.fragment.exists()
+    assert relctl.Env("production", host.root).fragment.is_file() and not host.running and not host.active
+    if deployed:
+        assert (host.staging.rel / "releases" / A / ".complete").is_file()
+        setup(host)
+        assert host.act("deploy", "--commit", A)["result"] == "deployed"  # the kept release, without a payload
+
+
+def test_teardown_keeps_every_file_when_a_unit_does_not_stop(host: Host) -> None:
     setup(host)
     ship(host, A)
-    assert host.act("teardown")["result"] == "ok"
-    assert not list(host.staging.units.glob(f"{STAGING}*")) and not host.staging.fragment.exists()
-    assert relctl.Env("production", host.root).fragment.is_file() and not host.running
-    assert (host.staging.rel / "releases" / A / ".complete").is_file()
+    host.fail.add("stuck")
+    result = host.act("teardown")
+    assert (result["result"], result["commit"], result["kit"]) == ("broken", A, relctl.KIT.name)
+    assert (host.staging.units / f"{STAGING}.service").is_file() and host.staging.fragment.is_file()
+
+
+def test_the_result_line_stays_whole_json_however_many_checks_ran(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    def status(env: Any) -> dict[str, Any]:
+        env.checks += [{"name": "verify-local", "ok": False, "ms": 0, "detail": "d" * 200}] * 40
+        return {}
+
+    monkeypatch.setattr(relctl, "status", status)
+    assert len(host.act("status", lock=False)["checks"]) == 16
 
 
 @pytest.mark.parametrize("fault", ["denied", "user-token"])
@@ -348,11 +494,13 @@ def kit_digest(files: dict[str, bytes]) -> str:
     return hashlib.sha256(listing.encode()).hexdigest()
 
 
-def extract(tmp_path: Path, members: list[Member], kit: str) -> subprocess.CompletedProcess[str]:
+def extract(tmp_path: Path, members: list[Member], kit: str, raw: bytes = b"") -> subprocess.CompletedProcess[str]:
     source = (ROOT / "deploy/kit_extract.py").read_text()
     local = source.replace('BASE = "/opt/aztec-agent-mcp-host/kits"', f"BASE = {str(tmp_path / 'kits')!r}")
     assert local != source
     payload = tgz(tmp_path / "kit.tgz", members)
+    if raw:
+        payload.write_bytes(raw)
     argv = [sys.executable, "-I", "-", str(payload), kit, A]
     return subprocess.run(argv, input=local, capture_output=True, text=True, check=False)
 
@@ -368,16 +516,18 @@ def test_kit_extract_installs_the_four_files_once(tmp_path: Path) -> None:
     assert {stat.S_IMODE(p.stat().st_mode) for p in installed} == {0o644}
 
 
-@pytest.mark.parametrize("case", ["symlink", "duplicate", "missing", "digest"])
+@pytest.mark.parametrize("case", ["symlink", "dangling", "duplicate", "missing", "digest", "unreadable"])
 def test_kit_extract_refuses_anything_but_the_reviewed_files(tmp_path: Path, case: str) -> None:
     members = [
         member(name, data) for name, data in KIT_FILES.items() if not (case == "missing" and name == "verify.py")
     ]
     if case == "symlink":
         members[1] = member("relctl.py", kind=tarfile.SYMTYPE, target="verify.py")
+    if case == "dangling":
+        members[1] = member("relctl.py", kind=tarfile.SYMTYPE, target="/etc/passwd")
     if case == "duplicate":
         members.append(member("relctl.py", b"# other\n"))
     kit = kit_digest({**KIT_FILES, "verify.py": b""}) if case == "digest" else kit_digest(KIT_FILES)
-    done = extract(tmp_path, members, kit)
+    done = extract(tmp_path, members, kit, b"\x1f\x8b not a gzip stream" if case == "unreadable" else b"")
     assert done.returncode == 1 and json.loads(done.stdout.removeprefix("RESULT "))["result"] == "refused"
     assert not (tmp_path / "kits").exists()  # refused before anything is written
