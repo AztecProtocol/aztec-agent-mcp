@@ -171,7 +171,7 @@ def test_a_post_has_no_empty_element_and_said_text_reads_back_exactly() -> None:
     blocks, text = render([line("[alice] ", ""), Quote("a\n\n> b")])
     assert blocks[0]["elements"] == [
         {"type": "rich_text_section", "elements": [{"type": "text", "text": "[alice] "}]},
-        {"type": "rich_text_quote", "elements": [{"type": "text", "text": "a\n\n&gt; b"}]},
+        {"type": "rich_text_quote", "elements": [{"type": "text", "text": "a\n\n> b"}]},
     ]
     assert text == "[alice] \n&gt; a\n&gt; \n&gt; &gt; b"
     for body in ([], [line("")], [Quote("")], [line(Link(links.pull("o/r", 1), ""))], [line("> x")], [line("a\nb")]):

@@ -4,7 +4,7 @@ import pytest
 
 from dev.fake_slack import BOT_ID, BOT_USER, EPOCH, REPO, FakeSlack
 from tests.conftest import Server
-from tests.support import HEADERS, HOSTILE, REACH, head, literal, ours, texts, update, work
+from tests.support import HEADERS, HOSTILE, REACH, head, ours, texts, update, work
 
 pytestmark = pytest.mark.anyio
 
@@ -89,7 +89,7 @@ async def test_a_hand_about_a_head_whose_label_has_no_owner_pages_the_callers_ow
     assert [
         leaf["user_id"] for leaf in hand.params["blocks"][0]["elements"][0]["elements"] if leaf["type"] == "user"
     ] == ["UALICE1"]
-    assert literal(HOSTILE) in texts(hand)
+    assert HOSTILE in texts(hand)
     assert users(fake) == []
     target, *_, pointer = await thread(server, theirs)
     leaves = [leaf for section in hand.params["blocks"][0]["elements"] for leaf in section["elements"]]
@@ -276,5 +276,5 @@ async def test_hostile_text_stays_literal(server: Server, fake: FakeSlack) -> No
     ts = head(fake, "alice")
     arguments = {**REACH, "ts": ts, "goal": HOSTILE[:140], "note": HOSTILE, "status": "needs_person"}
     await server.rpc(server.keys["alice"], "tools/call", {"name": "update_work", "arguments": arguments}, **HEADERS)
-    assert literal(HOSTILE) in texts(fake.calls[-1])
+    assert HOSTILE in texts(fake.calls[-1])
     assert users(fake) == ["UALICE1"]
