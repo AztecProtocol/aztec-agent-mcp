@@ -42,6 +42,9 @@ def test_conventional_titles_pass(title: str) -> None:
         "fix !: bang apart",
         'Revert "fix: something"',
         "fix: first line\nsecond line",
+        "fix: carriage\rreturn",
+        "fix: \x1b[31mred",
+        "fix: line\u2028separator",
         "docs: " + "x" * 95,
     ],
 )

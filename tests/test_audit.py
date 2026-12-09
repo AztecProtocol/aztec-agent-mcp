@@ -25,6 +25,7 @@ def test_an_exception_applies_through_its_expiry_date_and_not_after() -> None:
         entry(reason='""'),
         entry(reason="' '"),
         entry(vuln="--frozen"),
+        entry(vuln="GHSA--"),
         entry(vuln="GHSA-x --frozen"),
         entry(expires='"2027-02-01"'),
         entry(expires="2027-02-01T00:00:00Z"),

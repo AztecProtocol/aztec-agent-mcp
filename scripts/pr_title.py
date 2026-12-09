@@ -6,7 +6,9 @@ import re
 import sys
 
 TYPES = ("build", "chore", "ci", "docs", "feat", "fix", "perf", "refactor", "revert", "style", "test")
-HEADER = re.compile(rf"(?:{'|'.join(TYPES)})(?:\([a-z0-9][a-z0-9._/-]*\))?!?: \S.*")
+# One line, without control characters, so it is safe as a commit subject and in a terminal.
+SUMMARY = r"[^\s\x00-\x1f\x7f][^\x00-\x1f\x7f\x85\u2028\u2029]*"
+HEADER = re.compile(rf"(?:{'|'.join(TYPES)})(?:\([a-z0-9][a-z0-9._/-]*\))?!?: {SUMMARY}")
 MAX_LENGTH = 100
 
 

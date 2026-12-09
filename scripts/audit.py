@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 EXCEPTIONS = ROOT / "audit-exceptions.toml"
 MAX_DAYS = 90
 # Also keeps an id from being read as another uv option.
-VULN_ID = re.compile(r"[A-Z][A-Z0-9]*-[A-Za-z0-9-]+")
+VULN_ID = re.compile(r"[A-Z][A-Z0-9]*(?:-[A-Za-z0-9]+)+")
 
 
 def ignore_flags(text: str, today: datetime.date) -> list[str]:
