@@ -655,12 +655,13 @@ class FakeSlack:
 
     def _rows(self, head: dict[str, Any], kind: str) -> list[list[list[dict[str, Any]]]]:
         """Every line each row of a change may read, in the head's order, given the head as the change left it: its
-        pull request, its status reached from any other, its goal. A hand has no status row: its lead says it."""
+        pull request, its status reached from any other, its goal."""
         pr, (emoji, name) = head.get("pr"), SHOWN[head["status"]]
+        # Only a hand reaches needs person, and its lead says so, not a row.
         moved = [
             [_bold("Status:"), _plain(" "), _emoji(was), _plain(" → "), _emoji(emoji), _plain(f" {name}")]
             for was, _ in SHOWN.values()
-            if was != emoji and kind != "hand"
+            if was != emoji and kind != "hand" and head["status"] != "needs_person"
         ]
         return [
             [] if pr is None else [[_bold("PR:"), _plain(" "), self._pull(pr)]],

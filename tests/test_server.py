@@ -1280,6 +1280,83 @@ def test_fake_holds_a_hand_to_its_lead_whom_it_asks_about_what_and_its_rows(vari
     assert len(guard.violations) == 1 and SHAPE_WHY in guard.violations[0]
 
 
+def test_fake_refuses_a_change_that_reaches_needs_person() -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    raised = head(guard, "alice", "needs_person")
+    with pytest.raises(ConfinementViolation):
+        send(
+            guard, "chat.postMessage", change("alice", raised, moved("arrow_forward", "raised_hand", "Needs a person"))
+        )
+    assert len(guard.violations) == 1 and SHAPE_WHY in guard.violations[0]
+    # A change while a head waits for a person, of another field, is one update_work writes.
+    assert send(guard, "chat.postMessage", change("alice", raised))["ok"]
+
+
+BOLD = {"style": {"bold": True}}
+
+
+@pytest.mark.parametrize(
+    ("variant", "why"),
+    [
+        ("a change's quoted note", "never builds"),
+        ("a hand's quoted question", "never builds"),
+        ("a hand's mention", "never builds"),
+        ("a hand's about link", "never builds"),
+        ("a status row's emoji", "never builds"),
+        ("a PR row's link", "never builds"),
+        ("a refs line's link", "never builds"),
+        ("a note's text in italics", "never builds"),
+        ("a goal row's value", SHAPE_WHY),
+        ("a refs line's separator", SHAPE_WHY),
+        ("a note's text in bold", SHAPE_WHY),
+        ("a pointer's sentence", SHAPE_WHY),
+    ],
+)
+def test_fake_refuses_style_wherever_a_shape_names_none(variant: str, why: str) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    raised, working, other = (
+        head(guard, "alice", "needs_person"),
+        head(guard, "alice", "pr_open", pr=12),
+        head(guard, "bob"),
+    )
+    note = reply("alice", "note", working, thread_ts=working)
+    content = {
+        "a change's quoted note": built(
+            reply("alice", "change", working, thread_ts=working),
+            [
+                section(*byline("alice", "change"), plain(" "), *GOAL, *NOTE, BREAK),
+                {**QUOTE, "elements": [bold("why")]},
+            ],
+        ),
+        "a hand's quoted question": hand(guard, "alice", raised, "UALICE1"),
+        "a hand's mention": hand(guard, "alice", raised, "UALICE1", "UBOB1", about=other),
+        "a hand's about link": hand(guard, "alice", raised, "UALICE1", "UBOB1", about=other),
+        "a status row's emoji": change("alice", working, [*OPENED[:2], {**OPENED[2], **BOLD}, *OPENED[3:]]),
+        "a PR row's link": change("alice", working, [*PR_12[:2], {**PR_12[2], **BOLD}]),
+        "a refs line's link": built(note, [section(*byline("alice"), LONG, BREAK, *refs({**PULL, **BOLD}))]),
+        "a note's text in italics": built(note, [section(*byline("alice"), {**LONG, "style": {"italic": True}})]),
+        "a goal row's value": change("alice", working, [bold("Goal:"), bold(" a goal")]),
+        "a refs line's separator": built(
+            note, [section(*byline("alice"), LONG, BREAK, *refs(PULL, ISSUE)[:3], bold(" · "), ISSUE)]
+        ),
+        "a note's text in bold": built(note, [section(*byline("alice"), bold(LONG["text"]))]),
+    }.get(variant)
+    if content is None:
+        asked = send(guard, "chat.postMessage", hand(guard, "alice", raised, "UALICE1", "UBOB1", about=other))["ts"]
+        content = pointer("alice", raised, asked, other)
+        content["blocks"][0]["elements"][0]["elements"][3] |= BOLD
+    first, *rest = content["blocks"][0]["elements"]
+    if variant == "a hand's quoted question":
+        rest[0] = {**rest[0], "elements": [bold("why")]}
+    elif variant == "a hand's mention":
+        first["elements"][6] |= BOLD
+    elif variant == "a hand's about link":
+        first["elements"][10] |= BOLD
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", built(content, [first, *rest]))
+    assert len(guard.violations) == 1 and why in guard.violations[0]
+
+
 def test_fake_refuses_a_reply_marked_for_another_kind_or_not_at_all() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     working = head(guard, "alice")
