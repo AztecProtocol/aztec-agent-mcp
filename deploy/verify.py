@@ -45,9 +45,11 @@ class UnixHTTP(http.client.HTTPConnection):
 
 def checks(args: argparse.Namespace, host: Host) -> Iterator[str]:
     yield "ready" if args.phase == "local" else "public"
-    unit = "aztec-agent-mcp" + ("" if args.env == "production" else "-staging")
-    cfg, root, sock, auth = host.fs / "etc" / unit, f"/srv/{unit}", f"/run/{unit}/app.sock", dict[str, str]()
-    config, end = tomllib.loads((cfg / "config.toml").read_text()), time.monotonic() + 55  # CHECKS prints before 60 s
+    production = args.env == "production"
+    stem, unit = "aztec-agent-mcp" + ("" if production else "-staging"), f"aztec-agent-mcp-{args.env}"
+    cfg, root, sock, auth = host.fs / "etc" / stem, f"/srv/{stem}", f"/run/{stem}/app.sock", dict[str, str]()
+    config = tomllib.loads((cfg / ("release.toml" if production else "config.toml")).read_text())  # legacy: config.toml
+    end = time.monotonic() + 55  # CHECKS prints before 60 s
     hostname = config["public_origin"].removeprefix("https://")
 
     def rpc(method: str, params: Any, headers: dict[str, str], target: str = "", timeout: float = 20) -> Any:
@@ -97,9 +99,9 @@ def checks(args: argparse.Namespace, host: Host) -> Iterator[str]:
     yield f"anonymous 401; PID {pid} runs release {cwd.name} and shares {sock} with PID 1 alone"
     yield "mcp"
     paginator = host.client("ssm", region_name="eu-west-2").get_paginator("get_parameters_by_path")
-    pages = paginator.paginate(Path=f"/{unit}/client-keys", Recursive=False, WithDecryption=True)
+    pages = paginator.paginate(Path=f"/{stem}/client-keys", Recursive=False, WithDecryption=True)
     keys = [p["Value"] for page in pages for p in page["Parameters"] if p["Name"].endswith("/commission")]
-    need(keys, f"no /{unit}/client-keys/commission parameter")
+    need(keys, f"no /{stem}/client-keys/commission parameter")
     auth["Authorization"] = "Bearer " + keys[0]
     auth["MCP-Protocol-Version"] = str(call("initialize", INIT)["protocolVersion"])
     call("notifications/initialized")

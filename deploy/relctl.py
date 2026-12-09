@@ -2,8 +2,8 @@
 
 Root runs it as `/usr/bin/python3 -IB <kit>/relctl.py <action> --env staging ...` from a Run Command frame that already
 holds the host lock on fd 9. Release code never runs as root: `build` runs in an unprivileged transient unit, and every
-other action only moves files, renders units and calls systemd. Production still runs its pre-release-layout service;
-for it only `status` runs here. Prints one `RESULT <json>` line last.
+other action only moves files, renders units and calls systemd. Production adopts releases beside its legacy service,
+whose files are never written here, and can return to it with `restore-legacy`. Prints one `RESULT <json>` line last.
 """
 
 import argparse
@@ -37,6 +37,9 @@ ENVS: dict[str, dict[str, Any]] = {
 # GitHub owner/name for links; private, so it reaches the host only as `setup --repo`, never from this repository.
 REPO = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}"  # exactly what the service accepts as `repo`
 LEGACY_UPSTREAM = "127.0.0.1:8765"
+LEGACY = "aztec-agent-mcp"  # production's units before releases
+PROBE = (f"https://{ENVS['production']['host']}/mcp", "POST", 401, 60)  # production answers anonymous calls 401
+SLACK_ERRORS = {"invalid_auth", "not_authed", "account_inactive", "token_revoked", "ratelimited", "unreachable"}
 MAIN_CADDYFILE = "{\n    admin off\n    auto_https disable_redirects\n}\nimport aztec-agent-mcp*.caddy\n"
 DROPIN = "[Service]\nOOMScoreAdjust=-500\n"
 INTERPRETER = "/usr/bin/python3.12"
@@ -95,12 +98,14 @@ class Env:
 
     def __post_init__(self) -> None:
         self.suffix = "" if self.name == "production" else f"-{self.name}"
-        self.unit = f"aztec-agent-mcp{self.suffix}"
-        self.cfg, self.rel = self.at(f"/etc/{self.unit}"), self.at(f"/srv/{self.unit}")
-        self.sock = self.at(f"/run/{self.unit}/app.sock")
+        stem = f"aztec-agent-mcp{self.suffix}"  # paths; systemd names always carry the env, unlike production's legacy
+        self.unit = f"aztec-agent-mcp-{self.name}"
+        self.cfg, self.rel = self.at(f"/etc/{stem}"), self.at(f"/srv/{stem}")
+        self.config = self.cfg / ("release.toml" if self.name == "production" else "config.toml")  # legacy: config.toml
+        self.sock = self.at(f"/run/{stem}/app.sock")
         self.host = str(ENVS[self.name]["host"])
         self.units, self.caddy = self.at("/etc/systemd/system"), self.at("/etc/caddy")
-        self.fragment = self.caddy / f"{self.unit}.caddy"
+        self.fragment = self.caddy / f"{stem}.caddy"
 
     def at(self, path: str) -> Path:
         return self.root / path.lstrip("/")
@@ -176,7 +181,7 @@ Wants=network-online.target
 DynamicUser=yes
 WorkingDirectory={env.rel}/current
 LoadCredential=slack-bot-token:{env.cfg}/slack-bot-token
-ExecStart={env.rel}/current/venv/bin/python -m aztec_agent_mcp {env.cfg}/config.toml
+ExecStart={env.rel}/current/venv/bin/python -m aztec_agent_mcp {env.config}
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
@@ -212,6 +217,20 @@ WantedBy=sockets.target
 
 def app_units(env: Env) -> dict[str, str]:
     return {f"{env.unit}.service": service_unit(env), f"{env.unit}.socket": socket_unit(env)}
+
+
+def fragment(env: Env, release: bool) -> str:
+    """The env's Caddy site: to its socket, or to the port production's legacy service listens on."""
+    return site(env.host, f"unix/{env.sock}" if release else LEGACY_UPSTREAM)
+
+
+def upstream(env: Env) -> str:
+    text = env.fragment.read_text() if env.fragment.is_file() else ""
+    return {fragment(env, True): "unix", fragment(env, False): "tcp"}.get(text, "unknown")
+
+
+def active(unit: str) -> str:
+    return sh("systemctl", "is-active", unit, check=False).stdout.strip()
 
 
 def keys_units(env: Env, kit: Path) -> dict[str, str]:
@@ -250,15 +269,16 @@ def probe(url: str, method: str, expect: int, seconds: int) -> None:
         time.sleep(2)
 
 
-def apply_caddy(env: Env, changes: dict[str, str | None], probes: list[tuple[str, str, int, int]]) -> None:
+def apply_caddy(env: Env, changes: dict[str, str | None], probes: list[Any], force: bool = False) -> None:
     """Validate a copy of the candidate /etc/caddy tree, then install, restart and probe; on any failure put back
-    every file, the drop-in included, and restart. Nothing invalid ever sits in the live tree. probes[0]: production."""
+    every file, the drop-in included, and restart. probes[0]: production. `force` restarts even on matching files,
+    since after a kill what Caddy has loaded may not be what is on disk."""
     names = {**changes, "Caddyfile": changes.get("Caddyfile")}
     saved = {n: (env.caddy / n).read_text() if (env.caddy / n).is_file() else None for n in names}
     wanted = {n: changes.get(n, saved[n]) for n in names}
     dropin = env.units / "caddy.service.d" / "aztec-agent-mcp.conf"
     had = dropin.read_text() if dropin.is_file() else None
-    if wanted == saved and had == DROPIN:
+    if wanted == saved and had == DROPIN and not force:
         with contextlib.suppress(Refused):  # Caddy may serve other bytes than these: restart onto them below
             for check in probes:
                 probe(*check)
@@ -307,7 +327,9 @@ def apply_caddy(env: Env, changes: dict[str, str | None], probes: list[tuple[str
 def verify(env: Env, phase: str) -> None:
     """Run the kit's commissioning checks; the local phase also waits for the app to answer after a restart."""
     argv = ["/usr/bin/python3", "-IB", str(KIT / "verify.py"), "--env", env.name, "--phase", phase]
-    argv += ["--other", f"tcp:{LEGACY_UPSTREAM}", "--production-channel", str(ENVS["production"]["channel"])]
+    up = upstream(Env("production", env.root))  # staging's key goes to whichever production Caddy serves
+    argv += ["--other", "unix:/run/aztec-agent-mcp/app.sock" if up == "unix" else f"tcp:{LEGACY_UPSTREAM}"]
+    argv += ["--production-channel", str(ENVS["production"]["channel"])]
     done = sh(*argv, check=False)
     lines = [line for line in done.stdout.splitlines() if line.startswith("CHECKS ")]
     env.checks += json.loads(lines[-1][7:]) if lines else [{"name": f"verify-{phase}", "ok": False, "ms": 0}]
@@ -438,9 +460,11 @@ def sealed(release: Path) -> bool:
 
 def deploy(env: Env, commit: str, payload: Path | None) -> str:
     """Build `commit` unless it is sealed here, then switch to it. Redeploying the previous commit is the rollback."""
-    snap = snapshot(env)
+    snap, adopting = snapshot(env), legacy_serves(env)
     release = env.rel / "releases" / commit
-    if snap.current == commit and sealed(release) and snap.units == app_units(env):
+    if adopting and snap.current not in (None, commit):
+        raise Refused("refused", f"production is moving to {snap.current}: deploy it again, or run restore-legacy")
+    if not adopting and snap.current == commit and sealed(release) and snap.units == app_units(env):
         with contextlib.suppress(Refused):  # `current` names C, but another process may serve: switch again below
             verify(env, "local")
             verify(env, "public")
@@ -448,6 +472,10 @@ def deploy(env: Env, commit: str, payload: Path | None) -> str:
             return "unchanged"
     if shutil.disk_usage(env.rel).free < 400 * 2**20:
         raise Refused("refused", "less than 400 MB free")
+    if env.name == "production":
+        slack(env)
+    if not sealed(release) and (mem := available()) < 400:
+        raise Refused("refused", f"{mem} MB of memory available; a build needs 400 and the host has no swap")
     sh("systemctl", "start", f"{env.unit}-keys.service")
     if not (env.cfg / "keys/commission").is_file():
         raise Refused("refused", "no commission key digest for this environment; issue it first")
@@ -455,7 +483,70 @@ def deploy(env: Env, commit: str, payload: Path | None) -> str:
         if payload is None:
             raise Refused("refused", f"release {commit} is not on this host")
         build_release(env, commit, payload)
-    return switch(env, snap, commit)
+    return adopt(env, commit) if adopting else switch(env, snap, commit)
+
+
+def legacy_serves(env: Env) -> bool:
+    """Production still runs, or is moving off, its legacy service: known from the host, with no state of our own."""
+    enabled = sh("systemctl", "is-enabled", f"{LEGACY}.service", check=False).stdout.strip() == "enabled"
+    return env.name == "production" and (enabled or active(f"{LEGACY}.service") == "active" or upstream(env) != "unix")
+
+
+def slack(env: Env) -> None:
+    """auth.test with the env's token, through HTTPS only and no redirect; the reason names an allowed code only."""
+    token = (env.cfg / "slack-bot-token").read_text().strip()
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPSHandler())
+    request = urllib.request.Request("https://slack.com/api/auth.test", headers={"Authorization": f"Bearer {token}"})
+    try:
+        error = json.loads(opener.open(request, timeout=15).read(65536)).get("error")
+    except Exception:
+        error = "unreachable"
+    if error is not None:
+        raise Refused("refused", f"slack: {error if error in SLACK_ERRORS else 'another error'}; nothing changed")
+
+
+def available() -> int:
+    found = re.search(r"^MemAvailable:\s+(\d+) kB$", Path("/proc/meminfo").read_text(), re.M)
+    return int(found[1]) // 1024 if found else 0
+
+
+def adopt(env: Env, commit: str) -> str:
+    """Off legacy, side by side: legacy stops only once Caddy, restarted here, serves the release; failures undo it."""
+    try:
+        if sum(write(env.units / name, text) for name, text in app_units(env).items()):
+            sh("systemctl", "daemon-reload")
+        link(env.rel / "current", f"releases/{commit}")
+        sh("systemctl", "start", f"{env.unit}.socket")
+        sh("systemctl", "restart", f"{env.unit}.service")
+        verify(env, "local")
+        sh("systemctl", "enable", *app_units(env))
+        apply_caddy(env, {env.fragment.name: fragment(env, True)}, [PROBE], force=True)
+        verify(env, "public")
+        stop([f"{LEGACY}.service"])
+        return "deployed"
+    except (Refused, OSError) as failure:
+        restore_legacy(env)
+        raise Refused("rolled_back", str(failure)) from failure
+
+
+def restore_legacy(env: Env) -> str:
+    """Production back on its legacy service, whose files were never touched; releases, the kit and keys stay."""
+    unix = upstream(env) == "unix"
+    sh("systemctl", "enable", "--now", f"{LEGACY}.service", check=False)
+    try:
+        probe(f"http://{LEGACY_UPSTREAM}/mcp", "POST", 401, 20)
+    except Refused:
+        if unix:  # as on entry: the release keeps serving
+            stop([f"{LEGACY}.service"])
+        raise Refused("broken", "the legacy service did not answer on its port; nothing else changed") from None
+    apply_caddy(env, {env.fragment.name: fragment(env, False)}, [PROBE], force=True)
+    stop([f"{env.unit}.socket", f"{env.unit}.service"])  # only now: Caddy, restarted here, serves legacy
+    for name in app_units(env):
+        (env.units / name).unlink(missing_ok=True)
+    sh("systemctl", "daemon-reload")
+    (env.rel / "current").unlink(missing_ok=True)
+    return "ok"
 
 
 def switch(env: Env, snap: Snap, commit: str) -> str:
@@ -483,7 +574,7 @@ def switch(env: Env, snap: Snap, commit: str) -> str:
 def stop(units: list[str]) -> None:
     for unit in units:  # one by one: a missing unit file fails a multi-unit call before `--now` stops any
         sh("systemctl", "disable", "--now", unit, check=False)
-    if any(sh("systemctl", "is-active", u, check=False).stdout.strip() not in ("inactive", "failed") for u in units):
+    if any(active(u) not in ("inactive", "failed") for u in units):
         raise Refused("broken", "a unit did not stop; its files are kept")
 
 
@@ -512,11 +603,6 @@ def recover(env: Env, snap: Snap) -> None:
         raise Refused("broken", "recovery did not come back healthy") from failure
 
 
-def admin_open() -> bool:
-    with socket.socket() as admin:
-        return admin.connect_ex(("127.0.0.1", 2019)) == 0
-
-
 def fetch_token(env: Env) -> None:
     path = env.cfg / "slack-bot-token"
     if path.is_file():
@@ -535,16 +621,18 @@ def fetch_token(env: Env) -> None:
 
 
 def rendered(env: Env, repo: str, kit: Path) -> dict[Path, str]:
-    """Every file `setup` and `deploy` leave installed for `env`, byte for byte; the dry run prints exactly these."""
-    production = Env("production", env.root)
+    """Every file `setup` and `deploy` converge to for `env`, byte for byte; the first split also writes one more."""
     return {
-        env.cfg / "config.toml": config_toml(env, repo),
+        env.config: config_toml(env, repo),
         **{env.units / name: text for name, text in (keys_units(env, kit) | app_units(env)).items()},
         env.caddy / "Caddyfile": MAIN_CADDYFILE,
-        production.fragment: site(production.host, LEGACY_UPSTREAM),
-        env.fragment: site(env.host, f"unix/{env.sock}"),
+        env.fragment: fragment(env, True),
         env.units / "caddy.service.d" / "aztec-agent-mcp.conf": DROPIN,
     }
+
+
+def digests(env: Env) -> dict[str, bytes]:
+    return {p.name: p.read_bytes() for p in (env.cfg / "keys").iterdir() if p.is_file() and p.name[0] != "."}
 
 
 def setup(env: Env, repo: str) -> str:
@@ -555,18 +643,16 @@ def setup(env: Env, repo: str) -> str:
     live = main.read_text() if main.is_file() else None
     if live not in (MAIN_CADDYFILE, LEGACY_CADDYFILE):
         raise Refused("refused", "the live Caddyfile is neither the legacy one nor ours")
-    production_host = str(ENVS["production"]["host"])
-    production = Env("production", env.root).fragment
-    changes: dict[str, str | None] = {
-        env.fragment.name: site(env.host, f"unix/{env.sock}"),
-        "Caddyfile": MAIN_CADDYFILE,
-    }
-    if live == LEGACY_CADDYFILE or not production.is_file():  # a split Caddyfile never stands without production's
-        changes[production.name] = site(production_host, LEGACY_UPSTREAM)
-    probes = [(f"https://{production_host}/mcp", "POST", 401, 60), (f"https://{env.host}/", "GET", 404, 120)]
-    apply_caddy(env, changes, probes)
-    if admin_open():
-        raise Refused("failed", "the Caddy admin endpoint is still open")
+    production = Env("production", env.root)
+    changes: dict[str, str | None] = {"Caddyfile": MAIN_CADDYFILE}
+    if env.name == "staging":
+        changes[env.fragment.name] = fragment(env, True)
+    if live == LEGACY_CADDYFILE or not production.fragment.is_file():  # a split never stands without production's
+        changes[production.fragment.name] = fragment(production, False)
+    apply_caddy(env, changes, [PROBE] + [(f"https://{env.host}/", "GET", 404, 120)] * (env.name == "staging"))
+    with socket.socket() as admin:
+        if admin.connect_ex(("127.0.0.1", 2019)) == 0:
+            raise Refused("failed", "the Caddy admin endpoint is still open")
     if sh("id", "-u", builder := f"amcp-build-{env.name}", check=False).returncode:
         sh("useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", builder)
     for path in (env.rel / "releases", env.cfg / "keys", env.cfg / "owners"):
@@ -574,20 +660,34 @@ def setup(env: Env, repo: str) -> str:
         for p in (path, path.parent):
             os.chmod(p, 0o755)  # noqa: S103 -- traversable by DynamicUser services, writable by root only
     fetch_token(env)
-    write(env.cfg / "config.toml", config_toml(env, repo))
+    write(env.config, config_toml(env, repo))
     before = {n: (env.units / n).read_text() if (env.units / n).is_file() else None for n in keys_units(env, KIT)}
     for name, text in keys_units(env, KIT).items():
         write(env.units / name, text)
     sh("systemctl", "daemon-reload")
-    mirror = sh("systemctl", "start", f"{env.unit}-keys.service", check=False).returncode
-    if mirror or sh("systemctl", "enable", "--now", f"{env.unit}-keys.timer", check=False).returncode:
+    try:  # one mirror at a time: production's legacy one ends its last run first, and the kit's keeps its digests
+        if env.name == "production":
+            sh("systemctl", "disable", "--now", f"{LEGACY}-keys.timer", check=False)
+            deadline = time.monotonic() + 60
+            while active(f"{LEGACY}-keys.service") not in ("inactive", "failed"):
+                if time.monotonic() > deadline:
+                    raise Refused("failed", "the legacy key mirror is still running")
+                time.sleep(1)
+        held = digests(env) if env.name == "production" else {}
+        mirror = sh("systemctl", "start", f"{env.unit}-keys.service", check=False).returncode
+        if mirror or any(digests(env).get(label) != digest for label, digest in held.items()):
+            raise Refused("failed", "the key mirror failed or changed a digest")
+        sh("systemctl", "enable", "--now", f"{env.unit}-keys.timer")
+    except Refused:
         for name, old in before.items():
             if old is None:
                 (env.units / name).unlink(missing_ok=True)
             else:
                 write(env.units / name, old)
         sh("systemctl", "daemon-reload")
-        raise Refused("failed", "the key mirror or its timer failed; previous keys units restored")
+        if env.name == "production":
+            sh("systemctl", "enable", "--now", f"{LEGACY}-keys.timer", check=False)
+        raise
     link(env.at(f"/opt/aztec-agent-mcp-host/{env.name}.kit"), f"kits/{KIT.name}")
     return "ok"
 
@@ -599,7 +699,7 @@ def teardown(env: Env) -> str:
     for path in [*(env.units / unit for unit in units), env.rel / "current", env.rel / "previous"]:
         path.unlink(missing_ok=True)
     sh("systemctl", "daemon-reload")
-    apply_caddy(env, {env.fragment.name: None}, [(f"https://{ENVS['production']['host']}/mcp", "POST", 401, 60)])
+    apply_caddy(env, {env.fragment.name: None}, [PROBE])
     env.at(f"/opt/aztec-agent-mcp-host/{env.name}.kit").unlink(missing_ok=True)  # last: a failed teardown can retry
     return "ok"
 
@@ -614,23 +714,27 @@ def status(env: Env) -> dict[str, Any]:
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except BlockingIOError:
         busy = True
-    states = {u: sh("systemctl", "is-active", u, check=False).stdout.strip() for u in app_units(env)}
+    states = {u: active(u) for u in app_units(env)}
     env.checks.append({"name": "units", "ok": True, "ms": 0, "detail": json.dumps(states)[:200]})
     main = env.caddy / "Caddyfile"
     live = main.read_bytes() if main.is_file() else b""
     shape = {MAIN_CADDYFILE.encode(): "split", LEGACY_CADDYFILE.encode(): "legacy"}.get(live, "unknown")
-    return {
-        "kit": kit,
-        "kit_commit": commit.read_text().strip() if commit.is_file() else None,
-        "busy": busy,
-        "caddyfile": shape,
-        "caddyfile_sha256": hashlib.sha256(live).hexdigest(),
-    }
+    extra: dict[str, Any] = {}
+    if env.name == "production":
+        names = (f"{LEGACY}.service", f"{LEGACY}-keys.service", f"{LEGACY}-keys.timer")
+        legacy = {u: active(u) + "/" + sh("systemctl", "is-enabled", u, check=False).stdout.strip() for u in names}
+        on = (active(names[0]) == "active", states[f"{env.unit}.service"] == "active", upstream(env))
+        modes = {(True, False, "tcp"): "legacy", (False, True, "unix"): "release"}
+        mode = "both" if on[0] and on[1] else modes.get(on, "unknown")
+        absent = not list(env.units.glob(f"{env.unit}.*")) and not env.sock.parent.exists()
+        extra = {"mode": mode, "fragment": on[2], "legacy": legacy, "release_absent": absent}
+    kit_commit, sha = commit.read_text().strip() if commit.is_file() else None, hashlib.sha256(live).hexdigest()
+    return extra | {"kit": kit, "kit_commit": kit_commit, "busy": busy, "caddyfile": shape, "caddyfile_sha256": sha}
 
 
 def main(argv: list[str] | None = None, root: Path = Path("/")) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("setup", "deploy", "teardown", "status", "build"))
+    parser.add_argument("action", choices=("setup", "deploy", "teardown", "restore-legacy", "status", "build"))
     parser.add_argument("--env", choices=sorted(ENVS), default="staging")
     parser.add_argument("--commit", type=lambda s: s if re.fullmatch(r"[0-9a-f]{40}", s) else parser.error("commit"))
     parser.add_argument("--payload", type=Path)
@@ -648,8 +752,8 @@ def main(argv: list[str] | None = None, root: Path = Path("/")) -> int:
     code = 1
     try:
         if args.action != "status":
-            if env.name == "production":
-                raise Refused("refused", "production adoption is a separate follow-up; only status runs for production")
+            if (args.action, env.name) in (("teardown", "production"), ("restore-legacy", "staging")):
+                raise Refused("refused", f"{args.action} does not apply to {env.name}")
             lock = env.at("/run/aztec-agent-mcp-host.lock")
             fd = args.lock_fd if args.lock_fd is not None else os.open(lock, os.O_CREAT | os.O_WRONLY, 0o600)
             try:
@@ -663,6 +767,8 @@ def main(argv: list[str] | None = None, root: Path = Path("/")) -> int:
             out["result"] = deploy(env, args.commit, args.payload)
         elif args.action == "teardown":
             out["result"] = teardown(env)
+        elif args.action == "restore-legacy":
+            out["result"] = restore_legacy(env)
         else:
             out |= status(env)
             out["result"] = "ok"
@@ -671,6 +777,7 @@ def main(argv: list[str] | None = None, root: Path = Path("/")) -> int:
         out["result"], out["reason"] = getattr(stop, "result", "failed"), str(stop)[:300]
         code = 75 if out["result"] == "busy" else 1
     out = {"commit": env.target("current"), "previous": env.target("previous"), "kit": kit_of(env)} | out
+    out["mem_available_mb"] = available()
     out["checks"] = env.checks[-16:]  # the latest explain the result; every field is bounded, so the line is too
     print("RESULT " + json.dumps(out, separators=(",", ":")))
     return code
