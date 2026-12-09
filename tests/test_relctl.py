@@ -167,7 +167,11 @@ class Host:
             return 1, ""  # systemd fails the whole call, before `--now` stops anything, when one unit file is missing
         for unit in units:
             env = relctl.Env("staging" if unit.startswith(STAGING) else "production", self.root)
-            if unit.endswith("-keys.service") and verb == "start":
+            if unit == LEGACY_UNITS[2] and verb == "disable" and "legacy-disable" in self.fail:
+                return 1, ""
+            if unit == LEGACY_UNITS[1] and verb == "start":  # the earlier mirror republishes what it holds
+                (env.cfg / "keys/agent-a").write_text("a" * 64 + "\n")
+            elif unit.endswith("-keys.service") and verb == "start":
                 if "keys" in self.fail:
                     return 1, ""
                 (env.cfg / "keys").mkdir(parents=True, exist_ok=True)
@@ -192,6 +196,10 @@ class Host:
                     return 1, ""
                 if "legacy-enable" in self.fail and unit == LEGACY_UNITS[0]:
                     return 1, ""
+                if "timer-half" in self.fail and now and unit == f"{PRODUCTION}-keys.timer":
+                    self.enabled.add(unit)
+                    self.active.add(unit)
+                    return 1, ""  # started, then reported failed
                 self.enabled.add(unit)
                 if now and not (unit == LEGACY_UNITS[0] and "legacy-down" in self.fail):
                     self.active.add(unit)
@@ -210,6 +218,7 @@ class Host:
         if "probe" in self.fail and "staging" in url:
             raise relctl.Refused("failed", f"{url} answered 502, expected {expect}")
         legacy = LEGACY_UNITS[0] in self.active
+        legacy = legacy and "legacy-probe" not in self.fail
         if (url == relctl.PROBE[0] and not self.served()) or (relctl.LEGACY_UPSTREAM in url and not legacy):
             raise relctl.Refused("failed", f"{url} answered nothing, expected {expect}")
 
@@ -487,6 +496,16 @@ def test_a_kill_at_any_step_of_a_production_action_leaves_it_served_and_a_retry_
         assert host.served() and host.served(after_reboot=True), (action, kill)
         assert not {LEGACY_UNITS[2], f"{PRODUCTION}-keys.timer"} <= host.active  # never two key mirrors
         host.kill = 0
+        if action == "setup":  # a legacy timer that does not stop is never joined by the kit's
+            host.fail.add("legacy-disable")
+            setup(host, "production")
+            assert not {LEGACY_UNITS[2], f"{PRODUCTION}-keys.timer"} <= host.active, (action, kill)
+            host.fail.discard("legacy-disable")
+        if action == "deploy":  # a restore that cannot reach legacy leaves the route as it found it
+            host.fail.add("legacy-probe")
+            assert host.act("restore-legacy", "--env", "production")["result"] == "broken", (action, kill)
+            assert host.served() and host.served(after_reboot=True), (action, kill)
+            host.fail.discard("legacy-probe")
         assert run(host)["result"] in ("ok", "deployed", "unchanged"), (action, kill)
         assert host.served() and host.served(after_reboot=True)
         assert host.act("status", "--env", "production", lock=False)["mode"] == (
@@ -495,13 +514,44 @@ def test_a_kill_at_any_step_of_a_production_action_leaves_it_served_and_a_retry_
     assert kill > 6
 
 
-def test_production_setup_keeps_the_legacy_mirror_when_the_kit_s_changes_a_digest(host: Host) -> None:
+@pytest.mark.parametrize("fault", ["digest", "timer-half", "unreadable"])
+def test_a_failed_first_hand_over_gives_the_mirror_back_to_legacy_at_once(
+    host: Host, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
     host.seed_legacy()
-    host.fail.add("digest")
+    host.fail.add(fault)
+    if fault == "unreadable":
+
+        def unreadable(env: Any) -> dict[str, bytes]:
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(relctl, "digests", unreadable)
     assert setup(host, "production")["result"] == "failed"
-    assert LEGACY_UNITS[2] in host.enabled & host.active and not list(
-        host.production.units.glob(f"{PRODUCTION}-keys.*")
-    )
+    assert LEGACY_UNITS[2] in host.enabled & host.active
+    assert f"{PRODUCTION}-keys.timer" not in host.enabled | host.active
+    assert not list(host.production.units.glob(f"{PRODUCTION}-keys.*"))
+    assert (host.production.cfg / "keys/agent-a").read_text() == "a" * 64 + "\n"  # now, not at the next tick
+
+
+def test_a_legacy_key_timer_that_does_not_stop_refuses_the_hand_over(host: Host) -> None:
+    host.seed_legacy()
+    host.fail.add("legacy-disable")
+    assert setup(host, "production")["result"] == "failed"
+    assert LEGACY_UNITS[2] in host.enabled & host.active
+    assert f"{PRODUCTION}-keys.timer" not in host.enabled | host.active
+    assert not list(host.production.units.glob(f"{PRODUCTION}-keys.*"))
+
+
+def test_a_restore_that_cannot_reach_legacy_keeps_the_legacy_caddy_still_routes_to(host: Host) -> None:
+    host.seed_legacy()
+    setup(host, "production")
+    ship(host, A, env="production")
+    host.loaded = "tcp"  # an adoption killed between the fragment's rename and Caddy's restart
+    host.enabled.add(LEGACY_UNITS[0])
+    host.active.add(LEGACY_UNITS[0])
+    host.fail.add("legacy-probe")
+    assert host.act("restore-legacy", "--env", "production")["result"] == "broken"
+    assert host.served() and host.served(after_reboot=True) and LEGACY_UNITS[0] in host.enabled & host.active
 
 
 @pytest.mark.parametrize("fault", ["another-commit", "slack", "memory"])
@@ -735,6 +785,7 @@ def test_a_failed_kit_upgrade_keeps_one_key_mirror(host: Host) -> None:
     host.fail.add("keys")
     assert setup(host, "production")["result"] == "failed"
     assert LEGACY_UNITS[2] not in host.active and f"{PRODUCTION}-keys.timer" in host.active
+    assert len(list(host.production.units.glob(f"{PRODUCTION}-keys.*"))) == 2  # the earlier text, put back
 
 
 @pytest.mark.parametrize("case", ["unchanged", "rotated", "unreadable"])
