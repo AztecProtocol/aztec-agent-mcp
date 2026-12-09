@@ -1,0 +1,60 @@
+# Public repository: besides credentials, nothing may name an AWS account or resource,
+# a Slack team or user, or a local home directory. No path allowlist on purpose, so a
+# cache or run file forced into the index is still scanned.
+title = "aztec-agent-mcp"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "aws-arn-with-account"
+description = "AWS ARN that names an account"
+regex = '''arn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:[0-9]{12}:'''
+keywords = ["arn:aws"]
+
+[[rules]]
+id = "aws-account-id"
+description = "Bare 12-digit number, the shape of an AWS account id"
+regex = '''\b[0-9]{12}\b'''
+
+[[rules]]
+id = "aws-resource-id"
+description = "EC2 or VPC resource id"
+regex = '''\b(?:vpc|subnet|sg|eni|igw|nat|rtb|acl|vol|snap|ami|eipalloc|eipassoc|i)-(?:[0-9a-f]{17}|[0-9a-f]{8})\b'''
+
+[[rules]]
+id = "aws-hosted-zone-id"
+description = "Route 53 hosted zone id"
+regex = '''(?i)hosted_?zone_?id["']?\s*[:=]\s*["']?(?:/hostedzone/)?Z[0-9A-Z]{8,32}'''
+keywords = ["hostedzone", "hosted_zone", "hosted-zone"]
+
+[[rules]]
+id = "slack-id"
+description = "Slack team, user or workspace id (digit second, as Slack issues them today)"
+regex = '''\b[TUW][0-9][A-Z0-9]{7,10}\b'''
+
+[[rules]]
+id = "slack-id-in-context"
+description = "Slack id with a letter second, after a mention or a user or team key"
+regex = '''(?:<[@#]|(?i:\b(?:user|team|team_id|user_id|bot_id)\b)["']?\s*[:=]\s*["']?)[TUWB][A-Z0-9]{8,11}\b'''
+
+[[rules]]
+id = "mcp-agent-credential"
+description = "This server's bearer credential, label.secret (agent_keys.py)"
+regex = '''\b[a-z0-9][a-z0-9_-]{0,47}\.([A-Za-z0-9_-]{43})(?:[^A-Za-z0-9_-]|$)'''
+secretGroup = 1
+# Wheel tags in uv.lock can be exactly 43 characters after a dot. They are lowercase and
+# score at most about 4.1; 32 random bytes in base64url score at least about 4.3 and lack
+# an uppercase letter with probability about 2e-10.
+entropy = 4.0
+[[rules.allowlists]]
+regexTarget = "secret"
+regexes = ['''^[^A-Z]+$''']
+
+[[rules]]
+id = "home-directory-path"
+description = "Path inside a user's home directory"
+regex = '''(?:/home|/Users|/mnt/[A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/'''
+# The default global allowlist drops findings that look like /home/... paths; reporting
+# only the user segment keeps this rule out of its reach.
+secretGroup = 1
