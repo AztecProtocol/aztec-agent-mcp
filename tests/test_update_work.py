@@ -129,6 +129,27 @@ async def test_people_since_reads_the_callers_own_thread_from_its_last_post_or_i
     assert raised["people_since"] == {"checked": True, "after_ts": changed["reply_ts"], "count": 0, "replies": []}
 
 
+async def test_a_pointer_never_moves_the_window_in_the_thread_it_was_left_in(server: Server, fake: FakeSlack) -> None:
+    mine, theirs = head(fake, "alice"), head(fake, "bob")
+    stop = str(fake.add("Please stop", user="UBOB1", thread_ts=theirs)["ts"])
+    await server.call("alice", "update_work", ts=mine, status="needs_person", note="Same file?", about=theirs)
+    notice = await server.call("alice", "post_update", ts=theirs, text="waiting on the answer", kind="notice")
+    since = notice["people_since"]
+    assert (since["after_ts"], [reply["ts"] for reply in since["replies"]]) == (theirs, [stop])
+
+
+async def test_every_post_or_update_of_the_caller_starts_the_next_window(server: Server, fake: FakeSlack) -> None:
+    mine = (await server.call("alice", "declare_work", title="alice work", goal="a goal", reason="why"))["ts"]
+    changed = await server.call("alice", "update_work", ts=mine, goal="a new goal")
+    asked = str(fake.add("why the new goal?", user="UBOB1", thread_ts=mine)["ts"])
+    note = (await server.call("alice", "post_update", ts=mine, text="because of the review"))["people_since"]
+    assert (note["after_ts"], [reply["ts"] for reply in note["replies"]]) == (changed["reply_ts"], [asked])
+    updated = await server.call("alice", "update_work", ts=mine, pr=201)
+    again = str(fake.add("is it ready?", user="UBOB1", thread_ts=mine)["ts"])
+    since = (await server.call("alice", "update_work", ts=mine, status="working"))["people_since"]
+    assert (since["after_ts"], [reply["ts"] for reply in since["replies"]]) == (updated["reply_ts"], [again])
+
+
 async def test_a_hand_about_a_head_whose_label_has_no_owner_pages_the_callers_owner_and_leaves_a_pointer(
     server: Server, fake: FakeSlack
 ) -> None:

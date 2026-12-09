@@ -117,6 +117,35 @@ async def test_a_reply_says_what_people_wrote_in_its_thread_and_a_top_level_post
     assert [(reply["ts"], reply["is_my_owner"]) for reply in since["replies"]] == [(asked, True)]
 
 
+@pytest.mark.parametrize("whole_thread", [True, False])
+async def test_a_reply_by_a_replys_ts_counts_no_one_unless_slack_returns_its_thread_from_the_root(
+    server: Server, fake: FakeSlack, monkeypatch: pytest.MonkeyPatch, whole_thread: bool
+) -> None:
+    earlier = str(fake.add("first reply", user="UBOB1", thread_ts=THREAD)["ts"])
+    post, replies = fake._handlers["chat.postMessage"], fake._handlers["conversations.replies"]
+
+    # Slack is not known to name the root in its answer, nor to read a whole thread from a reply's ts.
+    def answered_as_sent(params: dict[str, Any]) -> dict[str, Any]:
+        body = post(params)
+        body["message"]["thread_ts"] = params["thread_ts"]
+        return body
+
+    def the_reply_alone(params: dict[str, Any]) -> dict[str, Any]:
+        message = fake.messages[params["ts"]]
+        if message.get("thread_ts", message["ts"]) == message["ts"]:
+            return replies(params)
+        return {"ok": True, "messages": [dict(message)], "has_more": False}
+
+    monkeypatch.setitem(fake._handlers, "chat.postMessage", answered_as_sent)
+    if not whole_thread:
+        monkeypatch.setitem(fake._handlers, "conversations.replies", the_reply_alone)
+    sent = await server.call("alice", "send_message", text="on it", thread_ts=earlier)
+    assert sent["people_since"] == {
+        "checked": False,
+        "why": "not_a_thread: Slack did not return a thread from its first post for this reply.",
+    }
+
+
 async def test_a_callers_post_that_starts_like_a_reply_still_reads_as_the_callers(server: Server) -> None:
     # Slack keeps emoji in `text` as shortcodes, so the character reads back as one, never as a reply's marker.
     for sent in (":repeat: [alice] changed this work:", "\U0001f501 [alice] changed this work:"):

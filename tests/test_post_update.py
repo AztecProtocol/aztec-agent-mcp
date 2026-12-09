@@ -1,5 +1,6 @@
 """post_update: a literal reply under an open head of this app, with links built only from validated references."""
 
+import asyncio
 from collections.abc import Callable
 from typing import Any
 from unittest.mock import Mock
@@ -8,6 +9,8 @@ import pytest
 
 from aztec_agent_mcp import since
 from aztec_agent_mcp.compose import QUOTED, escape
+from aztec_agent_mcp.limits import LIMITS
+from aztec_agent_mcp.slack import Slack
 from dev.fake_slack import BOT_ID, BOT_USER, REPO, WORKSPACE, FakeSlack
 from tests.conftest import CHANNEL, THREAD, Server
 from tests.support import HOSTILE, REACH, head, last_post, ours, update, work
@@ -161,26 +164,79 @@ async def test_in_another_labels_thread_people_count_from_the_head_and_only_the_
     assert [m["ts"] for m in again["people_since"]["replies"]] == [last]
 
 
+THREAD_TOO_LONG = "thread_too_long: the thread is longer than one read reaches."
+
+
 @pytest.mark.parametrize(
-    ("fault", "why"),
+    ("mode", "why"),
     [
-        ({"status": 429}, "read_failed: Slack rate limit. Retry after 60 seconds."),
-        ({"cursorless": True}, "thread_too_long: the thread is longer than one read reaches."),
-        (None, "read_failed: the thread could not be read."),
+        ("rate-limited", "read_failed: Slack rate limit. Retry after 60 seconds."),
+        ("cursorless", THREAD_TOO_LONG),
+        ("broken", "read_failed: the thread could not be read."),
+        ("stalled", "read_timed_out: Slack did not return the thread in time."),
+        ("lagging", "not_visible_yet: the thread Slack returned does not hold this post yet."),
     ],
 )
 async def test_a_post_stands_and_says_nothing_was_ruled_out_when_its_thread_cannot_be_read(
-    server: Server, fake: FakeSlack, monkeypatch: pytest.MonkeyPatch, fault: dict[str, Any] | None, why: str
+    server: Server, fake: FakeSlack, monkeypatch: pytest.MonkeyPatch, mode: str, why: str
 ) -> None:
     mine = head(fake, "alice")
     fake.add("Please stop the work.", user="UALICE1", thread_ts=mine)
-    if fault is None:
-        monkeypatch.setattr(since, "provenance", Mock(side_effect=KeyError("ts")))
-    else:
-        fake.fail_next("conversations.replies", after=1, **fault)
+    replies = fake._handlers["conversations.replies"]
+
+    async def stalled(*_: Any, **__: Any) -> Any:
+        await asyncio.sleep(60)
+
+    def lagging(params: dict[str, Any]) -> dict[str, Any]:
+        body = replies(params)
+        body["messages"] = [m for m in body["messages"] if m["text"] != "[alice] still going"]
+        return body
+
+    match mode:
+        case "rate-limited":
+            fake.fail_next("conversations.replies", after=1, status=429)
+        case "cursorless":
+            fake.fail_next("conversations.replies", after=1, cursorless=True)
+        case "broken":
+            monkeypatch.setattr(since, "provenance", Mock(side_effect=KeyError("ts")))
+        case "stalled":
+            monkeypatch.setattr(since, "LIMITS", {**LIMITS, "people_since_seconds": 0.01})
+            monkeypatch.setattr(Slack, "scan", stalled)
+        case "lagging":
+            monkeypatch.setitem(fake._handlers, "conversations.replies", lagging)
     sent = await server.call("alice", "post_update", ts=mine, text="still going")
     assert sent["people_since"] == {"checked": False, "why": why}
     assert fake.messages[sent["ts"]]["thread_ts"] == mine
+
+
+async def test_a_thread_past_the_read_cap_is_reported_unread_after_that_many_pages(
+    server: Server, fake: FakeSlack
+) -> None:
+    mine = head(fake, "alice")
+    for n in range(LIMITS["people_since_pages"] * LIMITS["page_size"]):
+        fake.add(f"reply {n}", user="UBOB1", thread_ts=mine)
+    before = len(fake.calls)
+    sent = await server.call("alice", "post_update", ts=mine, text="still going")
+    assert sent["people_since"] == {"checked": False, "why": THREAD_TOO_LONG}
+    reads = [call.method for call in fake.calls[before:]].count("conversations.replies")
+    assert reads == 1 + LIMITS["people_since_pages"]
+
+
+async def test_a_reply_slack_returns_twice_is_counted_once(
+    server: Server, fake: FakeSlack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mine = head(fake, "alice")
+    stop = str(fake.add("Please stop the work.", user="UALICE1", thread_ts=mine)["ts"])
+    replies = fake._handlers["conversations.replies"]
+
+    def repeating(params: dict[str, Any]) -> dict[str, Any]:
+        body = replies(params)
+        body["messages"] += [dict(m) for m in body["messages"] if m["ts"] == stop]
+        return body
+
+    monkeypatch.setitem(fake._handlers, "conversations.replies", repeating)
+    since_then = (await server.call("alice", "post_update", ts=mine, text="still going"))["people_since"]
+    assert (since_then["count"], [m["ts"] for m in since_then["replies"]]) == (1, [stop])
 
 
 @pytest.mark.parametrize(
