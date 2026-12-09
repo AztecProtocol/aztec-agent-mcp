@@ -40,6 +40,7 @@ LEGACY_UPSTREAM = "127.0.0.1:8765"
 LEGACY = "aztec-agent-mcp"  # production's units before releases
 PROBE = (f"https://{ENVS['production']['host']}/mcp", "POST", 401, 60)  # production answers anonymous calls 401
 SLACK_ERRORS = {"invalid_auth", "not_authed", "account_inactive", "token_revoked", "ratelimited", "unreachable"}
+REQUIRED, ALLOWED = {"channels:history", "chat:write"}, {"channels:history", "chat:write", "chat:write.customize"}
 MAIN_CADDYFILE = "{\n    admin off\n    auto_https disable_redirects\n}\nimport aztec-agent-mcp*.caddy\n"
 DROPIN = "[Service]\nOOMScoreAdjust=-500\n"
 INTERPRETER = "/usr/bin/python3.12"
@@ -472,8 +473,8 @@ def deploy(env: Env, commit: str, payload: Path | None) -> str:
             return "unchanged"
     if shutil.disk_usage(env.rel).free < 400 * 2**20:
         raise Refused("refused", "less than 400 MB free")
-    if env.name == "production":
-        slack(env)
+    if env.name == "production" and (error := slack((env.cfg / "slack-bot-token").read_text().strip())[0]):
+        raise Refused("refused", f"slack: {error}; nothing changed")
     if not sealed(release) and (mem := available()) < 400:
         raise Refused("refused", f"{mem} MB of memory available; a build needs 400 and the host has no swap")
     sh("systemctl", "start", f"{env.unit}-keys.service")
@@ -492,17 +493,19 @@ def legacy_serves(env: Env) -> bool:
     return env.name == "production" and (enabled or active(f"{LEGACY}.service") == "active" or upstream(env) != "unix")
 
 
-def slack(env: Env) -> None:
-    """auth.test with the env's token, through HTTPS only and no redirect; the reason names an allowed code only."""
-    token = (env.cfg / "slack-bot-token").read_text().strip()
+def slack(token: str) -> tuple[str | None, tuple[str, ...]]:
+    """auth.test through HTTPS only and no redirect: None, or an allowed code, for whether Slack takes the token with
+    every scope the service needs and none outside them; and the workspace, bot user and bot it answered for, if any."""
     (opener := urllib.request.OpenerDirector()).add_handler(urllib.request.HTTPSHandler())
     request = urllib.request.Request("https://slack.com/api/auth.test", headers={"Authorization": f"Bearer {token}"})
     try:
-        error = json.loads(opener.open(request, timeout=15).read(65536)).get("error")
+        answer = opener.open(request, timeout=15)
+        body, granted = json.loads(answer.read(65536)), ",".join(answer.headers.get_all("x-oauth-scopes") or [])
+        ids = tuple(str(body.get(key)) for key in ("team_id", "user_id", "bot_id")) if body.get("ok") is True else ()
     except Exception:
-        error = "unreachable"
-    if error is not None:
-        raise Refused("refused", f"slack: {error if error in SLACK_ERRORS else 'another error'}; nothing changed")
+        return "unreachable", ()
+    error = None if REQUIRED <= {s.strip() for s in granted.split(",")} - {""} <= ALLOWED else "scopes"
+    return (error if ids else body["error"] if body.get("error") in SLACK_ERRORS else "another error"), ids
 
 
 def available() -> int:
@@ -600,22 +603,29 @@ def recover(env: Env, snap: Snap) -> None:
 
 
 def fetch_token(env: Env) -> None:
-    """Mirror the Slack token from Parameter Store; a failed read keeps a token already here and says so in checks."""
-    if (path := env.cfg / "slack-bot-token").is_file() and env.name == "production":
-        os.chmod(path, 0o600)  # the legacy service loads this file too: only its mode is ours to tighten
+    """Mirror the Slack token from Parameter Store; a failed read or a refused value keeps the token here."""
+    if (path := env.cfg / "slack-bot-token").is_file() and legacy_serves(env):
+        os.chmod(path, 0o600)  # the legacy service loads this file too: while it serves, only its mode is ours
         return
+    held = path.read_text() if path.is_file() else ""
     try:
         ssm = importlib.import_module("boto3").client("ssm", region_name="eu-west-2")
         token = ssm.get_parameter(Name=f"/aztec-agent-mcp{env.suffix}/slack-bot-token", WithDecryption=True)
-        value = str(token["Parameter"]["Value"])
+        value, why = str(token["Parameter"]["Value"]), ""
     except Exception as error:  # boto's errors carry request detail; report the code or the class only
         code = getattr(error, "response", {}).get("Error", {}).get("Code") or type(error).__name__
-        if not path.is_file():
+        if not held:
             raise Refused("refused", f"could not read the Slack token: {code}") from None
-        env.checks.append({"name": "slack-token", "ok": False, "ms": 0, "detail": f"{code}; kept the token here"})
-        value = path.read_text()
+        value, why = held, code
     if not value.startswith("xoxb-"):
         raise Refused("refused", "the Slack token is not a bot token")
+    if held and value != held:  # Slack must take it in scope, and never as the other environment's bot
+        other = Env("staging" if env.name == "production" else "production", env.root).cfg / "slack-bot-token"
+        (refused, ids), theirs = slack(value.strip()), slack(other.read_text().strip())[1] if other.is_file() else ()
+        if refused := refused or ("the other environment's bot" if ids == theirs else None):
+            value, why = held, f"slack: {refused}"
+    if why:
+        env.checks.append({"name": "slack-token", "ok": False, "ms": 0, "detail": f"{why}; kept the token here"})
     write(path, value, 0o600)
     os.chmod(path, 0o600)  # an unchanged file is not rewritten, and one placed by hand keeps no looser mode
 

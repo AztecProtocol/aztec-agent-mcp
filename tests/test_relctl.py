@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+from http.client import HTTPMessage
 from itertools import count
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -25,12 +26,16 @@ from typing import Any, ClassVar
 
 import pytest
 
+from deploy import verify as checker
+
 ROOT = Path(__file__).resolve().parent.parent
 REPO = "example-org/example-repo"
 A, B = "a" * 40, "b" * 40
 STAGING, PRODUCTION = "aztec-agent-mcp-staging", "aztec-agent-mcp-production"
 LEGACY_UNITS = ("aztec-agent-mcp.service", "aztec-agent-mcp-keys.service", "aztec-agent-mcp-keys.timer")
 MUTATING = ("start", "restart", "stop", "enable", "disable", "daemon-reload")
+BOT = ("T0", "U0", "B0")  # the workspace, bot user and bot auth.test names for the fixture tokens
+STAGING_BOT = ("T0", "U9", "B9")  # staging's app, a bot of its own
 
 
 def load() -> ModuleType:
@@ -60,6 +65,8 @@ class Host:
         self.loaded: str | None = None  # production's upstream as Caddy last loaded it
         self.legacy_host, self.at, self.kill = False, 0, 0
         self.token = "xoxb-fixture"  # Parameter Store's value
+        self.reads = 0
+        self.answers: dict[str, tuple[str | None, tuple[str, ...]]] = {}  # auth.test per token; BOT by default
         (root / "run").mkdir(parents=True)
         self.staging.caddy.mkdir(parents=True)
         (self.staging.caddy / "Caddyfile").write_text(relctl.LEGACY_CADDYFILE)
@@ -67,6 +74,7 @@ class Host:
         (self.staging.cfg / "slack-bot-token").write_text("xoxb-fixture")
 
     def get_parameter(self, **_: Any) -> dict[str, Any]:
+        self.reads += 1
         if "ssm" in self.fail:
             raise TimeoutError
         return {"Parameter": {"Value": self.token}}
@@ -231,9 +239,8 @@ class Host:
         if (url == relctl.PROBE[0] and not self.served()) or (relctl.LEGACY_UPSTREAM in url and not legacy):
             raise relctl.Refused("failed", f"{url} answered nothing, expected {expect}")
 
-    def slack(self, env: Any) -> None:
-        if "slack" in self.fail:
-            raise relctl.Refused("refused", "slack: invalid_auth; nothing changed")
+    def slack(self, token: str) -> tuple[str | None, tuple[str, ...]]:
+        return ("invalid_auth", ()) if "slack" in self.fail else self.answers.get(token, (None, BOT))
 
     def restarts(self) -> int:
         return self.calls.count(("systemctl", "restart", "caddy.service"))
@@ -813,11 +820,28 @@ def test_address_rules_are_exactly_these_literal_prefixes_which_systemd_run_requ
     assert addresses(service) == {"IPAddressDeny": metadata, "IPAddressAllow": set()}
 
 
-def test_production_s_token_keeps_legacy_s_value_and_is_closed_before_its_directory_opens(
-    host: Host, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def adopted(host: Host) -> Path:
+    """Production on releases, its legacy service stopped and disabled, and staging's token its own bot's."""
+    (host.staging.cfg / "slack-bot-token").write_text("xoxb-staging")
+    host.answers["xoxb-staging"] = (None, STAGING_BOT)
     host.seed_legacy()
-    host.token = "xoxb-rotated"
+    assert setup(host, "production")["result"] == "ok" and ship(host, A, env="production")["result"] == "deployed"
+    assert LEGACY_UNITS[0] not in host.enabled | host.active
+    return Path(host.production.cfg, "slack-bot-token")
+
+
+@pytest.mark.parametrize("legacy", ["installed", "active", "enabled", "routed"])
+def test_production_s_token_keeps_legacy_s_value_while_it_may_serve_and_is_closed_before_its_directory_opens(
+    host: Host, monkeypatch: pytest.MonkeyPatch, legacy: str
+) -> None:
+    if legacy == "installed":
+        host.seed_legacy()
+    else:  # after an adoption, legacy brought back one way: started, enabled, or routed to by Caddy
+        adopted(host)
+        {"active": host.active, "enabled": host.enabled}.get(legacy, set()).add(LEGACY_UNITS[0])
+        if legacy == "routed":
+            host.production.fragment.write_text(relctl.fragment(host.production, False))
+    host.token, host.reads = "xoxb-rotated", 0
     token = host.production.cfg / "slack-bot-token"
     token.chmod(0o644)
     host.production.cfg.chmod(0o700)
@@ -830,8 +854,96 @@ def test_production_s_token_keeps_legacy_s_value_and_is_closed_before_its_direct
 
     monkeypatch.setattr(relctl.os, "chmod", recorded)
     assert setup(host, "production")["result"] == "ok"
-    assert (token.read_text(), token.stat().st_mode & 0o777) == ("xoxb-fixture", 0o600)
+    assert (token.read_text(), token.stat().st_mode & 0o777, host.reads) == ("xoxb-fixture", 0o600, 0)
     assert order.index(token) < order.index(host.production.cfg)
+
+
+@pytest.mark.parametrize("old", ["revoked", "another bot's, still answering"])
+def test_production_s_token_is_replaced_once_legacy_neither_runs_nor_starts(host: Host, old: str) -> None:
+    token = adopted(host)
+    token.chmod(0o644)
+    inode = token.stat().st_ino
+    host.token = "xoxb-rotated"
+    host.answers["xoxb-fixture"] = ("token_revoked", ()) if old == "revoked" else (None, ("T0", "U1", "B1"))
+    result = setup(host, "production")
+    assert result["result"] == "ok" and not [check for check in result["checks"] if not check["ok"]]
+    assert (token.read_text(), token.stat().st_mode & 0o777) == ("xoxb-rotated", 0o600)
+    assert token.stat().st_ino != inode and "xoxb-" not in host.printed  # replaced whole, never printed
+
+
+KEPT = {  # why a stored token does not replace the one there, as the check reads
+    "unreadable": "TimeoutError",
+    "refused": "slack: invalid_auth",
+    "out of scope": "slack: scopes",
+    "staging's bot": "slack: the other environment's bot",
+    "production's bot, on staging": "slack: the other environment's bot",
+}
+
+
+@pytest.mark.parametrize("case", list(KEPT))
+def test_the_token_here_is_kept_and_the_check_says_why_when_the_stored_one_may_not_replace_it(
+    host: Host, case: str
+) -> None:
+    adopted(host)
+    env = host.staging if case.endswith("on staging") else host.production
+    token = Path(env.cfg, "slack-bot-token")
+    inode, held = token.stat().st_ino, token.read_text()
+    host.token = "xoxb-rotated"
+    host.fail |= {"ssm"} if case == "unreadable" else set()
+    answers = {"refused": ("invalid_auth", ()), "out of scope": ("scopes", BOT), "staging's bot": (None, STAGING_BOT)}
+    host.answers["xoxb-rotated"] = answers.get(case, (None, BOT))
+    result = setup(host, env.name)
+    assert result["result"] == "ok" and (token.read_text(), token.stat().st_ino) == (held, inode)
+    failed = [check for check in result["checks"] if not check["ok"]]
+    assert failed == [{"name": "slack-token", "ok": False, "ms": 0, "detail": f"{KEPT[case]}; kept the token here"}]
+
+
+class Answer:
+    """What OpenerDirector.open returns for auth.test: a body and the x-oauth-scopes headers."""
+
+    def __init__(self, body: dict[str, Any], scopes: list[str]) -> None:
+        self.body, self.headers = json.dumps(body).encode(), HTTPMessage()
+        for value in scopes:
+            self.headers["x-oauth-scopes"] = value
+
+    def read(self, _: int) -> bytes:
+        return self.body
+
+
+OK = {"ok": True, "team_id": "T0", "user_id": "U0", "bot_id": "B0"}
+
+
+@pytest.mark.parametrize(
+    ("body", "scopes", "answer"),
+    [
+        (OK, ["channels:history,chat:write"], (None, BOT)),
+        (OK, ["channels:history, chat:write, chat:write.customize"], (None, BOT)),
+        (OK, ["chat:write"], ("scopes", BOT)),
+        (OK, ["channels:history,chat:write", "users:read"], ("scopes", BOT)),  # every header counts
+        ({"ok": False, "error": "token_revoked"}, [], ("token_revoked", ())),
+        ({"ok": False, "error": "<a value Slack never sends>"}, [], ("another error", ())),
+        (None, [], ("unreachable", ())),
+    ],
+)
+def test_slack_takes_a_token_only_with_the_service_s_scopes_and_names_its_bot(
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, Any] | None, scopes: list[str], answer: tuple[Any, ...]
+) -> None:
+    assert (relctl.REQUIRED, relctl.ALLOWED) == (checker.REQUIRED, checker.ALLOWED)  # one fence, held in two files
+    seen: list[tuple[str, str | None]] = []
+
+    class Opener:
+        def add_handler(self, handler: object) -> None:
+            assert isinstance(handler, relctl.urllib.request.HTTPSHandler)
+
+        def open(self, request: Any, timeout: float) -> Answer:
+            seen.append((request.full_url, request.get_header("Authorization")))
+            if body is None:
+                raise OSError("connection reset")
+            return Answer(body, scopes)
+
+    monkeypatch.setattr(relctl.urllib.request, "OpenerDirector", Opener)
+    assert relctl.slack("xoxb-fixture") == answer
+    assert seen == [("https://slack.com/api/auth.test", "Bearer xoxb-fixture")]
 
 
 def test_a_failed_kit_upgrade_keeps_one_key_mirror(host: Host) -> None:
