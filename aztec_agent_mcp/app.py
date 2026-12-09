@@ -1,12 +1,10 @@
 """Channel-scoped Slack tools served over MCP Streamable HTTP."""
 
-import os
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import urlsplit
 
 import httpx
-import uvicorn
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
@@ -14,14 +12,15 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 from starlette.datastructures import Headers
 from starlette.responses import PlainTextResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
-from agent_keys import authenticated_label
+from aztec_agent_mcp.keys import authenticated_label
 
 CHANNEL = "C0CQ5LPDJ5V"
 Timestamp = Annotated[str, Field(pattern=r"^[0-9]{10,}\.[0-9]{6}$")]
 
 
-def create_app(token: str, origin: str, keys_dir: Path, client: httpx.AsyncClient):
+def create_app(token: str, origin: str, keys_dir: Path, client: httpx.AsyncClient) -> ASGIApp:
     url = urlsplit(origin)
     if url.scheme != "https" or not url.hostname or url.netloc != url.hostname or url.path or url.query or url.fragment:
         raise ValueError("Set PUBLIC_ORIGIN to the exact external HTTPS origin without a trailing slash.")
@@ -29,7 +28,7 @@ def create_app(token: str, origin: str, keys_dir: Path, client: httpx.AsyncClien
         raise ValueError("A dedicated Slack bot token is required.")
     mcp = MCPServer("agents-azteczkvm")
 
-    async def slack(method: str, **params) -> dict:
+    async def slack(method: str, **params: Any) -> dict[str, Any]:
         url = f"https://slack.com/api/{method}"
         headers = {"Authorization": f"Bearer {token}"}
         params["channel"] = CHANNEL
@@ -48,7 +47,7 @@ def create_app(token: str, origin: str, keys_dir: Path, client: httpx.AsyncClien
         if not response.is_success:
             detail = " Check the channel before resending." if writing else ""
             raise ToolError(f"Slack returned HTTP {response.status_code}.{detail}")
-        data = response.json()
+        data: dict[str, Any] = response.json()
         if not data.get("ok"):
             raise ToolError(f"Slack rejected the request ({data.get('error', 'unknown_error')}).")
         return data
@@ -58,9 +57,9 @@ def create_app(token: str, origin: str, keys_dir: Path, client: httpx.AsyncClien
         thread_ts: Timestamp | None = None,
         after_ts: Timestamp | None = None,
         cursor: str | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Read recent channel posts, or a thread by its parent ts. Pass next_cursor for more."""
-        params = {"limit": 40}
+        params: dict[str, Any] = {"limit": 40}
         if after_ts:
             params["oldest"] = after_ts
         if cursor:
@@ -77,34 +76,41 @@ def create_app(token: str, origin: str, keys_dir: Path, client: httpx.AsyncClien
 
     @mcp.tool()
     async def send_message(
-        ctx: Context,
+        ctx: Context[Any, Any],
         text: Annotated[str, Field(min_length=1, max_length=3000)],
         thread_ts: Timestamp | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Post a plain-text message, or reply by passing the parent ts. Returns the Slack ts."""
-        label = ctx.request_context.request.state.agent_label
+        request = ctx.request_context.request
+        if request is None:
+            raise ToolError("Tools are served over HTTP only.")
+        label: str = request.state.agent_label
         if not text.strip():
             raise ToolError("Message text is empty.")
         # Slack interprets angle brackets as mentions and other control sequences.
         literal = text.strip().replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        body = {
-            "text": f"[{label}] {literal}", "mrkdwn": False,
-            "unfurl_links": False, "unfurl_media": False,
+        body: dict[str, Any] = {
+            "text": f"[{label}] {literal}",
+            "mrkdwn": False,
+            "unfurl_links": False,
+            "unfurl_media": False,
         }
         if thread_ts:
             body["thread_ts"] = thread_ts
         result = await slack("chat.postMessage", **body)
         return {"ts": result["ts"], "thread_ts": thread_ts or result["ts"]}
 
-
     transport = mcp.streamable_http_app(
-        stateless_http=True, json_response=True, max_request_body_size=32768,
+        stateless_http=True,
+        json_response=True,
+        max_request_body_size=32768,
         transport_security=TransportSecuritySettings(
-            allowed_hosts=[url.hostname], allowed_origins=[origin],
+            allowed_hosts=[url.hostname],
+            allowed_origins=[origin],
         ),
     )
 
-    async def app(scope, receive, send):
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
             if scope["path"] != "/mcp":
                 return await PlainTextResponse("Not found", status_code=404)(scope, receive, send)
@@ -112,7 +118,8 @@ def create_app(token: str, origin: str, keys_dir: Path, client: httpx.AsyncClien
             label = authenticated_label(headers.get("authorization", ""), keys_dir)
             if label is None:
                 denied = PlainTextResponse(
-                    "Agent credential required", status_code=401,
+                    "Agent credential required",
+                    status_code=401,
                     headers={"WWW-Authenticate": 'Bearer realm="agents-azteczkvm"', "Cache-Control": "no-store"},
                 )
                 return await denied(scope, receive, send)
@@ -120,11 +127,3 @@ def create_app(token: str, origin: str, keys_dir: Path, client: httpx.AsyncClien
         await transport(scope, receive, send)
 
     return app
-
-
-if __name__ == "__main__":
-    config_dir = Path("/etc/aztec-agent-mcp")
-    credential = Path(os.environ["CREDENTIALS_DIRECTORY"]) / "slack-bot-token"
-    app = create_app(credential.read_text().strip(), os.environ["PUBLIC_ORIGIN"],
-                     config_dir / "keys", httpx.AsyncClient(timeout=15, trust_env=False))
-    uvicorn.run(app, host="127.0.0.1", port=8765, proxy_headers=False, access_log=False)

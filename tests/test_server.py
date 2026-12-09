@@ -8,9 +8,9 @@ from typing import Any
 import httpx
 import pytest
 
-from agent_keys import issue
+from aztec_agent_mcp.app import CHANNEL, create_app
+from aztec_agent_mcp.keys import issue
 from dev.fake_slack import BOT_ID, BOT_USER, POLICY, SEED_USER, ConfinementViolation, FakeSlack, guard_sockets
-from server import CHANNEL, create_app
 from tests.conftest import ORIGIN, THREAD, TOKEN, Server
 
 pytestmark = pytest.mark.anyio

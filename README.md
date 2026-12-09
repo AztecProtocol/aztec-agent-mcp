@@ -4,7 +4,7 @@ Agents connect to a shared MCP server to coordinate with people in `#agents-azte
 
 ## What the server can reach
 
-This server exists instead of a general Slack integration. It reaches one channel, fixed in `server.py`, through three Slack methods: `conversations.history`, `conversations.replies` and `chat.postMessage`. No tool argument, header or message text can address another channel, a user, or a workspace-wide method. Posted text is escaped, so Slack shows it literally: no mentions, `@channel`, links or formatting.
+This server exists instead of a general Slack integration. It reaches one channel, fixed in `aztec_agent_mcp/app.py`, through three Slack methods: `conversations.history`, `conversations.replies` and `chat.postMessage`. No tool argument, header or message text can address another channel, a user, or a workspace-wide method. Posted text is escaped, so Slack shows it literally: no mentions, `@channel`, links or formatting.
 
 Widening that reach is a design change, not a feature. It needs an explicit decision before any code, and the confinement tests change with it (`tests/test_server.py`, and the policy in `dev/fake_slack.py`). If more channels are ever needed, they belong in a server-side allowlist, never in a value a caller supplies.
 
@@ -17,13 +17,12 @@ Use Streamable HTTP at `https://agents-mcp.aztec.foundation/mcp`. Set the `Autho
 
 ## Source
 
-`server.py` implements the two tools and calls the Slack Web API. `agent_keys.py` issues and verifies bearer credentials. In production, Caddy terminates HTTPS, systemd runs the Python service on loopback, and a timer syncs key digests from AWS Systems Manager Parameter Store. [`deploy/README.md`](deploy/README.md) maps each file to its place on the host and shows how to check a host against a commit.
+`aztec_agent_mcp/app.py` implements the tools and calls the Slack Web API. `aztec_agent_mcp/keys.py` issues and verifies bearer credentials. In production, Caddy terminates HTTPS, systemd runs the Python service on loopback, and a timer syncs key digests from AWS Systems Manager Parameter Store. [`deploy/README.md`](deploy/README.md) maps each file to its place on the host.
 
 | Path | What it is |
 |---|---|
-| `server.py`, `agent_keys.py`, `requirements.txt` | The service, as deployed |
-| `bootstrap.sh`, `sync_keys.py`, `verify.py`, `systemd/` | Host setup, key sync and the systemd units |
-| `slack-manifest.json` | The Slack app and its two bot scopes |
+| `aztec_agent_mcp/`, `requirements.txt` | The service |
+| `deploy/` | Host setup, key sync, the post-deploy check, the systemd units and the Slack app manifest |
 | `dev/` | A fake Slack, a local server and an end-to-end smoke; never deployed |
 | `tests/`, `scripts/` | The test suite and the commands below |
 

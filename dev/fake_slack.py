@@ -1,4 +1,4 @@
-"""In-memory Slack Web API for tests and local runs, confined to what server.py may call.
+"""In-memory Slack Web API for tests and local runs, confined to what the server may call.
 
 The server exists so agents reach one channel and nothing else in the workspace. The fake
 enforces that on every request: `POLICY` lists the only methods, verbs and parameters

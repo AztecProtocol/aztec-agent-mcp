@@ -40,7 +40,7 @@ regex = '''(?:<[@#]|(?i:\b(?:user|team|team_id|user_id|bot_id)\b)["']?\s*[:=]\s*
 
 [[rules]]
 id = "mcp-agent-credential"
-description = "This server's bearer credential, label.secret (agent_keys.py)"
+description = "This server's bearer credential, label.secret (aztec_agent_mcp/keys.py)"
 regex = '''\b[a-z0-9][a-z0-9_-]{0,47}\.([A-Za-z0-9_-]{43})(?:[^A-Za-z0-9_-]|$)'''
 secretGroup = 1
 # Some uv.lock wheel tags are 43 characters after a dot; they are lowercase and score at

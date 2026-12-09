@@ -1,12 +1,13 @@
 """Issue or revoke a dedicated bearer credential for one developer or agent."""
+
 import argparse
 import hashlib
 import hmac
 import os
-from pathlib import Path
 import re
 import secrets
 import sys
+from pathlib import Path
 
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 SECRET = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -38,10 +39,10 @@ def issue(directory: Path, label: str) -> str:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("issue", "revoke"))
-    parser.add_argument("label", help="e.g. alejo-claude")
+    parser.add_argument("label", help="e.g. ci-agent")
     args = parser.parse_args()
     if not LABEL.fullmatch(args.label):
-        parser.error("Use 1–48 lowercase letters, digits, underscores or hyphens, starting with a letter or digit.")
+        parser.error("Use 1 to 48 lowercase letters, digits, underscores or hyphens, starting with a letter or digit.")
     directory = Path("/etc/aztec-agent-mcp/keys")
     try:
         if args.action == "issue":

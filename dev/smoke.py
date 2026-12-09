@@ -26,7 +26,7 @@ from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import TextContent
 
-from agent_keys import issue
+from aztec_agent_mcp.keys import issue
 from dev.serve import ORIGIN, VIOLATION_EXIT
 
 ROOT = Path(__file__).resolve().parent.parent

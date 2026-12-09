@@ -1,13 +1,15 @@
 """Publish digests to the MCP process. Only the root helper can use Parameter Store."""
+
 import argparse
 import hashlib
 import os
-from pathlib import Path
 import secrets
 import tempfile
+from pathlib import Path
 
 import boto3
-from agent_keys import LABEL, SECRET
+
+from aztec_agent_mcp.keys import LABEL, SECRET
 
 SSM = boto3.client("ssm", region_name="eu-west-2")
 ROOT = "/aztec-agent-mcp/client-keys"

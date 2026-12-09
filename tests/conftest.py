@@ -12,9 +12,9 @@ import httpx
 import pytest
 from starlette.types import ASGIApp, Message
 
-from agent_keys import issue
+from aztec_agent_mcp.app import CHANNEL, create_app
+from aztec_agent_mcp.keys import issue
 from dev.fake_slack import FakeSlack, guard_sockets
-from server import CHANNEL, create_app
 
 TOKEN = "xoxb-fixture"
 ORIGIN = "https://mcp.example.org"

@@ -1,4 +1,4 @@
-"""Serve the real server.py over loopback HTTP, backed by the fake Slack. Never deployed.
+"""Serve the real server over loopback HTTP, backed by the fake Slack. Never deployed.
 
 Run by hand, `uv run python -m dev.serve [--port N]` issues two agent keys and prints the
 URL and a client config. dev.smoke passes an already listening socket with --fd instead.
@@ -20,9 +20,9 @@ import httpx
 import uvicorn
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from agent_keys import issue
+from aztec_agent_mcp.app import CHANNEL, create_app
+from aztec_agent_mcp.keys import issue
 from dev.fake_slack import FakeSlack, guard_sockets
-from server import CHANNEL, create_app
 
 ORIGIN = "https://mcp.invalid"
 TOKEN = "xoxb-local"

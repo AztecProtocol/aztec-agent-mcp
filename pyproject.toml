@@ -38,10 +38,6 @@ line-length = 120
 target-version = "py312"
 force-exclude = true
 
-[tool.ruff.format]
-# Kept as the host runs them; deploy/README.md lists the one deliberate difference.
-exclude = ["server.py", "agent_keys.py", "sync_keys.py", "verify.py"]
-
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "S", "SIM", "RUF", "ASYNC"]
 
@@ -51,10 +47,9 @@ select = ["E", "F", "W", "I", "UP", "B", "S", "SIM", "RUF", "ASYNC"]
 "dev/*" = ["S105", "S603"]
 # uv, with fixed arguments and exception ids that must match an id pattern.
 "scripts/audit.py" = ["S603"]
-# Host copies: only the findings they carry today.
-"agent_keys.py" = ["I001", "RUF001"]
-"sync_keys.py" = ["I001", "SIM105"]
-"verify.py" = ["S310"]
+# Fixed https URL of the public endpoint.
+"deploy/verify.py" = ["S310"]
+"deploy/sync_keys.py" = ["SIM105"]
 
 [tool.mypy]
 files = ["."]
@@ -64,8 +59,9 @@ explicit_package_bases = true
 enable_error_code = ["ignore-without-code"]
 
 [[tool.mypy.overrides]]
-# The only exclusion: host copies whose bytes are pinned by tests/test_repo.py; scripts/types-frozen.sh reports them.
-module = ["agent_keys", "server", "sync_keys", "verify"]
+# The only exclusion: host scripts on the system Python, not yet typed; tests/test_repo.py lets it shrink, never grow,
+# and scripts/types-frozen.sh reports what they would need.
+module = ["deploy.sync_keys", "deploy.verify"]
 ignore_errors = true
 
 [tool.pytest.ini_options]
