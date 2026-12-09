@@ -62,8 +62,8 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         """Change your own head (ts) and record the change in its thread: a status, a pull request number of the
         linked repository (alone it sets pr_open), or a new goal. status needs_person raises a hand: it needs a note
         (the question) and mentions your owner; with about (another label's open head) it also mentions that
-        head's owner and leaves a pointer in its thread, once per head. A merged head is final; a cancelled one only
-        reopens, with status working (a note and a new goal may come with it)."""
+        head's owner, if its label has one, and leaves a pointer in its thread, once per head. A merged head is
+        final; a cancelled one only reopens, with status working (a note and a new goal may come with it)."""
         label = caller(context)
         hand = status == "needs_person"
         if status is None and pr is None and goal is None:
@@ -91,8 +91,9 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
                 mentioned.append(ctx.owner(label) or no_owner(label))
                 if about is not None:
                     other = await other_head(about, label)
-                    other_owner = ctx.owner(other.work.label) or no_owner(other.work.label)
-                    if all(owner.user_id != other_owner.user_id for owner in mentioned):
+                    # Only the caller needs an owner: another label's head without one is still asked about.
+                    other_owner = ctx.owner(other.work.label)
+                    if other_owner is not None and all(owner.user_id != other_owner.user_id for owner in mentioned):
                         mentioned.append(other_owner)
                     pointer = await raised(about, {"kind": "pointer", "label": label})
                     if pointer or await raised(ts, {"kind": "hand", "label": label, "about_ts": about}):

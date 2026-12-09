@@ -80,6 +80,21 @@ async def test_a_hand_about_another_head_pages_both_owners_once_and_leaves_a_poi
     assert len(writes(fake)) == before
 
 
+async def test_a_hand_about_a_head_whose_label_has_no_owner_pages_the_callers_owner_and_leaves_a_pointer(
+    server: Server, fake: FakeSlack
+) -> None:
+    mine, theirs = head(fake, "alice"), head(fake, "carol")
+    await server.call("alice", "update_work", ts=mine, status="needs_person", note=HOSTILE, about=theirs)
+    hand = next(call for call in fake.calls if call.params.get("thread_ts") == mine)
+    assert [
+        leaf["user_id"] for leaf in hand.params["blocks"][0]["elements"][0]["elements"] if leaf["type"] == "user"
+    ] == ["UALICE1"]
+    assert literal(HOSTILE) in texts(hand)
+    assert users(fake) == []
+    pointer = (await thread(server, theirs))[-1]
+    assert (pointer["kind"], pointer["work_ts"], pointer["about_ts"]) == ("pointer", mine, theirs)
+
+
 async def test_a_waiting_head_raises_a_new_hand_about_another_head(server: Server, fake: FakeSlack) -> None:
     mine, theirs = head(fake, "alice", "needs_person"), head(fake, "bob")
     answer = await server.call("alice", "update_work", ts=mine, status="needs_person", note="Also yours?", about=theirs)
@@ -165,8 +180,8 @@ async def test_two_heads_of_one_owner_are_mentioned_once(server: Server, fake: F
         ("alice", "mine", {"status": "needs_person", "note": "q", "about": "mine"}, "about_not_open"),
         ("alice", "mine", {"status": "needs_person", "note": "q", "about": "merged"}, "about_not_open"),
         ("alice", "mine", {"status": "needs_person", "note": "q", "about": "person"}, "about_not_open"),
-        ("alice", "mine", {"status": "needs_person", "note": "q", "about": "carols"}, "no_owner"),
         ("carol", "carols", {"status": "needs_person", "note": "q"}, "no_owner"),
+        ("carol", "carols", {"status": "needs_person", "note": "q", "about": "mine"}, "no_owner"),
         ("alice", "my-merged", {"status": "working"}, "closed: a merged head is final"),
         ("alice", "my-merged", {"goal": "Later"}, "closed: a merged head is final"),
         ("alice", "my-merged", {"status": "needs_person", "note": "q"}, "closed: a merged head is final"),
