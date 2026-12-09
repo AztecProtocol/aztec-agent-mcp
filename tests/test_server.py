@@ -722,6 +722,7 @@ def drawn(elements: list[dict[str, Any]]) -> str:
 
 TITLE = [plain(" "), bold("alice work")]
 NO_PR = [BREAK, bold("PR:"), plain(" none yet")]
+HEAD_WHY = "does not show a head exactly as its metadata says"
 STATUS = [BREAK, bold("Status:"), plain(" "), {"type": "emoji", "name": "arrow_forward"}, plain(" · Working")]
 
 
@@ -746,7 +747,8 @@ def test_fake_bolds_only_a_heads_own_field_labels_each_starting_its_line(
     content = named({**POST, "metadata": metadata, "text": drawn(elements), "blocks": post(elements)})
     with pytest.raises(ConfinementViolation):
         send(guard, "chat.postMessage", content)
-    assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
+    why = "alone in bold" if metadata["event_type"] != "xcomms_work" else HEAD_WHY
+    assert len(guard.violations) == 1 and why in guard.violations[0]
 
 
 HEAD_FIELDS = [BREAK, bold("Goal:"), plain(" a goal"), BREAK, bold("Reason:"), plain(" why")]
@@ -775,7 +777,7 @@ def test_fake_bolds_exactly_the_fields_a_heads_metadata_holds(
         return
     with pytest.raises(ConfinementViolation):
         send(guard, "chat.postMessage", content)
-    assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
+    assert len(guard.violations) == 1 and HEAD_WHY in guard.violations[0]
 
 
 @pytest.mark.parametrize(
@@ -804,7 +806,8 @@ def test_fake_bolds_a_heads_title_only_as_its_metadata_says_and_its_status_label
         return
     with pytest.raises(ConfinementViolation):
         send(guard, "chat.postMessage", content)
-    assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
+    why = "alone in bold" if metadata["event_type"] != "xcomms_work" else HEAD_WHY
+    assert len(guard.violations) == 1 and why in guard.violations[0]
 
 
 @pytest.mark.parametrize(
@@ -831,7 +834,7 @@ def test_fake_shows_a_heads_status_only_as_its_metadata_says(
         content = named({**POST, **content})
     with pytest.raises(ConfinementViolation):
         send(guard, method, content)
-    assert len(guard.violations) == 1 and "as another status" in guard.violations[0]
+    assert len(guard.violations) == 1 and HEAD_WHY in guard.violations[0]
 
 
 @pytest.mark.parametrize(
@@ -865,7 +868,68 @@ def test_fake_shows_a_heads_pr_second_exactly_as_its_metadata_holds_it(
         return
     with pytest.raises(ConfinementViolation):
         send(guard, method, content)
-    assert len(guard.violations) == 1 and "with another PR line" in guard.violations[0]
+    assert len(guard.violations) == 1 and HEAD_WHY in guard.violations[0]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [
+            *PR_FIELD,
+            *STATUS,
+            *HEAD_FIELDS,
+            BREAK,
+            plain("PR: "),
+            {**PULL_999, "url": f"https://github.com/{REPO}/pull/998"},
+            BREAK,
+            plain("Status: "),
+            {"type": "emoji", "name": "x"},
+            plain(" · Cancelled"),
+        ],
+        [
+            *PR_FIELD,
+            BREAK,
+            plain("Status: "),
+            {"type": "emoji", "name": "x"},
+            plain(" · Cancelled"),
+            *STATUS,
+            *HEAD_FIELDS,
+        ],
+        [*STATUS, *PR_FIELD, *HEAD_FIELDS],
+        [*PR_FIELD, *STATUS, *HEAD_FIELDS[:3]],
+    ],
+)
+@pytest.mark.parametrize("method", ["chat.postMessage", "chat.update"])
+def test_fake_refuses_a_head_with_a_row_its_metadata_does_not_hold_or_out_of_order(
+    rows: list[dict[str, Any]], method: str
+) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    elements = [*byline("alice"), *TITLE, *rows]
+    content: dict[str, Any] = {"channel": CHANNEL, "text": drawn(elements), "parse": "none", "blocks": post(elements)}
+    content["metadata"] = work("alice", pr=999)
+    if method == "chat.update":
+        content |= {"ts": head(guard, "alice"), "link_names": False}
+    else:
+        content = named({**POST, **content})
+    with pytest.raises(ConfinementViolation):
+        send(guard, method, content)
+    assert len(guard.violations) == 1 and HEAD_WHY in guard.violations[0]
+
+
+@pytest.mark.parametrize(
+    ("ending", "after", "shown"),
+    [([], section(plain("Extra")), "\nExtra"), ([BREAK], {"type": "rich_text_quote", "elements": [SAID]}, "&gt;  hi")],
+)
+def test_fake_refuses_a_head_that_goes_on_after_its_rows(
+    ending: list[dict[str, Any]], after: dict[str, Any], shown: str
+) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    elements = [*byline("alice"), *TITLE, *NO_PR, *STATUS, *HEAD_FIELDS, *ending]
+    blocks = [{"type": "rich_text", "elements": [section(*elements), after]}]
+    content = named({**POST, "metadata": work("alice"), "text": drawn(elements) + shown, "blocks": blocks})
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", content)
+    assert len(guard.violations) == 1 and HEAD_WHY in guard.violations[0]
 
 
 def test_fake_holds_an_edited_heads_title_to_the_new_metadata() -> None:
@@ -880,7 +944,7 @@ def test_fake_holds_an_edited_heads_title_to_the_new_metadata() -> None:
             continue
         with pytest.raises(ConfinementViolation):
             send(guard, "chat.update", edit)
-    assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
+    assert len(guard.violations) == 1 and HEAD_WHY in guard.violations[0]
 
 
 NOTE, QUESTION = [BREAK, bold("Note:")], [BREAK, bold("Question:")]
@@ -964,7 +1028,8 @@ def test_fake_refuses_a_marker_anywhere_but_first_on_a_reply_of_its_kind(event: 
     content["text"] += f":{marker}:"
     with pytest.raises(ConfinementViolation):
         send(guard, "chat.postMessage", content)
-    assert len(guard.violations) == 1 and "carries a marker" in guard.violations[0]
+    why = HEAD_WHY if event == "head" else "carries a marker"
+    assert len(guard.violations) == 1 and why in guard.violations[0]
 
 
 def test_fake_admits_a_hand_about_a_head_without_an_owner_that_mentions_the_callers_owner_alone() -> None:
