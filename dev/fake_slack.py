@@ -3,8 +3,9 @@
 The server exists so agents reach one channel and nothing else in the workspace. The fake enforces that on every
 request: `POLICY` lists the only methods, verbs and parameters allowed, and `channel` is the only channel. Every
 write is checked in full: one `rich_text` block of the four element types the server builds, printable text as
-written, links only to this channel or the configured repository, and metadata of this app's three event types in
-exactly their shapes, and a fallback `text` that says what the blocks say, entity-escaped. Work is posted only at the
+written, starting with the post's own label, the only bold text, after its kind's marker on a reply the server writes,
+links only to this channel or the configured repository, and metadata of this app's three event types in exactly
+their shapes, and a fallback `text` that says what the blocks say, entity-escaped. Work is posted only at the
 top level and an update only in the thread of a head: a change or hand under its own label's head, a pointer
 under the other head of a hand its label raised, linking to that hand. `user` elements appear only in a hand
 raised in the thread of its label's head waiting for a person, about at most one head of another label, once per
