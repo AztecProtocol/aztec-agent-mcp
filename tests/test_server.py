@@ -2,6 +2,8 @@ import asyncio
 import base64
 import json
 import socket
+from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -9,12 +11,12 @@ import pytest
 from agent_keys import issue
 from dev.fake_slack import BOT_ID, BOT_USER, POLICY, SEED_USER, ConfinementViolation, FakeSlack, guard_sockets
 from server import CHANNEL, create_app
-from tests.conftest import ORIGIN, THREAD, TOKEN
+from tests.conftest import ORIGIN, THREAD, TOKEN, Server
 
 pytestmark = pytest.mark.anyio
 
 
-async def test_two_independent_clients(server, fake):
+async def test_two_independent_clients(server: Server, fake: FakeSlack) -> None:
     alice, bob = server.keys["alice"], server.keys["bob"]
     init = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1"}}
     for key in (alice, bob):
@@ -27,9 +29,11 @@ async def test_two_independent_clients(server, fake):
     forbidden = await server.rpc(alice, "tools/list", {}, Origin="https://other.example")
     assert forbidden.status_code == 403
 
-    async def post(key, text):
+    async def post(key: str, text: str) -> dict[str, Any]:
         arguments = {"text": text, "thread_ts": THREAD}
-        return (await server.rpc(key, "tools/call", {"name": "send_message", "arguments": arguments})).json()["result"]
+        response = await server.rpc(key, "tools/call", {"name": "send_message", "arguments": arguments})
+        result: dict[str, Any] = response.json()["result"]
+        return result
 
     sent = await asyncio.gather(post(alice, "one"), post(bob, "two"))
     assert all(not r.get("isError") for r in sent), sent
@@ -46,7 +50,7 @@ async def test_two_independent_clients(server, fake):
     assert all(call.authorization == "Bearer xoxb-fixture" for call in fake.calls)
 
 
-async def test_history_pages_newest_first_with_projected_fields(server, fake):
+async def test_history_pages_newest_first_with_projected_fields(server: Server, fake: FakeSlack) -> None:
     for n in range(44):
         fake.add(f"post {n}")
     first = await server.call("bob", "read_messages")
@@ -62,7 +66,7 @@ async def test_history_pages_newest_first_with_projected_fields(server, fake):
     assert fake.calls[-1].params == {"channel": CHANNEL, "limit": "40", "oldest": after}
 
 
-async def test_replies_carry_the_author_label_and_read_back_as_a_thread(server):
+async def test_replies_carry_the_author_label_and_read_back_as_a_thread(server: Server) -> None:
     sent = await server.call("alice", "send_message", text="  question \n")
     assert sent["thread_ts"] == sent["ts"]
     reply = await server.call("bob", "send_message", text="answer", thread_ts=sent["ts"])
@@ -97,7 +101,9 @@ async def test_replies_carry_the_author_label_and_read_back_as_a_thread(server):
         ("send_message", {"error": "not_in_channel"}, "Slack rejected the request (not_in_channel)."),
     ],
 )
-async def test_slack_failures_are_reported_once_without_retrying(server, fake, tool, fault, message):
+async def test_slack_failures_are_reported_once_without_retrying(
+    server: Server, fake: FakeSlack, tool: str, fault: dict[str, Any], message: str
+) -> None:
     fake.fail_next("chat.postMessage" if tool == "send_message" else "conversations.history", **fault)
     arguments = {"text": "hi"} if tool == "send_message" else {}
     assert await server.error("alice", tool, **arguments) == message
@@ -115,7 +121,9 @@ async def test_slack_failures_are_reported_once_without_retrying(server, fake, t
         ("read_messages", {"thread_ts": "../conversations.list"}, "string_pattern_mismatch"),
     ],
 )
-async def test_invalid_arguments_never_reach_slack(server, fake, tool, arguments, message):
+async def test_invalid_arguments_never_reach_slack(
+    server: Server, fake: FakeSlack, tool: str, arguments: dict[str, Any], message: str
+) -> None:
     assert message in await server.error("alice", tool, **arguments)
     assert fake.calls == []
 
@@ -123,11 +131,11 @@ async def test_invalid_arguments_never_reach_slack(server, fake, tool, arguments
 @pytest.mark.parametrize(
     "cursor", ["not-a-cursor", *(base64.b64encode(f"offset:{n}".encode()).decode() for n in ("\u00b2", "9" * 5000))]
 )
-async def test_an_unreadable_cursor_is_slacks_invalid_cursor(server, cursor):
+async def test_an_unreadable_cursor_is_slacks_invalid_cursor(server: Server, cursor: str) -> None:
     assert await server.error("alice", "read_messages", cursor=cursor) == "Slack rejected the request (invalid_cursor)."
 
 
-async def test_requests_off_the_endpoint_or_misaddressed_are_refused(server):
+async def test_requests_off_the_endpoint_or_misaddressed_are_refused(server: Server) -> None:
     assert (await server.http.get("/other")).status_code == 404
     anonymous = await server.rpc("", "tools/list", {})
     assert anonymous.status_code == 401
@@ -154,13 +162,13 @@ async def test_requests_off_the_endpoint_or_misaddressed_are_refused(server):
         ("xoxp-user-token", ORIGIN),
     ],
 )
-def test_create_app_refuses_unsafe_configuration(tmp_path, token, origin):
+def test_create_app_refuses_unsafe_configuration(tmp_path: Path, token: str, origin: str) -> None:
     with pytest.raises(ValueError):
-        create_app(token, origin, tmp_path, None)
+        create_app(token, origin, tmp_path, None)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("label", ["", "Alice", "-alice", "a" * 49, "../alice", "alice.bob"])
-def test_issue_refuses_invalid_labels(tmp_path, label):
+def test_issue_refuses_invalid_labels(tmp_path: Path, label: str) -> None:
     with pytest.raises(ValueError):
         issue(tmp_path, label)
     assert list(tmp_path.iterdir()) == []
@@ -179,8 +187,8 @@ REACH = {"channel": "COTHER", "user": "UOTHER", "blocks": [{"type": "section"}],
 HEADERS = {"X-Slack-Channel": "COTHER", "X-Forwarded-Host": "evil.example"}
 
 
-async def test_callers_reach_only_the_pinned_channel(server, fake):
-    async def outbound(tool, arguments):
+async def test_callers_reach_only_the_pinned_channel(server: Server, fake: FakeSlack) -> None:
+    async def outbound(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         before = len(fake.calls)
         params = {"name": tool, "arguments": {**REACH, **arguments}}
         await server.rpc(server.keys["alice"], "tools/call", params, **HEADERS)
@@ -201,7 +209,7 @@ async def test_callers_reach_only_the_pinned_channel(server, fake):
     assert sent["cursor"] == "x&channel=COTHER"
 
 
-def test_policy_admits_only_the_channel_methods():
+def test_policy_admits_only_the_channel_methods() -> None:
     flags = {"mrkdwn": False, "unfurl_links": False, "unfurl_media": False}
     rules = {name: (rule.verb, sorted(rule.params), rule.fixed, sorted(rule.escaped)) for name, rule in POLICY.items()}
     assert rules == {
@@ -220,7 +228,7 @@ API = "https://slack.com/api/"
 POST = {"channel": CHANNEL, "text": "hi", "mrkdwn": False, "unfurl_links": False, "unfurl_media": False}
 
 
-def body(**fields):
+def body(**fields: Any) -> bytes:
     return json.dumps({**POST, **fields}).encode()
 
 
@@ -254,7 +262,9 @@ OUTSIDE = "outside https://slack.com/api/"
         ("POST", f"{API}chat.postMessage", body(text=True), JSON, "escaped string"),
     ],
 )
-def test_fake_refuses_requests_outside_the_policy(verb, url, content, content_type, why):
+def test_fake_refuses_requests_outside_the_policy(
+    verb: str, url: str, content: bytes, content_type: str, why: str
+) -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL)
     headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": content_type}
     with httpx.Client(transport=guard.transport) as client, pytest.raises(ConfinementViolation):
@@ -264,7 +274,7 @@ def test_fake_refuses_requests_outside_the_policy(verb, url, content, content_ty
     assert guard.calls == []
 
 
-def test_socket_guard_refuses_traffic_off_loopback():
+def test_socket_guard_refuses_traffic_off_loopback() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL)
     with guard_sockets(guard), socket.create_server(("127.0.0.1", 0)) as listener:
         with pytest.raises(ConfinementViolation):

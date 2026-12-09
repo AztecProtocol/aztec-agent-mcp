@@ -18,6 +18,7 @@ from pathlib import Path
 
 import httpx
 import uvicorn
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from agent_keys import issue
 from dev.fake_slack import FakeSlack, guard_sockets
@@ -29,7 +30,7 @@ VIOLATION_EXIT = 3
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def loopback_host_shim(app, port: int):
+def loopback_host_shim(app: ASGIApp, port: int) -> ASGIApp:
     """Present this server's own loopback address as the public host, as the host's proxy does.
 
     Any other Host header passes through unchanged, so the server still answers it with 421.
@@ -37,7 +38,7 @@ def loopback_host_shim(app, port: int):
     loopback = {f"127.0.0.1:{port}".encode(), f"localhost:{port}".encode()}
     public = ORIGIN.removeprefix("https://").encode()
 
-    async def shim(scope, receive, send):
+    async def shim(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
             headers = [(k, public if k == b"host" and v in loopback else v) for k, v in scope["headers"]]
             scope = {**scope, "headers": headers}
@@ -46,7 +47,7 @@ def loopback_host_shim(app, port: int):
     return shim
 
 
-async def serve(sock: socket.socket, app, parent_pid: int | None) -> None:
+async def serve(sock: socket.socket, app: ASGIApp, parent_pid: int | None) -> None:
     config = uvicorn.Config(
         app, proxy_headers=False, access_log=False, log_level="warning", timeout_graceful_shutdown=1
     )
@@ -54,13 +55,13 @@ async def serve(sock: socket.socket, app, parent_pid: int | None) -> None:
 
     # uvicorn re-raises a captured SIGTERM or SIGINT once shut down; these handlers absorb it so the
     # process can report its own status, and they also stop a server that has not started yet.
-    def stop(*_):
+    def stop(*_: object) -> None:
         server.should_exit = True
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
 
-    async def watch_parent():
+    async def watch_parent() -> None:
         while not server.should_exit:
             if os.getppid() != parent_pid:
                 server.should_exit = True

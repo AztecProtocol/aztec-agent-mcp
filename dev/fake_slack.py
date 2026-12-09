@@ -29,6 +29,7 @@ import json
 import re
 import socket
 from collections import defaultdict, deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
@@ -270,7 +271,7 @@ class FakeSlack:
 
 
 @contextlib.contextmanager
-def guard_sockets(fake: FakeSlack):
+def guard_sockets(fake: FakeSlack) -> Iterator[None]:
     """Refuse, and record on `fake`, any IP connection or name lookup that leaves loopback."""
     real = socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo
 
@@ -284,25 +285,25 @@ def guard_sockets(fake: FakeSlack):
         except ValueError:
             return False
 
-    def check(sock: socket.socket, address: Any) -> None:
+    def check(sock: socket.SocketType, address: Any) -> None:
         if sock.family in (socket.AF_INET, socket.AF_INET6) and not local(address[0]):
             fake.violation(f"network connection to {address!r}")
 
-    def connect(sock, address):
+    def connect(sock: socket.SocketType, address: Any) -> None:
         check(sock, address)
         return real[0](sock, address)
 
-    def connect_ex(sock, address):
+    def connect_ex(sock: socket.SocketType, address: Any) -> int:
         check(sock, address)
         return real[1](sock, address)
 
-    def getaddrinfo(host, *args, **kwargs):
+    def getaddrinfo(host: Any, *args: Any, **kwargs: Any) -> Any:
         if not local(host):
             fake.violation(f"name lookup of {host!r}")
         return real[2](host, *args, **kwargs)
 
-    socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo = connect, connect_ex, getaddrinfo
+    socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo = connect, connect_ex, getaddrinfo  # type: ignore[method-assign]
     try:
         yield
     finally:
-        socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo = real
+        socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo = real  # type: ignore[method-assign]

@@ -32,16 +32,25 @@ def repo_path(host_path: str) -> Path:
     raise AssertionError(f"unmapped host path {host_path}")
 
 
-def test_requirements_txt_matches_project_dependencies():
+def test_requirements_txt_matches_project_dependencies() -> None:
     pinned = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["dependencies"]
     lines = (ROOT / "requirements.txt").read_text().splitlines()
     required = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
     assert sorted(required) == sorted(pinned)
 
 
-def test_repository_copies_match_host_manifest():
+def test_repository_copies_match_host_manifest() -> None:
     entries = [line.split("  ", 1) for line in (ROOT / "deploy/host.sha256").read_text().splitlines()]
     manifest = {path: digest for digest, path in entries}
     assert set(manifest) == HOST_FILES
     assert {path: sha256(repo_path(path)) for path in manifest} == manifest
     assert sha256(ROOT / "sync_keys.py") == SYNC_SCRIPT_SHA256
+
+
+def test_strict_typing_exempts_only_pinned_python_files() -> None:
+    mypy = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["mypy"]
+    pinned = {Path(path).stem for path in HOST_FILES if path.endswith(".py")} | {"sync_keys"}
+    assert mypy["strict"] is True
+    for override in mypy.get("overrides", []):
+        assert override.keys() == {"module", "ignore_errors"}
+        assert set(override["module"]) <= pinned

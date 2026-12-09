@@ -13,6 +13,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "mypy==2.4.1",
     "pytest==9.2.0",
     "ruff==0.17.6",
 ]
@@ -48,6 +49,18 @@ select = ["E", "F", "W", "I", "UP", "B", "S", "SIM", "RUF", "ASYNC"]
 "agent_keys.py" = ["I001", "RUF001"]
 "sync_keys.py" = ["I001", "SIM105"]
 "verify.py" = ["S310"]
+
+[tool.mypy]
+files = ["."]
+python_version = "3.12"
+strict = true
+explicit_package_bases = true
+enable_error_code = ["ignore-without-code"]
+
+[[tool.mypy.overrides]]
+# The only exclusion: host copies whose bytes are pinned by tests/test_repo.py; scripts/types-frozen.sh reports them.
+module = ["agent_keys", "server", "sync_keys", "verify"]
+ignore_errors = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
