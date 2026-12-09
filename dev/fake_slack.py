@@ -116,6 +116,8 @@ BROADCAST = "thread_broadcast"
 SHORTCODES = {"\U0001f501": ":repeat:", "\u270b": ":hand:", "\U0001f449": ":point_right:"}
 # What may name the quoted note of a change or a hand, on its own line right before the quote.
 LEADS = {"change": "Note:", "hand": "Question:"}
+# post_update's kinds: the only posts that may go on after their quote, with one refs line.
+REFERRING = frozenset({"note", "notice", "answer"})
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 TS = r"[0-9]{10,}\.[0-9]{6}"
 STAMP = re.compile(TS)
@@ -206,6 +208,16 @@ def _bold(text: str) -> dict[str, Any]:
 
 def _plain(text: str) -> dict[str, Any]:
     return {"type": "text", "text": text}
+
+
+def _refs(leaves: list[Any]) -> bool:
+    """Whether `leaves` are post_update's refs line: plain "Refs: ", then links with one " · " between each two."""
+    return (
+        len(leaves) % 2 == 0
+        and leaves[0] == _plain("Refs: ")
+        and all(isinstance(leaf, dict) and leaf.get("type") == "link" for leaf in leaves[1::2])
+        and all(leaf == _plain(" · ") for leaf in leaves[2::2])
+    )
 
 
 def _spaced(leaves: list[Any], n: int) -> bool:
@@ -540,6 +552,7 @@ class FakeSlack:
                 self.violation(f"{method} does not show a head exactly as its metadata says: {params['blocks']!r}")
         else:
             self._check_byline(method, params["blocks"][0]["elements"], event, payload)
+            self._check_quote(method, params["blocks"][0]["elements"], event, payload)
 
     def _drawn(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
         """A head as its metadata alone says it reads, row by row, from the fake's own tables: its label and its title
@@ -557,6 +570,16 @@ class FakeSlack:
         if payload.get("part_of") is not None:
             rows.append([_bold("Part of:"), _plain(f" {payload['part_of']}")])
         return [leaf for n, row in enumerate(rows) for leaf in [*([BREAK] if n else []), *row]]
+
+    def _check_quote(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
+        """A post other than a head ends at its quote, so it has at most one; only a note, notice or answer may go
+        on after it, with one final section that is its refs line."""
+        quote = next((n for n, section in enumerate(sections) if section["type"] == "rich_text_quote"), len(sections))
+        after = sections[quote + 1 :]
+        referring = event == "xcomms_update" and payload.get("kind") in REFERRING
+        refs = referring and len(after) == 1 and after[0]["type"] == "rich_text_section" and _refs(after[0]["elements"])
+        if after and not refs:
+            self.violation(f"{method} puts something after its quote other than a note's refs line: {after!r}")
 
     def _check_byline(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
         """A post other than a head starts with its own label in bold, after its kind's marker if it has one, carries no

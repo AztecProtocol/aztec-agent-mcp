@@ -1006,6 +1006,60 @@ def test_fake_bolds_a_replys_lead_only_on_its_kind_alone_right_before_its_quote(
     assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
 
 
+QUOTE = {"type": "rich_text_quote", "elements": [plain("why")]}
+PULL = {"type": "link", "url": f"https://github.com/{REPO}/pull/1", "text": "PR #1"}
+COMMIT = {"type": "link", "url": f"https://github.com/{REPO}/commit/{'a' * 40}", "text": "commit aaaaaaaaaaaa"}
+REFS = section(plain("Refs: "), PULL, plain(" · "), COMMIT)
+
+
+@pytest.mark.parametrize(
+    ("kind", "after", "admitted"),
+    [
+        ("note", [], True),
+        ("note", [REFS], True),
+        ("notice", [REFS], True),
+        ("answer", [section(plain("Refs: "), PULL)], True),
+        ("change", [section(plain("Extra"))], False),
+        ("change", [REFS], False),
+        ("hand", [REFS], False),
+        (None, [REFS], False),
+        ("note", [section(plain("Extra"))], False),
+        ("note", [REFS, REFS], False),
+        ("note", [QUOTE], False),
+        ("note", [QUOTE, REFS], False),
+        ("note", [section(plain("Refs:"), PULL)], False),
+        ("note", [section(plain("Refs: "), PULL, plain(", "), COMMIT)], False),
+        ("note", [section(plain("Refs: "), PULL, plain(" · "))], False),
+        ("note", [section(plain("Refs: "), PULL, plain(" · "), plain("x"))], False),
+    ],
+)
+def test_fake_ends_a_post_at_its_quote_but_for_a_notes_refs_line(
+    kind: str | None, after: list[dict[str, Any]], admitted: bool
+) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    raised, working = head(guard, "alice", "needs_person"), head(guard, "alice")
+    at = raised if kind == "hand" else working
+    content = (
+        named({**POST, "blocks": post([*byline("alice"), SAID])})
+        if kind is None
+        else reply("alice", kind, at, *(["UALICE1"] if kind == "hand" else []), thread_ts=at)
+    )
+    lead = {"change": NOTE, "hand": QUESTION}.get(kind or "", [])
+    sections = content["blocks"][0]["elements"]
+    sections[0]["elements"] += [*lead, BREAK]
+    sections += [QUOTE, *after]
+    content["text"] += "".join(leaf["text"] for leaf in lead) + "\n&gt; why"
+    for part in after:
+        quoted = part["type"] == "rich_text_quote"
+        content["text"] += "\n" + ("&gt; " if quoted else "") + "".join(leaf["text"] for leaf in part["elements"])
+    if admitted:
+        assert send(guard, "chat.postMessage", content)["ok"]
+        return
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", content)
+    assert len(guard.violations) == 1 and "after its quote" in guard.violations[0]
+
+
 def test_fake_refuses_a_reply_marked_for_another_kind_or_not_at_all() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     working = head(guard, "alice")
