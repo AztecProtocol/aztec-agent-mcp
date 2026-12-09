@@ -3,8 +3,9 @@
 The server exists so agents reach one channel and nothing else in the workspace. The fake enforces that on every
 request: `POLICY` lists the only methods, verbs and parameters allowed, and `channel` is the only channel. Every
 write is checked in full: one `rich_text` block of the four element types the server builds, printable text as
-written, links only to this channel or the configured repository, and metadata of this app's three event types in
-exactly their shapes, and a fallback `text` that says what the blocks say, entity-escaped. Work is posted only at the
+written, starting with the post's own label, the only bold text, after its kind's marker on a reply the server writes,
+links only to this channel or the configured repository, and metadata of this app's three event types in exactly
+their shapes, and a fallback `text` that says what the blocks say, entity-escaped. Work is posted only at the
 top level and an update only in the thread of a head: a change or hand under its own label's head, a pointer
 under the other head of a hand its label raised, linking to that hand. `user` elements appear only in a hand
 raised in the thread of its label's head waiting for a person, about at most one head of another label, once per
@@ -68,6 +69,9 @@ WORDS = {"title": 60, "goal": 140, "reason": 200, "part_of": 80, "branch": 200}
 STATUS = frozenset({"working", "pr_open", "needs_person", "merged", "cancelled"})
 KINDS = frozenset({"note", "notice", "answer", "change", "hand", "pointer"})
 EMOJI = frozenset({"arrow_forward", "twisted_rightwards_arrows", "raised_hand", "white_check_mark", "x"})
+# The only text before a post's label: the marker of a reply the server writes for a caller, by its kind.
+MARKERS = {"change": "\U0001f501 ", "hand": "\u270b ", "pointer": "\U0001f449 "}
+BREAK = {"type": "text", "text": "\n"}
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 TS = r"[0-9]{10,}\.[0-9]{6}"
 STAMP = re.compile(TS)
@@ -422,6 +426,19 @@ class FakeSlack:
         if method == "chat.update":
             self._check_edit(params)
         self._check_fallback(method, params["blocks"][0]["elements"], params["text"])
+        self._check_byline(method, params["blocks"][0]["elements"], event, payload)
+
+    def _check_byline(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
+        """A post starts with its own label in bold, after its kind's marker if it has one, and styles nothing else."""
+        marker = MARKERS.get(payload.get("kind", "")) if event == "xcomms_update" else None
+        label = {"type": "text", "text": f"[{payload['label']}]", "style": {"bold": True}}
+        start = [{"type": "text", "text": marker}, label] if marker else [label]
+        first = sections[0]["elements"] if sections[0]["type"] == "rich_text_section" else []
+        styled = [leaf for section in sections for leaf in section["elements"] if "style" in leaf]
+        after = first[len(start)] if len(first) > len(start) else {}
+        apart = after == BREAK or (after.get("type") == "text" and str(after.get("text", "")).startswith(" "))
+        if first[: len(start)] != start or styled != [label] or not apart:
+            self.violation(f"{method} does not start with {start!r} alone in bold and set apart: {sections!r}")
 
     def _check_blocks(self, method: str, blocks: Any) -> tuple[list[str], list[str]]:
         """The users mentioned and the URLs linked; anything the composer never builds is a violation."""
@@ -470,16 +487,22 @@ class FakeSlack:
         """The fallback says what the blocks say: each built line as its parts read, a mention as `@` and a name, and
         each quoted line marked with `&gt; `, which no built line may start with."""
         lines: list[str] = []
-        for section in sections:
+        for n, section in enumerate(sections):
             if section["type"] == "rich_text_quote":
                 quoted = "".join(leaf["text"] for leaf in section["elements"]).split("\n")
                 lines += [re.escape("&gt; " + _entities(line)) for line in quoted]
                 continue
+            # Slack runs a section into a quote that follows it, so such a section, and only such, ends its line.
+            ends = sections[n + 1]["type"] == "rich_text_quote" if n + 1 < len(sections) else False
+            if ends != (section["elements"][-1] == BREAK) or section["elements"] == [BREAK]:
+                self.violation(f"{method} breaks a line at the end of a section only before a quote: {section!r}")
             built = [""]
-            for leaf in section["elements"]:
+            for leaf in section["elements"][:-1] if ends else section["elements"]:
                 if leaf["type"] == "text" and "\n" in leaf["text"]:
                     if leaf["text"] != "\n":
                         self.violation(f"{method} builds a line holding a line break: {leaf['text']!r}")
+                    if not built[-1]:
+                        self.violation(f"{method} builds an empty line: {section!r}")
                     built.append("")
                     continue
                 if leaf["type"] == "text" and not built[-1] and _entities(leaf["text"]).startswith("&gt; "):
@@ -488,6 +511,8 @@ class FakeSlack:
                     leaf["type"], _entities(leaf.get("text", ""))
                 )
                 built[-1] += re.escape(shown) + ("[^\n]+?" if leaf["type"] == "user" else "")
+            if not built[-1]:
+                self.violation(f"{method} builds an empty line: {section!r}")
             lines += built
         if not re.fullmatch("\n".join(lines), text):
             self.violation(f"{method} text does not say what its blocks say: {text!r}")

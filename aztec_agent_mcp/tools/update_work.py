@@ -6,7 +6,7 @@ from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 
 from aztec_agent_mcp import links
-from aztec_agent_mcp.compose import Emoji, Inline, Line, Link, Mention, Quote, Text, line, render
+from aztec_agent_mcp.compose import Emoji, Inline, Line, Link, Mention, Quote, Text, byline, line, render
 from aztec_agent_mcp.context import ToolContext, caller
 from aztec_agent_mcp.fields import Goal, Note, Number, Ts
 from aztec_agent_mcp.heads import STATUS, Head, load_head, render_head
@@ -119,7 +119,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
             reply_ts = await reply(ts, body, record, failed)
             if other is not None:
                 pointer_body: list[Line | Quote] = [
-                    line(f"[{label}] ", Emoji("raised_hand"), " raised a hand about this work: "),
+                    line(*byline(label, "pointer"), " raised a hand about this work: "),
                     line(Link(links.Url(ctx.permalink(reply_ts, ts)), "the question")),
                 ]
                 record = Update(label=label, kind="pointer", work_ts=ts, about_ts=other.ts)
@@ -140,8 +140,8 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
 
     def header(label: str, hand: bool, mentioned: list[Owner], other: Head | None) -> list[Line | Quote]:
         if not hand:
-            return [line(f"[{label}] changed this work:")]
-        parts: list[Inline | str] = [f"[{label}] ", Emoji("raised_hand"), " Needs a person: "]
+            return [line(*byline(label, "change"), " changed this work:")]
+        parts: list[Inline | str] = [*byline(label, "hand"), " Needs a person: "]
         for n, owner in enumerate(mentioned):
             parts += [*([" and "] if n else []), Mention(owner)]
         if other is not None:
