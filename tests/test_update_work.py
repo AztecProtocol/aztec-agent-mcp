@@ -1,0 +1,177 @@
+from typing import Any
+
+import pytest
+
+from dev.fake_slack import BOT_ID, BOT_USER, REPO, FakeSlack
+from tests.conftest import Server
+from tests.support import HEADERS, HOSTILE, REACH, head, literal, ours, texts, update, work
+
+pytestmark = pytest.mark.anyio
+
+
+def writes(fake: FakeSlack) -> list[str]:
+    return [call.method for call in fake.calls if call.method.startswith("chat.")]
+
+
+def users(fake: FakeSlack) -> list[str]:
+    elements = fake.calls[-1].params["blocks"][0]["elements"]
+    return [leaf["user_id"] for section in elements for leaf in section["elements"] if leaf["type"] == "user"]
+
+
+async def thread(server: Server, ts: str) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = (await server.call("bob", "read_messages", thread_ts=ts))["messages"]
+    return messages
+
+
+async def test_a_pr_number_sets_pr_open_links_it_and_records_the_change(server: Server, fake: FakeSlack) -> None:
+    ts = head(fake, "alice")
+    answer = await server.call("alice", "update_work", ts=ts, pr=201)
+    assert answer["status"] == "pr_open" and answer["ts"] == ts
+    edit = next(call for call in fake.calls if call.method == "chat.update")
+    assert "Status: :twisted_rightwards_arrows: · PR open" in edit.params["text"].splitlines()
+    assert {"type": "link", "url": f"https://github.com/{REPO}/pull/201", "text": "#201"} in (
+        edit.params["blocks"][0]["elements"][0]["elements"]
+    )
+    head_read, record = await thread(server, ts)
+    assert head_read["from"]["label"] == "alice"
+    assert head_read["work"]["status"] == "pr_open" and head_read["work"]["pr"] == 201
+    assert head_read["work"]["title"] == "alice work"
+    assert record["ts"] == answer["reply_ts"] and record["kind"] == "change" and record["work_ts"] == ts
+    assert await server.error("bob", "update_work", ts=ts, status="merged") == (
+        "not_your_work: only the label that declared this head may change it."
+    )
+
+
+async def test_a_new_goal_is_recorded_with_the_old_one(server: Server, fake: FakeSlack) -> None:
+    ts = head(fake, "alice")
+    await server.call("alice", "update_work", ts=ts, goal="A sharper goal", note="Scope cut after review")
+    record = (await thread(server, ts))[1]
+    assert record["text"].splitlines() == [
+        "changed this work:",
+        "Goal was: a goal",
+        "Goal now: A sharper goal",
+        "Scope cut after review",
+    ]
+
+
+async def test_a_hand_about_another_head_pages_both_owners_once_and_leaves_a_pointer(
+    server: Server, fake: FakeSlack
+) -> None:
+    mine, theirs = head(fake, "alice"), head(fake, "bob")
+    answer = await server.call("alice", "update_work", ts=mine, status="needs_person", note="Same file?", about=theirs)
+    assert answer["status"] == "needs_person"
+    hand = next(call for call in fake.calls if call.params.get("thread_ts") == mine)
+    assert [
+        leaf["user_id"] for leaf in hand.params["blocks"][0]["elements"][0]["elements"] if leaf["type"] == "user"
+    ] == [
+        "UALICE1",
+        "UBOB1",
+    ]
+    assert users(fake) == []
+    for ts in (mine, theirs):
+        reply = (await thread(server, ts))[-1]
+        assert (reply["work_ts"], reply["about_ts"]) == (mine, theirs)
+        assert reply["kind"] == ("hand" if ts == mine else "pointer")
+    before = len(writes(fake))
+    # One hand per label about a head, from whichever of the label's heads it is raised.
+    for ts in (mine, head(fake, "alice", title="other work")):
+        error = await server.error("alice", "update_work", ts=ts, status="needs_person", note="Again?", about=theirs)
+        assert error.startswith("already_raised")
+    assert len(writes(fake)) == before
+
+
+async def test_a_hand_without_about_pages_only_the_callers_owner_and_not_twice(server: Server, fake: FakeSlack) -> None:
+    ts = head(fake, "alice")
+    await server.call("alice", "update_work", ts=ts, status="needs_person", note="Which API?")
+    assert users(fake) == ["UALICE1"]
+    error = await server.error("alice", "update_work", ts=ts, status="needs_person", note="Again?")
+    assert error.startswith("already_raised")
+
+
+async def test_two_heads_of_one_owner_are_mentioned_once(server: Server, fake: FakeSlack, config: Any) -> None:
+    (config.owners_dir / "carol.json").write_text('{"name": "Bob Example", "user_id": "UBOB1"}')
+    fake.owners["carol"] = "UBOB1"
+    mine, theirs = head(fake, "carol"), head(fake, "bob")
+    await server.call("carol", "update_work", ts=mine, status="needs_person", note="Ours?", about=theirs)
+    hand = next(call for call in fake.calls if call.params.get("thread_ts") == mine)
+    assert [
+        leaf["user_id"] for leaf in hand.params["blocks"][0]["elements"][0]["elements"] if leaf["type"] == "user"
+    ] == ["UBOB1"]
+
+
+@pytest.mark.parametrize(
+    ("caller", "target", "arguments", "error"),
+    [
+        ("alice", "reply", {"status": "merged"}, "not_a_head"),
+        ("alice", "work-reply", {"status": "merged"}, "not_a_head"),
+        ("alice", "legacy", {"status": "merged"}, "not_a_head"),
+        ("alice", "person", {"status": "merged"}, "not_a_head"),
+        ("alice", "other-app", {"status": "merged"}, "not_a_head"),
+        ("alice", "missing", {"status": "merged"}, "not_a_head"),
+        ("bob", "mine", {"status": "merged"}, "not_your_work"),
+        ("alice", "mine", {}, "nothing_to_change"),
+        ("alice", "mine", {"note": "only a note"}, "nothing_to_change"),
+        ("alice", "mine", {"status": "needs_person"}, "note_required"),
+        ("alice", "mine", {"status": "working", "about": "theirs"}, "about_needs_a_hand"),
+        ("alice", "mine", {"status": "needs_person", "note": "q", "about": "mine"}, "about_not_open"),
+        ("alice", "mine", {"status": "needs_person", "note": "q", "about": "merged"}, "about_not_open"),
+        ("alice", "mine", {"status": "needs_person", "note": "q", "about": "person"}, "about_not_open"),
+        ("alice", "mine", {"status": "needs_person", "note": "q", "about": "carols"}, "no_owner"),
+        ("carol", "carols", {"status": "needs_person", "note": "q"}, "no_owner"),
+    ],
+)
+async def test_refused_updates_write_nothing(
+    server: Server, fake: FakeSlack, caller: str, target: str, arguments: dict[str, Any], error: str
+) -> None:
+    mine = head(fake, "alice")
+    targets = {
+        "mine": mine,
+        "theirs": head(fake, "bob"),
+        "carols": head(fake, "carol"),
+        "merged": head(fake, "bob", "merged"),
+        "reply": ours(fake, update("alice", "change", mine), thread_ts=mine),
+        "work-reply": ours(fake, work("alice"), thread_ts=mine),
+        "legacy": str(fake.add("[alice] old", user=BOT_USER, bot_id=BOT_ID)["ts"]),
+        "person": str(fake.add("a person", user="UBOB1")["ts"]),
+        "other-app": str(fake.add("[alice] x", user=None, bot_id="BOTHER", metadata=work("alice"))["ts"]),
+        "missing": "1796745000.000001",
+    }
+    if "about" in arguments:
+        arguments = {**arguments, "about": targets[arguments["about"]]}
+    assert (await server.error(caller, "update_work", ts=targets[target], **arguments)).startswith(error)
+    assert writes(fake) == []
+
+
+@pytest.mark.parametrize(
+    ("failing", "message"),
+    [
+        ("chat.update", "Slack rate limit. Retry after 60 seconds."),
+        ("chat.postMessage", "The head was updated; the record of the change was not posted."),
+        ("pointer", "The hand was raised; the pointer in the other thread was not posted. Do not raise it again."),
+    ],
+)
+async def test_a_failure_part_way_says_what_was_written(
+    server: Server, fake: FakeSlack, failing: str, message: str
+) -> None:
+    mine, theirs = head(fake, "alice"), head(fake, "bob")
+    if failing == "pointer":
+        post = fake._handlers["chat.postMessage"]
+
+        def refuse_the_pointer(params: dict[str, Any]) -> dict[str, Any]:
+            return {"ok": False, "error": "fatal_error"} if params.get("thread_ts") == theirs else post(params)
+
+        fake._handlers["chat.postMessage"] = refuse_the_pointer
+    else:
+        fake.fail_next(failing, status=429)
+    arguments = {"ts": mine, "status": "needs_person", "note": "q", "about": theirs}
+    assert (await server.error("alice", "update_work", **arguments)).endswith(message)
+    if failing == "pointer":
+        assert (await server.error("alice", "update_work", **arguments)).startswith("already_raised")
+
+
+async def test_hostile_text_stays_literal(server: Server, fake: FakeSlack) -> None:
+    ts = head(fake, "alice")
+    arguments = {**REACH, "ts": ts, "goal": HOSTILE[:140], "note": HOSTILE, "status": "needs_person"}
+    await server.rpc(server.keys["alice"], "tools/call", {"name": "update_work", "arguments": arguments}, **HEADERS)
+    assert literal(HOSTILE) in texts(fake.calls[-1])
+    assert users(fake) == ["UALICE1"]
