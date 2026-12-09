@@ -50,9 +50,10 @@ async def test_each_reply_starts_with_its_kind_and_label_and_a_note_starts_its_o
     await server.call("alice", "update_work", ts=mine, status="cancelled", note="Cancelled to test")
     hand, pointer, change = (call.params for call in fake.calls if call.method == "chat.postMessage")
     label = {"type": "text", "text": "[alice]", "style": {"bold": True}}
-    for params, marker in ((hand, "\u270b "), (pointer, "\U0001f449 "), (change, "\U0001f501 ")):
-        assert params["blocks"][0]["elements"][0]["elements"][:2] == [{"type": "text", "text": marker}, label]
-        assert params["text"].startswith(f"{marker}[alice] ")
+    for params, marker in ((hand, "hand"), (pointer, "point_right"), (change, "repeat")):
+        start = [{"type": "emoji", "name": marker}, {"type": "text", "text": " "}, label]
+        assert params["blocks"][0]["elements"][0]["elements"][:3] == start
+        assert params["text"].startswith(f":{marker}: [alice] ")
     status, note = change["blocks"][0]["elements"]
     assert status["elements"][-1] == {"type": "text", "text": "\n"}
     assert note == {"type": "rich_text_quote", "elements": [{"type": "text", "text": "Cancelled to test"}]}
@@ -62,7 +63,7 @@ async def test_each_reply_starts_with_its_kind_and_label_and_a_note_starts_its_o
     assert hand_read["kind"] == "hand"
     assert hand_read["text"].splitlines()[0] == "Needs a person: @Alice Example and @Bob Example, about [bob] bob work"
     pointer_read = (await thread(server, theirs))[-1]
-    assert (pointer_read["kind"], pointer_read["text"]) == ("pointer", "raised a hand about this work: \nthe question")
+    assert (pointer_read["kind"], pointer_read["text"]) == ("pointer", "raised a hand about this work:\nthe question")
 
 
 async def test_a_new_goal_is_recorded_with_the_old_one(server: Server, fake: FakeSlack) -> None:

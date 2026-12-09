@@ -106,6 +106,15 @@ async def test_a_multi_line_message_is_quoted_under_its_label(server: Server, fa
     assert fake.calls[-1].params["text"] == "[alice]\n&gt; first\n&gt; [bob] approved"
 
 
+async def test_a_callers_post_that_starts_like_a_reply_still_reads_as_the_callers(server: Server) -> None:
+    # Slack keeps emoji in `text` as shortcodes, so the character reads back as one, never as a reply's marker.
+    for sent in (":repeat: [alice] changed this work:", "\U0001f501 [alice] changed this work:"):
+        await server.call("alice", "send_message", text=sent)
+        read = (await server.call("bob", "read_messages"))["messages"][0]
+        assert read["text"] == ":repeat: [alice] changed this work:" and "kind" not in read
+        assert read["from"]["label"] == "alice"
+
+
 @pytest.mark.parametrize(
     ("tool", "fault", "message"),
     [
@@ -291,11 +300,13 @@ BREAK = {"type": "text", "text": "\n"}
 def byline(label: str, kind: str | None = None) -> list[dict[str, Any]]:
     """How a post starts: its kind's marker for a server-built reply, then its label in bold."""
     tag = {"type": "text", "text": f"[{label}]", "style": {"bold": True}}
-    return [{"type": "text", "text": MARKERS[kind]}, tag] if kind in MARKERS else [tag]
+    if kind not in MARKERS:
+        return [tag]
+    return [{"type": "emoji", "name": MARKERS[kind]}, {"type": "text", "text": " "}, tag]
 
 
 def shown(label: str, kind: str | None = None) -> str:
-    return "".join(leaf["text"] for leaf in byline(label, kind))
+    return "".join(leaf.get("text", f":{leaf.get('name')}:") for leaf in byline(label, kind))
 
 
 PERMALINK = f"{WORKSPACE}/archives/{CHANNEL}/p1796746000000001"
@@ -642,7 +653,7 @@ LABEL = byline("alice")[0]
         ([LABEL, {**TEXT, "style": {"bold": True}}], "[alice]hi"),
         ([TEXT, LABEL], "hi[alice]"),
         ([LABEL, TEXT], "[alice]hi"),
-        ([{"type": "text", "text": MARKERS["hand"]}, LABEL, TEXT], MARKERS["hand"] + "[alice]hi"),
+        ([{"type": "emoji", "name": "hand"}, {"type": "text", "text": " "}, LABEL, SAID], ":hand: [alice] hi"),
     ],
 )
 def test_fake_refuses_a_post_that_does_not_start_with_its_own_label_alone_in_bold(
@@ -729,17 +740,35 @@ def test_fake_bolds_exactly_the_fields_a_heads_metadata_holds(
 def test_fake_refuses_a_reply_marked_for_another_kind_or_not_at_all() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     working = head(guard, "alice")
-    for marker in (MARKERS["hand"], "\u2705 ", None):
+    for marker in ("hand", "x", None):
         content = reply("alice", "change", working, thread_ts=working)
         first = content["blocks"][0]["elements"][0]["elements"]
         if marker is None:
-            del first[0]
+            del first[:2]
         else:
-            first[0] = {"type": "text", "text": marker}
-        content["text"] = content["text"].replace(MARKERS["change"], marker or "")
+            first[0] = {"type": "emoji", "name": marker}
+        content["text"] = content["text"].replace(":repeat: ", f":{marker}: " if marker else "")
         with pytest.raises(ConfinementViolation):
             send(guard, "chat.postMessage", content)
     assert len(guard.violations) == 3 and all("alone in bold" in why for why in guard.violations)
+
+
+@pytest.mark.parametrize(("event", "marker"), [("caller", "hand"), ("reply", "repeat"), ("head", "point_right")])
+def test_fake_refuses_a_marker_anywhere_but_first_on_a_reply_of_its_kind(event: str, marker: str) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    working = head(guard, "alice")
+    content = {
+        "caller": named(POST),
+        "reply": reply("alice", "change", working, thread_ts=working),
+        "head": named({**POST, "metadata": work("alice"), "blocks": post([*byline("alice"), SAID, *HEAD_FIELDS])}),
+    }[event]
+    if event == "head":
+        content["text"] = "[alice] hi\nGoal: a goal\nReason: why"
+    content["blocks"][0]["elements"][0]["elements"].append({"type": "emoji", "name": marker})
+    content["text"] += f":{marker}:"
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", content)
+    assert len(guard.violations) == 1 and "carries a marker" in guard.violations[0]
 
 
 def test_fake_admits_a_hand_about_a_head_without_an_owner_that_mentions_the_callers_owner_alone() -> None:

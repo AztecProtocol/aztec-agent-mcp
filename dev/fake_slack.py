@@ -39,6 +39,10 @@ example shows the subtype, the username and no user, and is the only shape the d
 an edit keeps the name and icon, are guesses. Without `chat:write.customize`, Slack is reported to accept the
 two fields and ignore them, without an error, and the fake stores such a post unnamed; the fence refuses sending
 them at all from a token without the scope, and requires them on every post from a token with it.
+
+Observed on Slack: a post's `text` comes back with emoji characters as shortcodes (U+1F501, U+270B and U+1F449 as
+`:repeat:`, `:hand:` and `:point_right:`). The fake rewrites only those three, so any other emoji a caller writes reads
+back from Slack as a shortcode but from the fake as the character.
 """
 
 import base64
@@ -80,9 +84,14 @@ WORDS = {"title": 60, "goal": 140, "reason": 200, "part_of": 80, "branch": 200}
 STATUS = frozenset({"working", "pr_open", "needs_person", "merged", "cancelled"})
 KINDS = frozenset({"note", "notice", "answer", "change", "hand", "pointer"})
 EMOJI = frozenset({"arrow_forward", "twisted_rightwards_arrows", "raised_hand", "white_check_mark", "x"})
-# The only text before a post's label: the marker of a reply the server writes for a caller, by its kind.
-MARKERS = {"change": "\U0001f501 ", "hand": "\u270b ", "pointer": "\U0001f449 "}
+# The only thing before a post's label: the emoji marker of a reply the server writes for a caller, by its kind, and
+# nowhere else in any post.
+MARKERS = {"change": "repeat", "hand": "hand", "pointer": "point_right"}
+# Every emoji element the composer builds; `_check_byline` holds the markers to their one place.
+ALL_EMOJI = EMOJI | frozenset(MARKERS.values())
 BREAK = {"type": "text", "text": "\n"}
+# Slack hands a post's `text` back with emoji characters as shortcodes; these are the ones observed.
+SHORTCODES = {"\U0001f501": ":repeat:", "\u270b": ":hand:", "\U0001f449": ":point_right:"}
 # A head's field labels in order, each shown exactly when its metadata holds the field: besides a post's own label,
 # the only bold text the server writes.
 FIELDS = {"Goal:": "goal", "Reason:": "reason", "Part of:": "part_of", "PR:": "pr"}
@@ -150,6 +159,12 @@ def _spaced(leaves: list[Any], n: int) -> bool:
     if not isinstance(leaf, dict) or leaf.keys() != {"type", "text"}:
         return False
     return leaf["type"] == "text" and str(leaf["text"]).startswith(" ")
+
+
+def _as_stored(text: str) -> str:
+    for character, shortcode in SHORTCODES.items():
+        text = text.replace(character, shortcode)
+    return text
 
 
 def _printable(text: Any) -> bool:
@@ -309,7 +324,7 @@ class FakeSlack:
         """Store a message as Slack would after a successful post, and return it. `fields` sets anything else Slack
         stores (bot_id, app_id, subtype, metadata, blocks), so tests can plant posts no server would write."""
         ts = ts or self._next_ts()
-        message: dict[str, Any] = {"type": "message", "ts": ts, "text": text}
+        message: dict[str, Any] = {"type": "message", "ts": ts, "text": _as_stored(text)}
         if user is not None:
             message["user"] = user
         message.update(fields)
@@ -469,11 +484,12 @@ class FakeSlack:
         self._check_byline(method, params["blocks"][0]["elements"], event, payload)
 
     def _check_byline(self, method: str, sections: list[dict[str, Any]], event: str, payload: dict[str, Any]) -> None:
-        """A post starts with its own label in bold, after its kind's marker if it has one, and styles nothing else but
-        a head's field labels, exactly those its metadata holds, each starting its line before a plain value."""
+        """A post starts with its own label in bold, after its kind's marker if it has one, carries no other marker, and
+        styles nothing else but a head's field labels, exactly those its metadata holds, each starting its line before
+        a plain value."""
         marker = MARKERS.get(payload.get("kind", "")) if event == "xcomms_update" else None
         label = {"type": "text", "text": f"[{payload['label']}]", "style": {"bold": True}}
-        start = [{"type": "text", "text": marker}, label] if marker else [label]
+        start = [{"type": "emoji", "name": marker}, {"type": "text", "text": " "}, label] if marker else [label]
         first = sections[0]["elements"] if sections[0]["type"] == "rich_text_section" else []
         apart = len(first) > len(start) and (first[len(start)] == BREAK or _spaced(first, len(start)))
         styled = [n for n, leaf in enumerate(first) if "style" in leaf][1:]
@@ -485,6 +501,9 @@ class FakeSlack:
         elsewhere = any("style" in leaf for section in sections[1:] for leaf in section["elements"])
         if first[: len(start)] != start or not apart or not fields or elsewhere:
             self.violation(f"{method} does not start with {start!r} alone in bold and set apart: {sections!r}")
+        leaves = [leaf for section in sections for leaf in section["elements"]]
+        if sum(leaf["type"] == "emoji" and leaf["name"] in MARKERS.values() for leaf in leaves) != bool(marker):
+            self.violation(f"{method} carries a marker other than the one starting a reply of its kind: {sections!r}")
 
     def _check_blocks(self, method: str, blocks: Any) -> tuple[list[str], list[str]]:
         """The users mentioned and the URLs linked; anything the composer never builds is a violation."""
@@ -514,7 +533,7 @@ class FakeSlack:
                         continue
                 elif quote:
                     pass
-                elif kind == "emoji" and keys == {"type", "name"} and str(leaf["name"]) in EMOJI:
+                elif kind == "emoji" and keys == {"type", "name"} and str(leaf["name"]) in ALL_EMOJI:
                     continue
                 elif kind == "user" and keys == {"type", "user_id"} and isinstance(leaf["user_id"], str):
                     users.append(leaf["user_id"])
@@ -741,7 +760,9 @@ class FakeSlack:
             raise _Rejected("message_not_found")
         if target.get("bot_id") != BOT_ID:
             raise _Rejected("cant_update_message")
-        target.update(text=params.get("text", target["text"]), blocks=params["blocks"], metadata=params["metadata"])
+        target.update(
+            text=_as_stored(params.get("text", target["text"])), blocks=params["blocks"], metadata=params["metadata"]
+        )
         target["edited"] = {"user": BOT_USER, "ts": self._next_ts()}
         return {
             "ok": True,

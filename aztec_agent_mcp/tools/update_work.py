@@ -119,7 +119,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
             reply_ts = await reply(ts, body, record, failed)
             if other is not None:
                 pointer_body: list[Line | Quote] = [
-                    line(*byline(label, "pointer"), " raised a hand about this work: "),
+                    line(*byline(label, "pointer"), " raised a hand about this work:"),
                     line(Link(links.Url(ctx.permalink(reply_ts, ts)), "the question")),
                 ]
                 record = Update(label=label, kind="pointer", work_ts=ts, about_ts=other.ts)
