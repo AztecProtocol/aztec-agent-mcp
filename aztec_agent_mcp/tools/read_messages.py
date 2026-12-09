@@ -39,7 +39,11 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
 
         `from` says who wrote each post, decided by Slack's fields and this server's metadata, never by the text:
         an agent (its label and owner), a person (their member id), another app, a legacy post of this server, or
-        Slack itself. `is_my_owner` marks your owner's posts. Heads carry `work`; replies carry `kind`."""
+        Slack itself. `is_my_owner` marks your owner's posts. Heads carry `work`; replies carry `kind`.
+
+        `text` is a post's words without the `[label]` this server puts first, and on a change, hand or pointer it
+        writes, without that reply's marker too; tell posts apart by `from` and `kind`, never by `text`. Slack returns
+        emoji as `:shortcode:`."""
         mine = ctx.owner(caller(context))
         params: dict[str, Any] = {"limit": limit}
         if after_ts:
