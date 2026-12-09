@@ -203,6 +203,8 @@ async def test_callers_reach_only_the_pinned_channel(server: Server, fake: FakeS
         "parse": "none",
         "unfurl_links": False,
         "unfurl_media": False,
+        "username": "alice · agent",
+        "icon_emoji": ":robot_face:",
         "blocks": [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": line}]}],
         "metadata": {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": "alice"}},
     }
@@ -223,7 +225,8 @@ def test_the_channels_this_code_may_serve_are_pinned() -> None:
 def test_policy_admits_only_the_channel_methods() -> None:
     def shape(name: str) -> tuple[Any, ...]:
         rule = POLICY[name]
-        return rule.verb, sorted(rule.params), rule.fixed, sorted(rule.escaped), sorted(rule.composed), rule.channel
+        shape = rule.verb, sorted(rule.params), rule.fixed, sorted(rule.escaped), sorted(rule.composed), rule.channel
+        return (*shape, rule.sender) if rule.sender else shape
 
     read = {"include_all_metadata": "true"}
     write = ["blocks", "metadata"]
@@ -247,11 +250,24 @@ def test_policy_admits_only_the_channel_methods() -> None:
         ),
         "chat.postMessage": (
             "POST",
-            ["blocks", "channel", "metadata", "mrkdwn", "parse", "text", "thread_ts", "unfurl_links", "unfurl_media"],
+            [
+                "blocks",
+                "channel",
+                "icon_emoji",
+                "metadata",
+                "mrkdwn",
+                "parse",
+                "text",
+                "thread_ts",
+                "unfurl_links",
+                "unfurl_media",
+                "username",
+            ],
             {"mrkdwn": False, "parse": "none", "unfurl_links": False, "unfurl_media": False},
             ["text"],
             write,
             True,
+            {"username": "{label} · agent", "icon_emoji": ":robot_face:"},
         ),
         "chat.update": (
             "POST",
@@ -298,8 +314,16 @@ POST = {
 }
 
 
+def named(content: dict[str, Any]) -> dict[str, Any]:
+    """A post as the server sends it from a token that may name its sender: after its metadata's label."""
+    metadata = content.get("metadata")
+    payload = metadata.get("event_payload") if isinstance(metadata, dict) else None
+    label = payload.get("label", "alice") if isinstance(payload, dict) else "alice"
+    return {"username": f"{label} · agent", "icon_emoji": ":robot_face:"} | content
+
+
 def body(**fields: Any) -> bytes:
-    return json.dumps({**POST, **fields}).encode()
+    return json.dumps(named({**POST, **fields})).encode()
 
 
 def section(*elements: dict[str, Any]) -> dict[str, Any]:
@@ -332,7 +356,7 @@ def reply(label: str, kind: str, work_ts: str, *mentioned: str, **thread: str) -
     blocks = [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": elements}]}]
     text = shown(label, kind) + " hi" + "@someone" * len(mentioned)
     content = {**POST, "text": text, "blocks": blocks, "metadata": update(label, kind, work_ts, **about)}
-    return content | ({"thread_ts": thread["thread_ts"]} if "thread_ts" in thread else {})
+    return named(content | ({"thread_ts": thread["thread_ts"]} if "thread_ts" in thread else {}))
 
 
 def plant(guard: FakeSlack) -> dict[str, str]:
@@ -387,7 +411,7 @@ TWO_BREAKS = body(
 )
 # Escaped in the blocks too, as an earlier composer sent it: Slack would show the entities.
 ESCAPED_BLOCK = body(text="a&lt;b", blocks=json.loads(leaves({"type": "text", "text": "a&lt;b"}))["blocks"])
-BARE = json.dumps({key: value for key, value in POST.items() if key != "metadata"}).encode()
+BARE = json.dumps(named({key: value for key, value in POST.items() if key != "metadata"})).encode()
 POST_URL = f"{API}chat.postMessage"
 
 
@@ -418,7 +442,12 @@ POST_URL = f"{API}chat.postMessage"
         ("POST", POST_URL, body(parse="full"), JSON, "must send parse='none'"),
         ("POST", POST_URL, body(link_names=True), JSON, "outside the policy"),
         ("POST", POST_URL, body(as_user=True), JSON, "outside the policy"),
-        ("POST", POST_URL, body(username="bob"), JSON, "outside the policy"),
+        ("POST", POST_URL, body(reply_broadcast=True), JSON, "outside the policy"),
+        ("POST", POST_URL, json.dumps(POST).encode(), JSON, "names its sender with []"),
+        ("POST", POST_URL, json.dumps({**POST, "icon_emoji": ":robot_face:"}).encode(), JSON, "names its sender with"),
+        ("POST", POST_URL, body(icon_emoji=":smiling_imp:"), JSON, "must send icon_emoji=':robot_face:'"),
+        ("POST", POST_URL, body(username="bob · agent"), JSON, "names its sender 'bob · agent' on a post of 'alice'"),
+        ("POST", POST_URL, body(username="alice"), JSON, "names its sender 'alice' on a post of 'alice'"),
         ("POST", POST_URL, body(icon_url="https://x"), JSON, "outside the policy"),
         ("POST", POST_URL, body(text="hi <!here>"), JSON, "escaped string"),
         ("POST", POST_URL, body(text="a & b"), JSON, "escaped string"),
@@ -514,6 +543,17 @@ def test_fake_refuses_requests_outside_the_policy(
     assert guard.calls == []
 
 
+def test_fake_refuses_a_named_post_from_a_token_without_the_scope() -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, seed=1, owners=OWNER_IDS, scopes=frozenset({"chat:write"}))
+    headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": JSON}
+    with httpx.Client(transport=guard.transport) as client, pytest.raises(ConfinementViolation):
+        client.post(POST_URL, content=body(), headers=headers)
+    assert guard.violations == [
+        "chat.postMessage names its sender with ['icon_emoji', 'username'] from a token with scopes ['chat:write']"
+    ]
+    assert guard.calls == []
+
+
 @pytest.mark.parametrize(
     ("label", "kind", "work_at", "thread", "mentioned", "about", "why"),
     [
@@ -601,7 +641,7 @@ def test_fake_refuses_a_post_that_does_not_start_with_its_own_label_alone_in_bol
 ) -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     with pytest.raises(ConfinementViolation):
-        send(guard, "chat.postMessage", {**POST, "text": text, "blocks": post(elements)})
+        send(guard, "chat.postMessage", named({**POST, "text": text, "blocks": post(elements)}))
     assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
 
 
@@ -630,12 +670,14 @@ def test_fake_bolds_only_a_heads_own_field_labels_each_starting_its_line(
 ) -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     elements = [*byline("alice"), plain(" Guide"), *rest]
-    content = {
-        **POST,
-        "metadata": metadata,
-        "text": "".join(leaf["text"] for leaf in elements),
-        "blocks": post(elements),
-    }
+    content = named(
+        {
+            **POST,
+            "metadata": metadata,
+            "text": "".join(leaf["text"] for leaf in elements),
+            "blocks": post(elements),
+        }
+    )
     with pytest.raises(ConfinementViolation):
         send(guard, "chat.postMessage", content)
     assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
@@ -659,12 +701,14 @@ def test_fake_bolds_exactly_the_fields_a_heads_metadata_holds(
 ) -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     elements = [*byline("alice"), plain(" alice work"), *fields]
-    content = {
-        **POST,
-        "metadata": metadata,
-        "text": "".join(leaf["text"] for leaf in elements),
-        "blocks": post(elements),
-    }
+    content = named(
+        {
+            **POST,
+            "metadata": metadata,
+            "text": "".join(leaf["text"] for leaf in elements),
+            "blocks": post(elements),
+        }
+    )
     if admitted:
         assert send(guard, "chat.postMessage", content)["ok"]
         return

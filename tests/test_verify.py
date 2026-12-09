@@ -176,9 +176,16 @@ def commission(world: World, capsys: pytest.CaptureFixture[str], *argv: str) -> 
     return code, checks
 
 
-@pytest.mark.parametrize("scopes", ["chat:write,channels:history", "channels:history, chat:write"])
+@pytest.mark.parametrize(
+    ("scopes", "names"),
+    [
+        ("chat:write,channels:history", "off"),
+        ("channels:history, chat:write", "off"),
+        ("chat:write.customize,channels:history,chat:write", "on"),
+    ],
+)
 def test_a_healthy_staging_release_passes_every_local_check(
-    world: World, capsys: pytest.CaptureFixture[str], scopes: str
+    world: World, capsys: pytest.CaptureFixture[str], scopes: str, names: str
 ) -> None:
     world.scopes = scopes
     for env in ("aztec-agent-mcp", "aztec-agent-mcp-staging"):  # a mirror's temporary file is never a digest
@@ -186,7 +193,8 @@ def test_a_healthy_staging_release_passes_every_local_check(
     code, checks = commission(world, capsys)
     assert code == 0, checks
     assert [check["name"] for check in checks] == ["ready", "mcp", "separation", "token"]
-    assert "['channels:history', 'chat:write']" in checks[-1]["detail"]
+    assert "['channels:history', 'chat:write'" in checks[-1]["detail"]
+    assert f"sender names {names};" in checks[-1]["detail"]
     path = "/aztec-agent-mcp-staging/client-keys"
     assert world.ssm_calls == [{"Path": path, "Recursive": False, "WithDecryption": True}]
     bearer = "Bearer " + KEY
@@ -221,6 +229,9 @@ def repoint(world: World) -> None:
         ),
         pytest.param(lambda w: setattr(w, "scopes", "chat:write"), "token", "['chat:write']", id="required-missing"),
         pytest.param(lambda w: setattr(w, "scopes", SCOPES + ",reactions:read"), "token", "1 unexpected", id="extra"),
+        pytest.param(
+            lambda w: setattr(w, "scopes", SCOPES + ",chat:write.customized"), "token", "1 unexpected", id="near-miss"
+        ),
         pytest.param(lambda w: setattr(w, "history", {"ok": True}), "token", "answered ok", id="production-readable"),
         pytest.param(lambda w: setattr(w, "ss", SS.replace("pid=1,", "pid=2,", 1)), "ready", "PID 1", id="holders"),
         pytest.param(repoint, "ready", "does not run fedcba", id="current-moved-without-a-restart"),

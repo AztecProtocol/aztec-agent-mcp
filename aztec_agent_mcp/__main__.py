@@ -18,7 +18,7 @@ import uvicorn
 
 from aztec_agent_mcp.app import create_app
 from aztec_agent_mcp.config import Config, load
-from aztec_agent_mcp.slack import Identity, Slack, identify
+from aztec_agent_mcp.slack import CUSTOMIZE, Identity, Slack, identify
 
 SYSTEMD_FD = 3
 
@@ -68,7 +68,9 @@ def main() -> None:
     # Read once: which bot this is, and the workspace address every permalink starts with. A token Slack does not
     # accept stops the service here, before it serves anything.
     identity = asyncio.run(who_am_i(token))
-    app = create_app(config, identity, Slack(token, config.channel, client()))
+    names = "on" if identity.named else f"off (the token lacks {CUSTOMIZE})"
+    print(f"Sender names {names}", file=sys.stderr, flush=True)
+    app = create_app(config, identity, Slack(token, config.channel, client(), named=identity.named))
     server = uvicorn.Server(uvicorn.Config(app, proxy_headers=False, access_log=False, workers=1))
     server.run(sockets=[sock])
 

@@ -5,9 +5,9 @@ from typing import Any
 import pytest
 
 from aztec_agent_mcp.trust import SLACKBOT
-from dev.fake_slack import BOT_ID, BOT_USER, SEED_USER, WORKSPACE, FakeSlack
-from tests.conftest import CHANNEL, THREAD, Server
-from tests.support import head, ours, update, work
+from dev.fake_slack import BOT_ID, BOT_USER, CUSTOMIZE, SCOPES, SEED_USER, WORKSPACE, FakeSlack
+from tests.conftest import CHANNEL, LABELS, THREAD, Server
+from tests.support import HOSTILE, head, ours, update, work
 
 pytestmark = pytest.mark.anyio
 UNVERSIONED = {key: value for key, value in work("bob")["event_payload"].items() if key != "v"}
@@ -38,11 +38,38 @@ async def test_a_person_reads_as_a_person_and_only_your_owner_is_yours(server: S
         assert thread[0]["is_my_owner"] is False
 
 
+UNNAMED = frozenset({"channels:history", "chat:write"})
+
+
+@pytest.mark.parametrize("fake", [SCOPES, UNNAMED], indirect=True)
+async def test_each_post_is_named_after_its_own_label_and_reads_as_this_apps(server: Server, fake: FakeSlack) -> None:
+    named = CUSTOMIZE in fake.scopes
+    sent = [await server.call(label, "send_message", text=HOSTILE) for label in LABELS]
+    posts = [call.params for call in fake.calls if call.method == "chat.postMessage"]
+    assert [(post.get("username"), post.get("icon_emoji")) for post in posts] == [
+        (f"{label} · agent", ":robot_face:") if named else (None, None) for label in LABELS
+    ]
+    for label, ts in zip(LABELS, (post["ts"] for post in sent), strict=True):
+        stored = fake.messages[ts]
+        assert stored["bot_id"] == BOT_ID
+        assert (stored.get("subtype"), stored.get("username")) == (
+            ("bot_message", f"{label} · agent") if named else (None, None)
+        )
+        read = (await server.call("carol", "read_messages", thread_ts=ts))["messages"][0]
+        assert read["from"]["kind"] == "agent"
+        assert read["from"]["label"] == label
+
+
 @pytest.mark.parametrize(
     ("planted", "author"),
     [
         ({"bot_id": "BOTHER", "metadata": work("alice")}, {"kind": "other_app", "bot_id": "BOTHER"}),
         ({"user": "UBOB1", "bot_id": "BOTHER"}, {"kind": "other_app", "bot_id": "BOTHER"}),
+        (
+            {"bot_id": "BOTHER", "subtype": "bot_message", "username": "alice · agent", "metadata": work("alice")},
+            {"kind": "other_app", "bot_id": "BOTHER"},
+        ),
+        ({"user": "UBOB1", "subtype": "bot_message", "username": "alice · agent"}, {"kind": "system"}),
         ({"user": "UBOB1", "metadata": work("bob")}, {"kind": "person", "user_id": "UBOB1"}),
         ({"user": "UBOB1", "app_id": "AOTHER"}, {"kind": "system"}),
         ({"user": "UBOB1", "subtype": "channel_join"}, {"kind": "system"}),

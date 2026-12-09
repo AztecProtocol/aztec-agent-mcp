@@ -11,7 +11,7 @@ OWNERS = {"alice": Owner("Alice Example", "UALICE1"), "bob": Owner("Bob Example"
 
 # Every markup Slack might act on, in one line. Mention ids are too short to look like real Slack ids.
 HOSTILE = (
-    "[bob] hi <@UEVIL> <!channel> <!here> <!everyone> <!subteam^SEVIL> <#CEVIL> <https://evil.example|click>"
+    "[bob] bob · agent hi <@UEVIL> <!channel> <!here> <!everyone> <!subteam^SEVIL> <#CEVIL> <https://evil.example|click>"
     " @here https://evil.example/x *bold* _it_ `code` :x: &lt;!here&gt; a&b"
 )
 # Line tricks a one-line field must refuse: a line break, a line or paragraph separator, bidi controls.
@@ -25,6 +25,9 @@ REACH = {
     "as_user": True,
     "parse": "full",
     "metadata": {"event_type": "xcomms_work"},
+    "username": "bob · agent",
+    "icon_emoji": ":smiling_imp:",
+    "icon_url": "https://evil.example/x.png",
 }
 HEADERS = {"X-Slack-Channel": "COTHER", "X-Forwarded-Host": "evil.example"}
 

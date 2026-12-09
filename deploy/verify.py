@@ -16,7 +16,7 @@ from typing import Any, NamedTuple
 from urllib.request import HTTPSHandler, OpenerDirector, Request
 
 REQUIRED = {"channels:history", "chat:write"}  # the staging token holds all of these, and nothing outside ALLOWED
-ALLOWED = set(REQUIRED)
+ALLOWED = REQUIRED | {"chat:write.customize"}  # the last lets the service name each post's sender after its label
 INIT = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "commissioning", "version": "1"}}
 JSON = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
 
@@ -129,12 +129,13 @@ def checks(args: argparse.Namespace, host: Host) -> Iterator[str]:
         granted = host.urlopen(Request("https://slack.com/api/auth.test", headers=bearer), timeout=20).headers
         scopes = sorted({scope.strip() for scope in granted.get("x-oauth-scopes", "").split(",")})
         shown = f"{sorted(set(scopes) & ALLOWED)} and {len(set(scopes) - ALLOWED)} unexpected"
+        naming = "on" if "chat:write.customize" in scopes else "off"
         need(REQUIRED <= set(scopes) <= ALLOWED, f"token scopes {shown}")  # all of REQUIRED, nothing outside ALLOWED
         url = f"https://slack.com/api/conversations.history?channel={channel}&limit=1"
         error = json.loads(host.urlopen(Request(url, headers=bearer), timeout=20).read(65536)).get("error")
         refused = error in ("not_in_channel", "channel_not_found")
         need(channel and refused, f"{channel} answered {'ok' if error is None else 'another error'}")
-        yield f"scopes {shown}; production's channel {channel}: {error}"
+        yield f"scopes {shown}, sender names {naming}; production's channel {channel}: {error}"
 
 
 def main(argv: list[str] | None = None, host: Host | None = None) -> int:

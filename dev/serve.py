@@ -110,7 +110,7 @@ def main() -> int:
             config = Config(CHANNEL, REPO, ORIGIN, keys_dir, owners_dir, send_message=True)
             client = httpx.AsyncClient(transport=fake.transport)
             identity = asyncio.run(identify(TOKEN, client))
-            app = create_app(config, identity, Slack(TOKEN, CHANNEL, client), clock=fake.now)
+            app = create_app(config, identity, Slack(TOKEN, CHANNEL, client, named=identity.named), clock=fake.now)
             if args.fd is None:
                 app = loopback_host_shim(app, sock.getsockname()[1])
             asyncio.run(serve(sock, app, args.parent_pid))
