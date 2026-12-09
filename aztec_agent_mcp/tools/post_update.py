@@ -12,6 +12,7 @@ from aztec_agent_mcp.fields import Number, Sha, Ts, UpdateText
 from aztec_agent_mcp.heads import load_head
 from aztec_agent_mcp.limits import LIMITS
 from aztec_agent_mcp.metadata import CallerKind, Update
+from aztec_agent_mcp.since import people_since
 from aztec_agent_mcp.slack import SlackError
 
 
@@ -88,7 +89,12 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
 
         `refs` (at most 3) become links the server builds, each one of {pr: n}, {issue: n}, {run: id},
         {commit: full sha} of the linked repository or {post: ts} of this channel; with refs, text needs at least 20
-        characters. Returns the reply's ts and permalink."""
+        characters.
+
+        Returns the reply's ts and permalink, and `people_since`: people's replies in this thread after your previous
+        post here, or after its head, as read_messages shows them; `count` of them, the newest five in `replies`, the
+        rest readable from `after_ts`. Read them before you go on. `checked: false` means they could not be read, never
+        that nobody wrote: read the thread yourself."""
         label = caller(context)
         if refs and len(text) < LIMITS["text_min_with_refs"]:
             raise ToolError(
@@ -109,4 +115,9 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         record = Update(label=label, kind=kind, work_ts=ts)
         posted = await ctx.slack.post(text=fallback, blocks=blocks, metadata=record.metadata(), thread_ts=ts)
         reply_ts = str(posted["ts"])
-        return {"ts": reply_ts, "thread_ts": ts, "permalink": ctx.permalink(reply_ts, ts)}
+        return {
+            "ts": reply_ts,
+            "thread_ts": ts,
+            "permalink": ctx.permalink(reply_ts, ts),
+            "people_since": await people_since(ctx, label, ts, reply_ts),
+        }

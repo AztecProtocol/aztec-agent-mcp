@@ -2,13 +2,15 @@
 
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
+from aztec_agent_mcp import since
 from aztec_agent_mcp.compose import QUOTED, escape
 from dev.fake_slack import BOT_ID, BOT_USER, REPO, WORKSPACE, FakeSlack
 from tests.conftest import CHANNEL, THREAD, Server
-from tests.support import HOSTILE, REACH, head, ours, update, work
+from tests.support import HOSTILE, REACH, head, last_post, ours, update, work
 
 pytestmark = pytest.mark.anyio
 SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -31,6 +33,13 @@ def section(*elements: dict[str, Any]) -> dict[str, Any]:
     return {"type": "rich_text_section", "elements": list(elements)}
 
 
+async def read(server: Server, thread_ts: str, **arguments: Any) -> list[dict[str, Any]]:
+    """A thread as alice reads it."""
+    result = await server.call("alice", "read_messages", thread_ts=thread_ts, **arguments)
+    messages: list[dict[str, Any]] = result["messages"]
+    return messages
+
+
 async def test_text_stays_literal_and_refs_become_the_links_the_server_builds(server: Server, fake: FakeSlack) -> None:
     mine, theirs = head(fake, "alice"), head(fake, "bob")
     reply = str(fake.add("a person's reply", user="UBOB1", thread_ts=theirs)["ts"])
@@ -41,9 +50,24 @@ async def test_text_stays_literal_and_refs_become_the_links_the_server_builds(se
         "ts": sent["ts"],
         "thread_ts": theirs,
         "permalink": f"{PERMALINK}{sent['ts'].replace('.', '')}?thread_ts={theirs}&cid={CHANNEL}",
+        "people_since": {
+            "checked": True,
+            "after_ts": theirs,
+            "count": 1,
+            "replies": [
+                {
+                    "ts": reply,
+                    "thread_ts": theirs,
+                    "text": "a person's reply",
+                    "from": {"kind": "person", "user_id": "UBOB1"},
+                    "is_my_owner": False,
+                    "permalink": f"{PERMALINK}{reply.replace('.', '')}?thread_ts={theirs}&cid={CHANNEL}",
+                }
+            ],
+        },
     }
     refs_line = f"Refs: PR #201 · post {reply} · post {THREAD}"
-    assert fake.calls[-1].params == {
+    assert last_post(fake).params == {
         "channel": CHANNEL,
         "text": "\n".join(["[alice]", *(QUOTED + part for part in escape(body).split("\n")), refs_line]),
         "thread_ts": theirs,
@@ -81,7 +105,7 @@ async def test_text_stays_literal_and_refs_become_the_links_the_server_builds(se
 
     note = "tests pass on the branch"
     await server.call("alice", "post_update", ts=mine, text=note, refs=[{"issue": 5}, {"run": 9}, {"commit": SHA}])
-    assert fake.calls[-1].params["blocks"][0]["elements"] == [
+    assert last_post(fake).params["blocks"][0]["elements"] == [
         section(
             bold("[alice]"),
             text(f" {note}"),
@@ -94,11 +118,67 @@ async def test_text_stays_literal_and_refs_become_the_links_the_server_builds(se
             link(f"https://github.com/{REPO}/commit/{SHA}", f"commit {SHA[:12]}"),
         )
     ]
-    assert fake.calls[-1].params["metadata"]["event_payload"]["kind"] == "note"
+    assert last_post(fake).params["metadata"]["event_payload"]["kind"] == "note"
 
     await server.call("alice", "post_update", ts=mine, text="yes, ready", kind="answer")
-    assert fake.calls[-1].params["blocks"][0]["elements"] == [section(bold("[alice]"), text(" yes, ready"))]
-    assert fake.calls[-1].params["metadata"]["event_payload"]["kind"] == "answer"
+    assert last_post(fake).params["blocks"][0]["elements"] == [section(bold("[alice]"), text(" yes, ready"))]
+    assert last_post(fake).params["metadata"]["event_payload"]["kind"] == "answer"
+
+
+async def test_a_person_who_wrote_between_a_seen_reply_and_the_next_post_is_returned(
+    server: Server, fake: FakeSlack
+) -> None:
+    mine = head(fake, "alice")
+    fake.add("before alice spoke", user="UBOB1", thread_ts=mine)
+    first = (await server.call("alice", "post_update", ts=mine, text="starting"))["ts"]
+    seen = ours(fake, update("bob", "notice", mine), "[bob] heads up", thread_ts=mine)
+    assert [m["ts"] for m in (await read(server, mine, after_ts=first))] == [seen]
+    stop = str(fake.add(HOSTILE + " Please stop the work.", user="UALICE1", thread_ts=mine)["ts"])
+    sent = await server.call("alice", "post_update", ts=mine, text="still going")
+    # Reading on from its own post, as the agent did, skips the person's reply; the post's result carries it.
+    assert stop not in [m["ts"] for m in await read(server, mine, after_ts=sent["ts"])]
+    shown = [m for m in await read(server, mine) if m["ts"] == stop]
+    assert shown[0]["is_my_owner"] is True and shown[0]["text"] == HOSTILE + " Please stop the work."
+    assert sent["people_since"] == {"checked": True, "after_ts": first, "count": 1, "replies": shown}
+    later = await server.call("alice", "post_update", ts=mine, text="stopping")
+    assert later["people_since"] == {"checked": True, "after_ts": sent["ts"], "count": 0, "replies": []}
+
+
+async def test_in_another_labels_thread_people_count_from_the_head_and_only_the_newest_are_shown(
+    server: Server, fake: FakeSlack
+) -> None:
+    theirs = head(fake, "bob")
+    replies = [str(fake.add(f"reply {n}", user=f"UPERSON{n}", thread_ts=theirs)["ts"]) for n in range(6)]
+    sent = await server.call("alice", "post_update", ts=theirs, text="touching the same files", kind="notice")
+    since = sent["people_since"]
+    assert (since["after_ts"], since["count"]) == (theirs, 6)
+    assert [m["ts"] for m in since["replies"]] == replies[1:]
+    last = str(fake.add("thanks", user="UBOB1", thread_ts=theirs)["ts"])
+    again = await server.call("alice", "post_update", ts=theirs, text="done with them now", kind="notice")
+    assert (again["people_since"]["after_ts"], again["people_since"]["count"]) == (sent["ts"], 1)
+    assert [m["ts"] for m in again["people_since"]["replies"]] == [last]
+
+
+@pytest.mark.parametrize(
+    ("fault", "why"),
+    [
+        ({"status": 429}, "read_failed: Slack rate limit. Retry after 60 seconds."),
+        ({"cursorless": True}, "thread_too_long: the thread is longer than one read reaches."),
+        (None, "read_failed: the thread could not be read."),
+    ],
+)
+async def test_a_post_stands_and_says_nothing_was_ruled_out_when_its_thread_cannot_be_read(
+    server: Server, fake: FakeSlack, monkeypatch: pytest.MonkeyPatch, fault: dict[str, Any] | None, why: str
+) -> None:
+    mine = head(fake, "alice")
+    fake.add("Please stop the work.", user="UALICE1", thread_ts=mine)
+    if fault is None:
+        monkeypatch.setattr(since, "provenance", Mock(side_effect=KeyError("ts")))
+    else:
+        fake.fail_next("conversations.replies", after=1, **fault)
+    sent = await server.call("alice", "post_update", ts=mine, text="still going")
+    assert sent["people_since"] == {"checked": False, "why": why}
+    assert fake.messages[sent["ts"]]["thread_ts"] == mine
 
 
 @pytest.mark.parametrize(
