@@ -435,8 +435,10 @@ class FakeSlack:
         start = [{"type": "text", "text": marker}, label] if marker else [label]
         first = sections[0]["elements"] if sections[0]["type"] == "rich_text_section" else []
         styled = [leaf for section in sections for leaf in section["elements"] if "style" in leaf]
-        if first[: len(start)] != start or styled != [label]:
-            self.violation(f"{method} does not start with {start!r} alone in bold: {sections!r}")
+        after = first[len(start)] if len(first) > len(start) else {}
+        apart = after == BREAK or (after.get("type") == "text" and str(after.get("text", "")).startswith(" "))
+        if first[: len(start)] != start or styled != [label] or not apart:
+            self.violation(f"{method} does not start with {start!r} alone in bold and set apart: {sections!r}")
 
     def _check_blocks(self, method: str, blocks: Any) -> tuple[list[str], list[str]]:
         """The users mentioned and the URLs linked; anything the composer never builds is a violation."""
@@ -499,6 +501,8 @@ class FakeSlack:
                 if leaf["type"] == "text" and "\n" in leaf["text"]:
                     if leaf["text"] != "\n":
                         self.violation(f"{method} builds a line holding a line break: {leaf['text']!r}")
+                    if not built[-1]:
+                        self.violation(f"{method} builds an empty line: {section!r}")
                     built.append("")
                     continue
                 if leaf["type"] == "text" and not built[-1] and _entities(leaf["text"]).startswith("&gt; "):
@@ -507,6 +511,8 @@ class FakeSlack:
                     leaf["type"], _entities(leaf.get("text", ""))
                 )
                 built[-1] += re.escape(shown) + ("[^\n]+?" if leaf["type"] == "user" else "")
+            if not built[-1]:
+                self.violation(f"{method} builds an empty line: {section!r}")
             lines += built
         if not re.fullmatch("\n".join(lines), text):
             self.violation(f"{method} text does not say what its blocks say: {text!r}")

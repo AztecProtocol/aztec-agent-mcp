@@ -268,6 +268,7 @@ API = "https://slack.com/api/"
 JSON = "application/json"
 OUTSIDE = "outside https://slack.com/api/"
 TEXT = {"type": "text", "text": "hi"}
+SAID = {"type": "text", "text": " hi"}
 BREAK = {"type": "text", "text": "\n"}
 
 
@@ -285,13 +286,13 @@ PERMALINK = f"{WORKSPACE}/archives/{CHANNEL}/p1796746000000001"
 OWNER_IDS = {"alice": "UALICE1", "bob": "UBOB1"}
 POST = {
     "channel": CHANNEL,
-    "text": "[alice]hi",
+    "text": "[alice] hi",
     "mrkdwn": False,
     "parse": "none",
     "unfurl_links": False,
     "unfurl_media": False,
     "blocks": [
-        {"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [*byline("alice"), TEXT]}]}
+        {"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [*byline("alice"), SAID]}]}
     ],
     "metadata": {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": "alice"}},
 }
@@ -327,9 +328,9 @@ def meta(event: str, *drop: str, **fields: Any) -> bytes:
 def reply(label: str, kind: str, work_ts: str, *mentioned: str, **thread: str) -> dict[str, Any]:
     """An update post mentioning `mentioned`; `thread` holds thread_ts and about_ts, if any."""
     about = {"about_ts": thread["about_ts"]} if "about_ts" in thread else {}
-    elements = [*byline(label, kind), TEXT, *({"type": "user", "user_id": user} for user in mentioned)]
+    elements = [*byline(label, kind), SAID, *({"type": "user", "user_id": user} for user in mentioned)]
     blocks = [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": elements}]}]
-    text = shown(label, kind) + "hi" + "@someone" * len(mentioned)
+    text = shown(label, kind) + " hi" + "@someone" * len(mentioned)
     content = {**POST, "text": text, "blocks": blocks, "metadata": update(label, kind, work_ts, **about)}
     return content | ({"thread_ts": thread["thread_ts"]} if "thread_ts" in thread else {})
 
@@ -373,6 +374,15 @@ RUN_INTO_QUOTE = body(
     text="[alice]\n&gt; hi",
     blocks=[
         {"type": "rich_text", "elements": [section(*byline("alice")), {"type": "rich_text_quote", "elements": [TEXT]}]}
+    ],
+)
+TWO_BREAKS = body(
+    text="[alice]\n\n&gt; hi",
+    blocks=[
+        {
+            "type": "rich_text",
+            "elements": [section(*byline("alice"), BREAK, BREAK), {"type": "rich_text_quote", "elements": [TEXT]}],
+        }
     ],
 )
 # Escaped in the blocks too, as an earlier composer sent it: Slack would show the entities.
@@ -443,6 +453,14 @@ POST_URL = f"{API}chat.postMessage"
         ("POST", POST_URL, BUILT_BREAK, JSON, "holding a line break"),
         ("POST", POST_URL, BUILT_QUOTE, JSON, "starts like a quoted one"),
         ("POST", POST_URL, RUN_INTO_QUOTE, JSON, "only before a quote"),
+        ("POST", POST_URL, TWO_BREAKS, JSON, "empty line"),
+        (
+            "POST",
+            POST_URL,
+            body(text="[alice] hi\n\nx", blocks=post([*byline("alice"), SAID, BREAK, BREAK, TEXT])),
+            JSON,
+            "empty line",
+        ),
         ("POST", POST_URL, body(text="[alice]hi\n", blocks=post([*byline("alice"), TEXT, BREAK])), JSON, "only before"),
         ("POST", POST_URL, ESCAPED_BLOCK, JSON, "does not say what its blocks say"),
         ("POST", POST_URL, body(blocks=[{"type": "rich_text", "elements": [42]}]), JSON, "never builds"),
@@ -550,14 +568,14 @@ def test_fake_admits_a_hand_about_another_head_with_its_links() -> None:
         {"type": "link", "url": f"{PERMALINK}?thread_ts={THREAD}&cid={CHANNEL}", "text": "#1"},
         {"type": "link", "url": f"https://github.com/{REPO}/commit/{'a' * 40}", "text": "a&b <@U1>"},
     ]
-    content["text"] = shown("alice", "hand") + "hi@Alice Example@Bob Example:raised_hand:#1a&amp;b &lt;@U1&gt;"
+    content["text"] = shown("alice", "hand") + " hi@Alice Example@Bob Example:raised_hand:#1a&amp;b &lt;@U1&gt;"
     hand = send(guard, "chat.postMessage", content)["ts"]
     # Bob's head may close between the hand and its pointer: the pointer still belongs beside the hand.
     guard.messages[other]["metadata"]["event_payload"]["status"] = "merged"
     pointer = reply("alice", "pointer", raised, thread_ts=other, about_ts=other)
     backlink = f"{WORKSPACE}/archives/{CHANNEL}/p{hand.replace('.', '')}?thread_ts={raised}&cid={CHANNEL}"
     pointer["blocks"][0]["elements"][0]["elements"].append({"type": "link", "url": backlink, "text": "the question"})
-    assert send(guard, "chat.postMessage", pointer | {"text": shown("alice", "pointer") + "hithe question"})["ok"]
+    assert send(guard, "chat.postMessage", pointer | {"text": shown("alice", "pointer") + " hithe question"})["ok"]
     assert send(guard, "chat.postMessage", reply("bob", "change", other, thread_ts=other))["ok"]
     assert send(guard, "chat.postMessage", reply("bob", "note", raised, thread_ts=raised))["ok"]
     assert guard.violations == []
@@ -574,6 +592,7 @@ LABEL = byline("alice")[0]
         ([{**LABEL, "text": "[bob]"}, TEXT], "[bob]hi"),
         ([LABEL, {**TEXT, "style": {"bold": True}}], "[alice]hi"),
         ([TEXT, LABEL], "hi[alice]"),
+        ([LABEL, TEXT], "[alice]hi"),
         ([{"type": "text", "text": MARKERS["hand"]}, LABEL, TEXT], MARKERS["hand"] + "[alice]hi"),
     ],
 )
@@ -606,7 +625,7 @@ def test_fake_admits_a_hand_about_a_head_without_an_owner_that_mentions_the_call
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     raised, other = head(guard, "alice", "needs_person"), head(guard, "carol")
     content = reply("alice", "hand", raised, "UALICE1", thread_ts=raised, about_ts=other)
-    assert send(guard, "chat.postMessage", content | {"text": shown("alice", "hand") + "hi@Alice Example"})["ok"]
+    assert send(guard, "chat.postMessage", content | {"text": shown("alice", "hand") + " hi@Alice Example"})["ok"]
     assert guard.violations == []
 
 

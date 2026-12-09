@@ -57,6 +57,12 @@ async def test_each_reply_starts_with_its_kind_and_label_and_a_note_starts_its_o
     assert status["elements"][-1] == {"type": "text", "text": "\n"}
     assert note == {"type": "rich_text_quote", "elements": [{"type": "text", "text": "Cancelled to test"}]}
     assert change["text"].splitlines()[-1] == "&gt; Cancelled to test"
+    # Reads drop the marker with the label; `kind` says what each reply is.
+    hand_read = (await thread(server, mine))[1]
+    assert hand_read["kind"] == "hand"
+    assert hand_read["text"].splitlines()[0] == "Needs a person: @Alice Example and @Bob Example, about [bob] bob work"
+    pointer_read = (await thread(server, theirs))[-1]
+    assert (pointer_read["kind"], pointer_read["text"]) == ("pointer", "raised a hand about this work: \nthe question")
 
 
 async def test_a_new_goal_is_recorded_with_the_old_one(server: Server, fake: FakeSlack) -> None:

@@ -184,7 +184,11 @@ def test_a_post_has_no_empty_element_and_said_text_reads_back_exactly() -> None:
         assert words("alice", render(said("alice", said_text))[1]) == said_text
     assert said("alice", "hi") == [line(Text("[alice]", bold=True), " hi")]
     assert byline("alice", "hand") == (Text("\u270b "), Text("[alice]", bold=True))
-    assert byline("alice", "note") == byline("alice") == (Text("[alice]", bold=True),)
+    assert byline("alice") == (Text("[alice]", bold=True),)
+    with pytest.raises(ValueError):
+        byline("alice", "note")  # type: ignore[arg-type]
+    assert words("a", "\U0001f501 [a]foo") == "\U0001f501 [a]foo"
+    assert words("a", "\U0001f501 [a] foo") == words("a", "\u270b [a]\n&gt; foo") == "foo"
     assert words("alice", render([line(*byline("alice", "change"), " changed this work:")])[1]) == "changed this work:"
 
 
