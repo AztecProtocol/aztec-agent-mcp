@@ -48,6 +48,12 @@ relctl = load()
 VERIFY = relctl.verify
 
 
+class ReadTimeoutError(TimeoutError):
+    """As botocore raises a read timeout: with a `response` attribute that is None."""
+
+    response = None
+
+
 class Host:
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -75,7 +81,7 @@ class Host:
     def get_parameter(self, **_: Any) -> dict[str, Any]:
         self.reads += 1
         if "ssm" in self.fail:
-            raise TimeoutError
+            raise ReadTimeoutError
         return {"Parameter": {"Value": self.token}}
 
     def seed_legacy(self) -> None:
@@ -897,7 +903,7 @@ def test_a_restart_switches_to_the_release_that_runs_once_slack_takes_its_token(
 
 
 KEPT = {  # the stored value, what `slack` answers for it, and why it is refused; Slack is asked only when it answers
-    "unreadable": ("xoxb-rotated", None, "TimeoutError"),
+    "unreadable": ("xoxb-rotated", None, "ReadTimeoutError"),
     "refused": ("xoxb-rotated", "invalid_auth", "refused the stored value: invalid_auth"),
     "out of scope": ("xoxb-rotated", "scopes", "refused the stored value: scopes"),
     "not in the channel": ("xoxb-rotated", "not_in_channel", "refused the stored value: not_in_channel"),
@@ -948,8 +954,8 @@ class Answer:
     def __exit__(self, *_: object) -> None:
         return None
 
-    def read(self, _: int) -> bytes:
-        return self.body
+    def read(self, size: int) -> bytes:
+        return self.body[:size]
 
 
 BOT = {"ok": True, "bot_id": "B0"}
@@ -961,11 +967,16 @@ READS: tuple[int, Any, list[str]] = (200, {"ok": True, "messages": [{"text": "ne
     ("answers", "code"),
     [
         ([(200, BOT, FIT), READS], None),
+        (
+            [(200, BOT, FIT), (200, {"ok": True, "messages": [{"text": "x" * 40000, "blocks": ["x" * 40000]}]}, [])],
+            None,
+        ),
         ([(200, BOT, ["channels:history, chat:write, chat:write.customize"]), READS], None),
         ([(200, BOT, ["chat:write"])], "scopes"),
         ([(200, BOT, [*FIT, "users:read"])], "scopes"),  # every header counts
         ([(200, BOT, [])], "scopes"),
         ([(200, {"ok": True}, FIT)], "another error"),  # names no bot
+        ([(200, {"ok": True, "bot_id": ""}, FIT)], "another error"),
         ([(500, BOT, FIT)], "another error"),
         ([(200, {"ok": False, "error": "token_revoked"}, [])], "token_revoked"),
         ([(200, {"ok": False, "error": ["unhashable"]}, [])], "another error"),
@@ -1026,7 +1037,7 @@ def test_setup_mirrors_the_slack_token_and_keeps_it_when_the_read_fails(host: Ho
     rotated = case == "rotated"
     assert (token.read_text(), token.stat().st_mode & 0o777) == ("xoxb-rotated" if rotated else "xoxb-fixture\n", 0o600)
     assert (token.stat().st_ino != inode, host.asked) == ((True, ["xoxb-rotated"]) if rotated else (False, []))
-    kept = {"name": "slack-token", "ok": False, "ms": 0, "detail": "TimeoutError; kept the token here"}
+    kept = {"name": "slack-token", "ok": False, "ms": 0, "detail": "ReadTimeoutError; kept the token here"}
     checks = {"unchanged": [], "rotated": [WRITTEN], "unreadable": [kept]}[case]
     assert [check for check in result["checks"] if check["name"] == "slack-token"] == checks
 

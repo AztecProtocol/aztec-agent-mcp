@@ -500,11 +500,11 @@ def slack(env: Env, token: str | None = None) -> str | None:
     (opener := urllib.request.OpenerDirector()).add_handler(urllib.request.HTTPSHandler())
     for call in ("auth.test", f"conversations.history?channel={ENVS[env.name]['channel']}&limit=1"):
         request = urllib.request.Request(f"https://slack.com/api/{call}", headers={"Authorization": f"Bearer {token}"})
-        try:  # of each answer only this is kept: whether it is a 200 with ok, its error, and auth.test's bot and scopes
+        try:  # history's answer holds the latest message whole; kept: status, ok, error, auth.test's bot and scopes
             with opener.open(request, timeout=15) as answer:
-                body, scopes = json.loads(answer.read(65536)), ",".join(answer.headers.get_all("x-oauth-scopes") or [])
+                body, scopes = json.loads(answer.read(2**22)), ",".join(answer.headers.get_all("x-oauth-scopes") or [])
                 ok = answer.status == 200 and isinstance(body, dict) and body.get("ok") is True
-            ok = ok and (call != "auth.test" or isinstance(body.get("bot_id"), str))
+            ok = ok and (call != "auth.test" or (isinstance(body.get("bot_id"), str) and body["bot_id"] != ""))
             error = body.get("error") if isinstance(body, dict) else None
         except Exception:
             return "unreachable"
@@ -621,8 +621,8 @@ def fetch_token(env: Env) -> None:
         ssm = importlib.import_module("boto3").client("ssm", region_name="eu-west-2")
         token = ssm.get_parameter(Name=f"/aztec-agent-mcp{env.suffix}/slack-bot-token", WithDecryption=True)
         value, why = str(token["Parameter"]["Value"]).strip(), ""
-    except Exception as error:  # boto's errors carry request detail; report the code or the class only
-        value, why = held, getattr(error, "response", {}).get("Error", {}).get("Code") or type(error).__name__
+    except Exception as error:  # boto's text holds request detail: only its code or class; a timeout's response is None
+        value, why = held, (getattr(error, "response", None) or {}).get("Error", {}).get("Code") or type(error).__name__
     if not why and (value != held or not value):  # the service strips what it loads: only another token is checked
         refused = None if re.fullmatch(r"xoxb-[0-9A-Za-z-]+", value) else "not a bot token"
         refused = refused or ("the other environment's token" if value == theirs else slack(env, value))
