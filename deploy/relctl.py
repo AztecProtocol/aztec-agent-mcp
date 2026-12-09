@@ -604,20 +604,22 @@ def recover(env: Env, snap: Snap) -> None:
 
 
 def fetch_token(env: Env) -> None:
+    """Mirror the Slack token from Parameter Store; a failed read keeps a token already here and says so in checks."""
     path = env.cfg / "slack-bot-token"
-    if path.is_file():
-        os.chmod(path, 0o600)  # a token placed by hand keeps no looser mode
-        return
     try:
         ssm = importlib.import_module("boto3").client("ssm", region_name="eu-west-2")
         token = ssm.get_parameter(Name=f"/aztec-agent-mcp{env.suffix}/slack-bot-token", WithDecryption=True)
         value = str(token["Parameter"]["Value"])
     except Exception as error:  # boto's errors carry request detail; report the code or the class only
         code = getattr(error, "response", {}).get("Error", {}).get("Code") or type(error).__name__
-        raise Refused("refused", f"could not read the Slack token: {code}") from None
+        if not path.is_file():
+            raise Refused("refused", f"could not read the Slack token: {code}") from None
+        env.checks.append({"name": "slack-token", "ok": False, "ms": 0, "detail": f"{code}; kept the token here"})
+        value = path.read_text()
     if not value.startswith("xoxb-"):
-        raise Refused("refused", "the Slack token parameter is not a bot token")
+        raise Refused("refused", "the Slack token is not a bot token")
     write(path, value, 0o600)
+    os.chmod(path, 0o600)  # an unchanged file is not rewritten, and one placed by hand keeps no looser mode
 
 
 def rendered(env: Env, repo: str, kit: Path) -> dict[Path, str]:

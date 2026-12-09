@@ -59,11 +59,17 @@ class Host:
         self.enabled: set[str] = set()
         self.loaded: str | None = None  # production's upstream as Caddy last loaded it
         self.legacy_host, self.at, self.kill = False, 0, 0
+        self.token = "xoxb-fixture"  # Parameter Store's value
         (root / "run").mkdir(parents=True)
         self.staging.caddy.mkdir(parents=True)
         (self.staging.caddy / "Caddyfile").write_text(relctl.LEGACY_CADDYFILE)
         self.staging.cfg.mkdir(parents=True)
         (self.staging.cfg / "slack-bot-token").write_text("xoxb-fixture")
+
+    def get_parameter(self, **_: Any) -> dict[str, Any]:
+        if "ssm" in self.fail:
+            raise TimeoutError
+        return {"Parameter": {"Value": self.token}}
 
     def seed_legacy(self) -> None:
         """Production as it runs before releases: the legacy service on its port, its key mirror on a timer."""
@@ -237,6 +243,8 @@ def stand_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "root"
     interpreter.touch()
     seams: dict[str, Any] = {"sh": host.sh, "verify": host.verify, "probe": host.probe, "slack": host.slack}
     seams |= {"socket": SimpleNamespace(socket=Closed), "available": lambda: host.memory}
+    ssm = SimpleNamespace(client=lambda *_, **__: SimpleNamespace(get_parameter=host.get_parameter))
+    seams |= {"importlib": SimpleNamespace(import_module=lambda _: ssm)}
     seams |= {"OWNER": (os.getuid(), os.getgid()), "INTERPRETER": os.path.realpath(interpreter)}
     for name, value in seams.items():
         monkeypatch.setattr(relctl, name, value)
@@ -664,6 +672,29 @@ def test_address_rules_are_exactly_these_literal_prefixes_which_systemd_run_requ
     assert addresses(service) == {"IPAddressDeny": deny | metadata, "IPAddressAllow": {"127.0.0.53"}}
     service = relctl.service_unit(host.production).splitlines()
     assert addresses(service) == {"IPAddressDeny": metadata, "IPAddressAllow": set()}
+
+
+@pytest.mark.parametrize("case", ["unchanged", "rotated", "unreadable"])
+def test_setup_mirrors_the_slack_token_and_keeps_it_when_the_read_fails(host: Host, case: str) -> None:
+    token = host.staging.cfg / "slack-bot-token"
+    setup(host)
+    token.chmod(0o644)
+    inode = token.stat().st_ino
+    host.token = "xoxb-rotated" if case == "rotated" else host.token
+    host.fail |= {"ssm"} if case == "unreadable" else set()
+    result = setup(host)
+    assert result["result"] == "ok" and "xoxb-" not in host.printed
+    assert (token.read_text(), token.stat().st_mode & 0o777) == (
+        host.token if case == "rotated" else "xoxb-fixture",
+        0o600,
+    )
+    assert (token.stat().st_ino == inode) == (case != "rotated")  # replaced only when the value differs
+    failed = [check for check in result["checks"] if not check["ok"]]
+    assert failed == (
+        [{"name": "slack-token", "ok": False, "ms": 0, "detail": "TimeoutError; kept the token here"}]
+        if case == "unreadable"
+        else []
+    )
 
 
 @pytest.mark.parametrize(
