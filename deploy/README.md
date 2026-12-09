@@ -20,6 +20,13 @@ One VM serves two environments behind one Caddy: production at `agents-mcp.aztec
 - `sync_keys.py refresh --env <env>`, every minute, mirrors `<prefix>/client-keys` as SHA-256 digests into `keys/` and `<prefix>/owners` as `<label>.json` records into `owners/`. Each record is exactly `{"name": ..., "user_id": ...}` (a member id, `U` or `W` then capitals and digits), root-owned 0644 and replaced atomically; the service reads it on every use, and a label without a valid record has no owner. A label's `user_id` never changes once mirrored.
 - `verify.py` commissions a switch: the app answers on its socket and through Caddy, the commission key authenticates, the tool set is exactly the release's, staging and production stay apart, and staging's token is scoped as expected, with whether sender names are on.
 
+## Keys and owners
+
+`deployctl` writes both into Parameter Store from a workstation, printing what it would write unless given `--apply --target <env>`. The mirror picks a change up on its next run, about a minute later, and the service reads it on its next use: nothing restarts.
+
+- `issue --env <env> --label <label> --name <name> --user-id <member id>` starts a label: a new key and, beside it, its owner (`--no-owner` for a key nobody owns). It refuses a label that already has a key, since replacing one would cut off whoever holds it.
+- `own` takes the same arguments and gives a label that already has a key the owner it lacks. It writes `<prefix>/owners/<label>` alone, after checking by name that the key exists: the key is never read, decrypted or replaced, so its holder keeps using it. An identical record is left as it is; a record for another member is refused, since a label never changes hands, and so is one naming the same member differently.
+
 ## Production and its earlier layout
 
 `deploy/bootstrap.sh` and `deploy/systemd/` describe how production was first installed under `/opt/aztec-agent-mcp/`: `aztec-agent-mcp.service` serving `127.0.0.1:8765`, and `aztec-agent-mcp-keys.timer` running the earlier `sync_keys.py`, which this repository no longer carries. The host keeps those files, and nothing here modifies them. Production's Caddy fragment, `aztec-agent-mcp.caddy`, is the one switch between the two layouts.
