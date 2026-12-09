@@ -34,7 +34,7 @@ ENVS: dict[str, dict[str, Any]] = {
     "staging": {"host": "agents-mcp-staging.aztec.foundation", "channel": "C0CRSD5JM3J", "send": False},
 }
 # GitHub owner/name for links; private, so it reaches the host only as `setup --repo`, never from this repository.
-REPO = r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,49}/[A-Za-z0-9_.][A-Za-z0-9_.-]{0,49}"
+REPO = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}"  # exactly what the service accepts as `repo`
 LEGACY_UPSTREAM = "127.0.0.1:8765"
 MAIN_CADDYFILE = "{\n    admin off\n    auto_https disable_redirects\n}\nimport aztec-agent-mcp*.caddy\n"
 DROPIN = "[Service]\nOOMScoreAdjust=-500\n"

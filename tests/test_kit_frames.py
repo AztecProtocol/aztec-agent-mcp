@@ -1,0 +1,136 @@
+"""deployctl's frames with the real host kit: under dash on scratch paths, short of anything that needs root.
+
+The setup frame installs the real kit through the real extractor; the extracted relctl then parses each frame's own
+command line with its action stubbed, so a flag one side renames fails here rather than on the host.
+"""
+
+import contextlib
+import hashlib
+import importlib.util
+import io
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any
+
+import pytest
+
+from deploy import deployctl
+from tests.test_deployctl import REPO, git, record_state, write_local
+from tests.test_deployctl import dry_run as dry
+
+ROOT = Path(__file__).resolve().parent.parent
+HOST_PATHS = {"/var/lib/aztec-agent-mcp-host": "var", "/opt/aztec-agent-mcp-host": "opt", "/run/": "run/"}
+
+
+@pytest.fixture(scope="module")
+def clone(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A clone whose origin/main holds the real package, lock and host kit."""
+    base = tmp_path_factory.mktemp("real")
+    tracked = subprocess.run(["git", "ls-files", "aztec_agent_mcp", "deploy"], cwd=ROOT, capture_output=True, text=True)
+    for path in [*tracked.stdout.split(), "pyproject.toml", "uv.lock"]:
+        (base / "work" / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / path, base / "work" / path)
+    git(base / "work", "init", "-q", "-b", "main")
+    git(base / "work", "add", ".")
+    git(base / "work", "commit", "-q", "-m", "release")
+    git(base, "clone", "-q", "--bare", "work", "origin.git")
+    git(base, "clone", "-q", "origin.git", "clone")
+    return base / "clone"
+
+
+@pytest.fixture
+def host(clone: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    write_local(clone)
+    monkeypatch.setattr(deployctl, "ROOT", clone)
+    monkeypatch.setattr(deployctl, "CACHE", tmp_path / "cache")
+    monkeypatch.setattr(deployctl, "boto3", SimpleNamespace(Session=None))  # a dry run never opens a session
+    (tmp_path / "run").mkdir()
+    commit = git(clone, "rev-parse", "HEAD")
+    return SimpleNamespace(commit=commit, kit=deployctl.build(commit)[2])
+
+
+def run(script: str, tmp: Path, last: str) -> subprocess.CompletedProcess[str]:
+    """The frame on scratch paths, its root-only relctl line replaced by `last`; the payload line is left as is."""
+    lines, payload = script.rstrip("\n").split("\n"), False
+    for i, line in enumerate(lines):
+        if not payload:
+            for real, local in HOST_PATHS.items():
+                line = line.replace(real, f"{tmp}/{local}")
+        payload, lines[i] = line.endswith("<<'PAYLOAD'"), line
+    return subprocess.run(["dash", "-c", "\n".join([*lines[:-1], last]) + "\n"], capture_output=True, text=True)
+
+
+def accepted(relctl: Path, line: str, tmp: Path) -> list[tuple[Any, ...]]:
+    """What the extracted relctl's own main hands its action for the frame's line, with every action stubbed."""
+    spec = importlib.util.spec_from_file_location("kit_relctl", relctl)
+    assert spec is not None and spec.loader is not None
+    module: ModuleType = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    seen: list[tuple[Any, ...]] = []
+
+    def stub(name: str) -> Any:
+        def record(*args: Any) -> str:
+            seen.append((name, *args))
+            return "ok"
+
+        return record
+
+    for name in ("setup", "deploy", "teardown", "expect"):
+        setattr(module, name, stub(name))
+    argv = shlex.split(line)
+    assert argv[:2] == ["/usr/bin/python3", "-I"]
+    with open(tmp / "lock", "w") as lock, contextlib.redirect_stdout(io.StringIO()):  # keep RESULT off the capture
+        argv[argv.index("--lock-fd") + 1] = str(lock.fileno())
+        assert module.main(argv[3:], tmp / "host") == 0
+    return [(name, *(a.name if isinstance(a, module.Env) else a for a in args)) for name, *args in seen]
+
+
+def test_the_setup_frame_installs_the_real_kit_and_relctl_accepts_its_line(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None})
+    script, notes, _ = dry(capsys, "setup", "--env", "staging", "--commit", host.commit)
+    spec = importlib.util.spec_from_file_location("relctl_here", ROOT / "deploy" / "relctl.py")
+    assert spec is not None and spec.loader is not None
+    relctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(relctl)
+    for path, text in relctl.rendered(
+        relctl.Env("staging"), REPO, Path("/opt/aztec-agent-mcp-host/kits", host.kit)
+    ).items():
+        assert f"== {path} sha256 {hashlib.sha256(text.encode()).hexdigest()}\n{text}" in notes
+    ran = run(script, tmp_path, "echo kit in place")
+    assert (ran.returncode, ran.stdout) == (0, "kit in place\n"), ran.stderr
+    installed = tmp_path / "opt" / "kits" / host.kit
+    expected = {name: (ROOT / "deploy" / name).read_bytes() for name in deployctl.KIT}
+    assert {p.name: p.read_bytes() for p in installed.iterdir()} == {**expected, "COMMIT": f"{host.commit}\n".encode()}
+    assert list((tmp_path / "var" / "incoming").iterdir()) == []  # the frame's trap removed its run dir
+    line = script.rstrip("\n").split("\n")[-1]
+    assert accepted(installed / "relctl.py", line, tmp_path) == [
+        ("expect", "staging", "none", None),
+        ("setup", "staging", REPO),
+    ]
+
+
+def test_the_deploy_frame_delivers_the_release_and_relctl_accepts_deploy_and_teardown(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    record_state(host, {"kit": host.kit, "kit_commit": host.commit, "commit": None})
+    script, _, _ = dry(capsys, "deploy", "--env", "staging", "--commit", host.commit)
+    check = "import sys, tarfile; n = tarfile.open(sys.argv[1]).getnames(); print(sorted({m.split('/')[0] for m in n}))"
+    ran = run(script, tmp_path, f'/usr/bin/python3 -I -c "{check}" "$d/p.tgz"')
+    members = sorted(["aztec_agent_mcp", "requirements.host.txt", *deployctl.KIT])  # build keeps the first two only
+    assert (ran.returncode, ran.stdout) == (0, f"{members}\n"), ran.stderr
+    kit = ROOT / "deploy" / "relctl.py"
+    assert accepted(kit, script.rstrip("\n").split("\n")[-1], tmp_path) == [
+        ("expect", "staging", host.kit, "none"),
+        ("deploy", "staging", host.commit, Path("$d/p.tgz")),
+    ]
+    record_state(host, {"kit": host.kit, "kit_commit": host.commit, "commit": host.commit})
+    script, _, _ = dry(capsys, "teardown", "--env", "staging")
+    assert accepted(kit, script.rstrip("\n").split("\n")[-1], tmp_path) == [
+        ("expect", "staging", host.kit, None),
+        ("teardown", "staging"),
+    ]
