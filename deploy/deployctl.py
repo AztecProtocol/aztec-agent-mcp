@@ -30,6 +30,7 @@ from packaging.requirements import Requirement
 from packaging.tags import compatible_tags, cpython_tags
 from packaging.utils import parse_wheel_filename
 
+from aztec_agent_mcp.config import REPO
 from aztec_agent_mcp.keys import LABEL
 from aztec_agent_mcp.owners import NAME_MAX, USER_ID
 
@@ -47,7 +48,6 @@ STATE = dict(kit=re.compile("[0-9a-f]{64}"), kit_commit=re.compile("[0-9a-f]{40}
 # Each value lands in the script's first line, so none may hold a space or a line break.
 LOCAL = {"account": r"[0-9]{12}", "region": r"[a-z]{2}(-[a-z]+)+-[0-9]", "instance": r"i-[0-9a-f]{8,17}"}
 LOCAL["profile"] = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"
-REPO = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,49}/[A-Za-z0-9_.][A-Za-z0-9_.-]{0,49}")
 # The host as its pip sees it: Linux aarch64, glibc 2.39, CPython 3.12.3.
 PLATFORMS = [f"manylinux_2_{minor}_aarch64" for minor in range(39, 16, -1)] + ["manylinux2014_aarch64", "linux_aarch64"]
 TAGS = {*cpython_tags((3, 12), abis=["cp312"], platforms=PLATFORMS), *compatible_tags((3, 12), "cp312", PLATFORMS)}
@@ -95,8 +95,8 @@ def load_local(path: Path) -> dict[str, Any]:
         if not isinstance(cfg.get(key), str) or not re.fullmatch(pattern, cfg[key]):
             raise Refused(f"{path.name}: {key} is missing or malformed; see this module's docstring")
     repo = cfg.setdefault("repo", {})
-    for env, value in repo.items() if isinstance(repo, dict) else [("", "")]:
-        if env not in PREFIX or not isinstance(value, str) or len(value) > 100 or not REPO.fullmatch(value):
+    for env, v in repo.items() if isinstance(repo, dict) else [("", "")]:
+        if env not in PREFIX or not isinstance(v, str) or not REPO.fullmatch(v) or v.endswith(("/.", "/..")):
             raise Refused(f"{path.name}: [repo] maps production or staging to owner/name")
     return cfg
 
@@ -204,7 +204,7 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
     extractor = files["kit_extract.py"].decode()
     if "\0" in extractor or "EXTRACT" in extractor.split("\n") or not extractor.endswith("\n"):
         raise Refused("deploy/kit_extract.py must end with a newline and hold no NUL byte or line reading EXTRACT")
-    if (repo := cfg["repo"].get(env, f"{'a' * 49}/{'a' * 50}" if args.action == "size-probe" else None)) is None:
+    if (repo := cfg["repo"].get(env, f"{'a' * 39}/{'a' * 100}" if args.action == "size-probe" else None)) is None:
         raise Refused(f"local.toml has no [repo] {env}")
     setup = [f"""/usr/bin/python3 -I - "$d/p.tgz" {kit} {commit} <<'EXTRACT'""", extractor + "EXTRACT"]
     setup.append(relctl(f"kits/{kit}", "setup", env, *expect, "--repo", repo))

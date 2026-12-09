@@ -398,6 +398,8 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
         (["status", "--env", "staging"], {"instance": "i-0 rm"}, None, "instance is missing or malformed"),
         (["status", "--env", "staging"], {"region": "eu-west-2\nreboot"}, None, "region is missing or malformed"),
         (["setup", "--env", "staging", "--commit", "HEAD"], {"repo": "-x/y"}, None, "owner/name"),
+        (["setup", "--env", "staging", "--commit", "HEAD"], {"repo": "x/.."}, None, "owner/name"),
+        (["setup", "--env", "staging", "--commit", "HEAD"], {"repo": "o_o/y"}, None, "owner/name"),
         (["setup", "--env", "staging", "--commit", "HEAD"], {}, {"kit": "none; reboot"}, "no valid host state"),
         (["deploy", "--env", "staging", "--commit", "HEAD"], {}, {"commit": "HEAD"}, "no valid host state"),
         (["teardown", "--env", "staging"], {}, {"kit": None}, "no kit yet"),
