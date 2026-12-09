@@ -531,14 +531,11 @@ def adopt(env: Env, commit: str) -> str:
 
 def restore_legacy(env: Env) -> str:
     """Production back on its legacy service, whose files were never touched; releases, the kit and keys stay."""
-    running = active(f"{LEGACY}.service") == "active"
     try:
         sh("systemctl", "enable", "--now", f"{LEGACY}.service")  # it must also start at boot before Caddy relies on it
         probe(f"http://{LEGACY_UPSTREAM}/mcp", "POST", 401, 20)
-    except Refused:
-        if not running:  # as on entry: one running already may be what live Caddy routes to, whatever the disk says
-            stop([f"{LEGACY}.service"])
-        raise Refused("broken", "the legacy service did not answer on its port; nothing else changed") from None
+    except Refused:  # left as the attempt left it: live Caddy may route to it, and beside the release it is harmless
+        raise Refused("broken", "legacy did not start or answer on its port; it stays enabled for a retry") from None
     apply_caddy(env, {env.fragment.name: fragment(env, False)}, [PROBE], force=True)
     stop([f"{env.unit}.socket", f"{env.unit}.service"])  # only now: Caddy, restarted here, serves legacy
     for name in app_units(env):
@@ -664,16 +661,18 @@ def setup(env: Env, repo: str) -> str:
         for p in (path, path.parent):
             os.chmod(p, 0o755)  # noqa: S103 -- traversable by DynamicUser services, writable by root only
     write(env.config, config_toml(env, repo))
+    on = sh("systemctl", "is-enabled", kit := f"{env.unit}-keys.timer", check=False).stdout.strip() == "enabled"
+    had_kit = on or active(kit) in ("active", "activating")  # the scheduler, not a unit file, says whose mirror runs
     before = {n: (env.units / n).read_text() if (env.units / n).is_file() else None for n in keys_units(env, KIT)}
-    for name, text in keys_units(env, KIT).items():
-        write(env.units / name, text)
-    sh("systemctl", "daemon-reload")
     try:  # one mirror at a time: production's legacy one ends its last run first, and the kit's keeps its digests
+        for name, text in keys_units(env, KIT).items():
+            write(env.units / name, text)
+        sh("systemctl", "daemon-reload")
         if env.name == "production":
             timer = f"{LEGACY}-keys.timer"
             sh("systemctl", "disable", "--now", timer, check=False)
-            state = sh("systemctl", "is-enabled", timer, check=False).stdout
-            if active(timer) == "active" or state.startswith("enabled"):
+            state = sh("systemctl", "is-enabled", timer, check=False).stdout.strip()
+            if active(timer) not in ("inactive", "failed") or state != "disabled":
                 raise Refused("failed", "the legacy key mirror's timer did not stop")
             deadline = time.monotonic() + 60
             while active(f"{LEGACY}-keys.service") not in ("inactive", "failed"):
@@ -684,17 +683,19 @@ def setup(env: Env, repo: str) -> str:
         mirror = sh("systemctl", "start", f"{env.unit}-keys.service", check=False).returncode
         if mirror or any(digests(env).get(label) != digest for label, digest in held.items()):
             raise Refused("failed", "the key mirror failed or changed a digest")
-        sh("systemctl", "enable", "--now", f"{env.unit}-keys.timer")
+        sh("systemctl", "enable", "--now", kit)
     except (Refused, OSError):  # back to the mirror this setup found: a kit upgrade keeps its timers as they are
-        if first := before[f"{env.unit}-keys.timer"] is None:
-            sh("systemctl", "disable", "--now", f"{env.unit}-keys.timer", check=False)
+        if not had_kit:
+            sh("systemctl", "disable", "--now", kit, check=False)
         for name, old in before.items():
             if old is None:
                 (env.units / name).unlink(missing_ok=True)
             else:
                 write(env.units / name, old)
         sh("systemctl", "daemon-reload")
-        if first and env.name == "production":  # legacy's mirror republishes now what the kit's run changed
+        if not had_kit and active(kit) not in ("inactive", "failed"):
+            raise Refused("broken", "the kit's key mirror did not stop, so no other mirror was started") from None
+        if not had_kit and env.name == "production":  # legacy's mirror republishes now what the kit's run changed
             sh("systemctl", "enable", "--now", f"{LEGACY}-keys.timer", check=False)
             sh("systemctl", "start", f"{LEGACY}-keys.service", check=False)
         raise

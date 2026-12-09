@@ -159,6 +159,14 @@ class Host:
     def systemctl(self, verb: str, units: list[str], now: bool) -> tuple[int, str]:
         if verb == "list-units":
             return 0, "amcp-build-staging-x.service loaded active running\n" if "build-unit" in self.fail else ""
+        odd = {  # what systemd can answer in passing: a transitional state, or nothing at all
+            ("is-active", LEGACY_UNITS[0], "legacy-activating"): "activating\n",
+            ("is-active", LEGACY_UNITS[2], "legacy-timer-deactivating"): "deactivating\n",
+            ("is-enabled", LEGACY_UNITS[2], "legacy-timer-empty"): "",
+        }
+        for (asked, unit, fault), answer in odd.items():
+            if (verb, units[:1]) == (asked, [unit]) and fault in self.fail:
+                return 0, answer
         if verb == "is-active":
             return 0, "active\n" if units[0] in self.active | set(self.running) else "inactive\n"
         if verb == "is-enabled":
@@ -180,7 +188,8 @@ class Host:
                     (env.cfg / "keys/agent-a").write_text("b" * 64 + "\n")
             elif verb == "disable" or verb == "stop":
                 self.enabled -= {unit} if verb == "disable" else set()
-                if (now or verb == "stop") and "stuck" not in self.fail:
+                stuck = "stuck" in self.fail or ("kit-stuck" in self.fail and unit == f"{PRODUCTION}-keys.timer")
+                if (now or verb == "stop") and not stuck:
                     self.running.pop(unit, None)
                     self.active.discard(unit)
             elif unit == "caddy.service" and verb == "restart":
@@ -533,13 +542,50 @@ def test_a_failed_first_hand_over_gives_the_mirror_back_to_legacy_at_once(
     assert (host.production.cfg / "keys/agent-a").read_text() == "a" * 64 + "\n"  # now, not at the next tick
 
 
-def test_a_legacy_key_timer_that_does_not_stop_refuses_the_hand_over(host: Host) -> None:
+@pytest.mark.parametrize("fault", ["legacy-disable", "legacy-timer-empty", "legacy-timer-deactivating"])
+def test_a_legacy_key_timer_not_plainly_stopped_and_disabled_refuses_the_hand_over(host: Host, fault: str) -> None:
     host.seed_legacy()
-    host.fail.add("legacy-disable")
+    host.fail.add(fault)
     assert setup(host, "production")["result"] == "failed"
     assert LEGACY_UNITS[2] in host.enabled & host.active
     assert f"{PRODUCTION}-keys.timer" not in host.enabled | host.active
     assert not list(host.production.units.glob(f"{PRODUCTION}-keys.*"))
+
+
+def test_a_failed_retry_after_a_cut_that_left_the_kit_s_units_gives_the_mirror_back_to_legacy(host: Host) -> None:
+    host.seed_legacy()
+    host.production.units.mkdir(parents=True, exist_ok=True)
+    for name, text in relctl.keys_units(host.production, relctl.KIT).items():  # a first setup cut after writing them
+        (host.production.units / name).write_text(text)
+    host.enabled.discard(LEGACY_UNITS[2])  # and after stopping legacy's timer
+    host.active.discard(LEGACY_UNITS[2])
+    host.fail.add("keys")
+    assert setup(host, "production")["result"] == "failed"
+    assert LEGACY_UNITS[2] in host.enabled & host.active and f"{PRODUCTION}-keys.timer" not in host.active
+
+
+def test_a_key_unit_that_cannot_be_written_leaves_none_of_the_kit_s(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.seed_legacy()
+    write = relctl.write
+
+    def full(path: Path, text: str, mode: int = 0o644) -> bool:
+        if path.name == f"{PRODUCTION}-keys.timer":
+            raise OSError(28, "No space left on device")
+        return bool(write(path, text, mode))
+
+    monkeypatch.setattr(relctl, "write", full)
+    assert setup(host, "production")["result"] == "failed"
+    assert not list(host.production.units.glob(f"{PRODUCTION}-keys.*")) and LEGACY_UNITS[2] in host.active
+
+
+def test_a_kit_key_timer_that_does_not_stop_keeps_legacy_s_off_and_is_broken(host: Host) -> None:
+    host.seed_legacy()
+    host.fail |= {"timer-half", "kit-stuck"}
+    result = setup(host, "production")
+    assert result["result"] == "broken" and "mirror" in result["reason"]
+    assert LEGACY_UNITS[2] not in host.enabled | host.active and f"{PRODUCTION}-keys.timer" in host.active
 
 
 def test_a_restore_that_cannot_reach_legacy_keeps_the_legacy_caddy_still_routes_to(host: Host) -> None:
@@ -596,8 +642,17 @@ def test_restore_legacy_that_cannot_start_legacy_leaves_the_release_serving(host
         host.active.add(LEGACY_UNITS[0])
     host.fail.add(fault)
     assert host.act("restore-legacy", "--env", "production")["result"] == "broken"
-    assert (relctl.upstream(host.production), LEGACY_UNITS[0] in host.enabled, host.served()) == ("unix", False, True)
-    assert host.served(after_reboot=True)
+    assert relctl.upstream(host.production) == "unix" and host.served() and host.served(after_reboot=True)
+
+
+def test_a_restore_that_cannot_reach_legacy_leaves_it_enabled_for_a_retry(host: Host) -> None:
+    host.seed_legacy()
+    setup(host, "production")
+    ship(host, A, env="production")
+    host.fail |= {"legacy-activating", "legacy-probe"}
+    assert host.act("restore-legacy", "--env", "production")["result"] == "broken"
+    assert LEGACY_UNITS[0] in host.enabled and relctl.upstream(host.production) == "unix"
+    assert host.served() and host.served(after_reboot=True)
 
 
 @pytest.mark.parametrize("env", ["staging", "production"])
