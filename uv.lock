@@ -92,6 +92,7 @@ wheels = [
 name = "aztec-agent-mcp"
 version = "0.1.0"
 source = { virtual = "." }
+default-groups = ["dev", "types"]
 dependencies = [
     { name = "httpx" },
     { name = "mcp" },
@@ -100,9 +101,11 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "mypy" },
     { name = "pytest" },
     { name = "ruff" },
+]
+types = [
+    { name = "mypy" },
 ]
 
 [package.metadata]
@@ -114,10 +117,10 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "mypy", specifier = "==2.4.1" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "ruff", specifier = "==0.17.6" },
 ]
+types = [{ name = "mypy", specifier = "==2.4.1" }]
 
 [[package]]
 name = "certifi"

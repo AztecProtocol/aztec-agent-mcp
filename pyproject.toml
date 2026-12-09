@@ -13,13 +13,17 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "mypy==2.4.1",
     "pytest==9.2.0",
     "ruff==0.17.6",
+]
+# Not in dev: host-install adds dev to an install that resolves typing-extensions itself, and must not change it.
+types = [
+    "mypy==2.4.1",
 ]
 
 [tool.uv]
 package = false
+default-groups = ["dev", "types"]
 required-version = "==0.13.12"
 exclude-newer = "7 days"
 # The host already runs these releases, published inside the window above; each entry
