@@ -189,7 +189,8 @@ def test_a_post_has_no_empty_element_and_said_text_reads_back_exactly() -> None:
         byline("alice", "note")  # type: ignore[arg-type]
     assert words("a", ":repeat: [a]foo") == ":repeat: [a]foo"
     assert words("a", ":repeat: [a] foo") == words("a", ":hand: [a]\n&gt; foo") == "foo"
-    assert words("alice", render([line(*byline("alice", "change"), " changed this work:")])[1]) == "changed this work:"
+    changed = line(*byline("alice", "change"), " ", Text("Goal:", bold=True), " a goal")
+    assert words("alice", render([changed])[1]) == "Goal: a goal"
 
 
 @pytest.fixture

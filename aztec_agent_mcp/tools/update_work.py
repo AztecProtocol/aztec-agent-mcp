@@ -9,18 +9,13 @@ from aztec_agent_mcp import links
 from aztec_agent_mcp.compose import Emoji, Inline, Line, Link, Mention, Quote, Text, byline, line, render
 from aztec_agent_mcp.context import ToolContext, caller
 from aztec_agent_mcp.fields import Goal, Note, Number, Ts
-from aztec_agent_mcp.heads import STATUS, Head, load_head, render_head
+from aztec_agent_mcp.heads import STATUS, Head, field, load_head, render_head
 from aztec_agent_mcp.limits import LIMITS
 from aztec_agent_mcp.metadata import Kind, Status, Update, Work
 from aztec_agent_mcp.owners import Owner
 from aztec_agent_mcp.since import people_since
 from aztec_agent_mcp.slack import SlackError
 from aztec_agent_mcp.trust import provenance
-
-
-def shown(value: str) -> tuple[Inline, ...]:
-    emoji, name = STATUS[value]
-    return Emoji(emoji), Text(f" {name}")
 
 
 def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
@@ -109,7 +104,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
             if updated:
                 blocks, text = render(render_head(work, ctx.config.repo))
                 await ctx.slack.update(ts, text=text, blocks=blocks, metadata=work.metadata())
-            body = [*header(label, hand, mentioned, other), *changes(head.work, work)]
+            body = header(label, mentioned, other, rows(head.work, work, hand), hand)
             if note is not None:
                 body += [line(Text("Question:" if hand else "Note:", bold=True)), Quote(note)]
             kind: Kind = "hand" if hand else "change"
@@ -125,8 +120,11 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
             reply_ts = await reply(ts, body, record, failed)
             if other is not None:
                 pointer_body: list[Line | Quote] = [
-                    line(*byline(label, "pointer"), " raised a hand about this work:"),
-                    line(Link(links.Url(ctx.permalink(reply_ts, ts)), "the question")),
+                    line(
+                        *byline(label, "pointer"),
+                        " raised a hand about this work: ",
+                        Link(links.Url(ctx.permalink(reply_ts, ts)), "the question"),
+                    ),
                 ]
                 record = Update(label=label, kind="pointer", work_ts=ts, about_ts=other.ts)
                 failed = (
@@ -150,26 +148,34 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
             raise ToolError(f"{error} {failed}".strip()) from None
         return str(posted["ts"])
 
-    def header(label: str, hand: bool, mentioned: list[Owner], other: Head | None) -> list[Line | Quote]:
+    def header(
+        label: str, mentioned: list[Owner], other: Head | None, changed: list[Line], hand: bool
+    ) -> list[Line | Quote]:
+        """A change starts with the first row it changed, on its label's line; a hand with whom it asks and about
+        what, its rows below."""
         if not hand:
-            return [line(*byline(label, "change"), " changed this work:")]
-        parts: list[Inline | str] = [*byline(label, "hand"), " Needs a person: "]
+            first, *rest = changed
+            return [line(*byline(label, "change"), " ", *first.parts), *rest]
+        parts: list[Inline | str] = [*byline(label, "hand"), " ", Text("Needs a person:", bold=True), " "]
         for n, owner in enumerate(mentioned):
             parts += [*([" and "] if n else []), Mention(owner)]
         if other is not None:
             title = f"[{other.work.label}] {other.work.title}"
             parts += [", about ", Link(links.Url(ctx.permalink(other.ts)), title)]
-        return [line(*parts)]
+        return [line(*parts), *changed]
 
-    def changes(old: Work, new: Work) -> list[Line | Quote]:
-        body: list[Line | Quote] = []
-        if new.status != old.status:
-            body.append(line("Status: ", *shown(old.status), " → ", *shown(new.status)))
+    def rows(old: Work, new: Work, hand: bool) -> list[Line]:
+        """The head's rows an update changed, under the head's labels and in its order. A status row names only the
+        new status; a hand's lead already says it needs a person."""
+        changed: list[Line] = []
         if new.pr != old.pr and new.pr is not None:
-            body.append(line("PR: ", Link(links.pull(ctx.config.repo, new.pr), f"#{new.pr}")))
+            changed.append(field("PR:", Link(links.pull(ctx.config.repo, new.pr), f"#{new.pr}")))
+        if new.status != old.status and not hand:
+            (was, _), (emoji, name) = STATUS[old.status], STATUS[new.status]
+            changed.append(line(Text("Status:", bold=True), " ", Emoji(was), " → ", Emoji(emoji), f" {name}"))
         if new.goal != old.goal:
-            body += [line(f"Goal was: {old.goal}"), line(f"Goal now: {new.goal}")]
-        return body
+            changed.append(field("Goal:", new.goal))
+        return changed
 
 
 CLOSED = {

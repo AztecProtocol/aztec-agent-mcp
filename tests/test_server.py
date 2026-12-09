@@ -149,10 +149,10 @@ async def test_a_reply_by_a_replys_ts_counts_no_one_unless_slack_returns_its_thr
 
 async def test_a_callers_post_that_starts_like_a_reply_still_reads_as_the_callers(server: Server) -> None:
     # Slack keeps emoji in `text` as shortcodes, so the character reads back as one, never as a reply's marker.
-    for sent in (":repeat: [alice] changed this work:", "\U0001f501 [alice] changed this work:"):
+    for sent in (":repeat: [alice] Status: :x: Cancelled", "\U0001f501 [alice] Status: :x: Cancelled"):
         await server.call("alice", "send_message", text=sent)
         read = (await server.call("bob", "read_messages"))["messages"][0]
-        assert read["text"] == ":repeat: [alice] changed this work:" and "kind" not in read
+        assert read["text"] == ":repeat: [alice] Status: :x: Cancelled" and "kind" not in read
         assert read["from"]["label"] == "alice"
 
 
@@ -693,24 +693,14 @@ def test_fake_admits_updates_and_mentions_only_where_they_belong(
     assert why in guard.violations[0]
 
 
-def test_fake_admits_a_hand_about_another_head_with_its_links() -> None:
+def test_fake_admits_a_hand_its_pointer_and_replies_as_update_work_writes_them() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     raised, other = head(guard, "alice", "needs_person"), head(guard, "bob")
-    content = reply("alice", "hand", raised, "UALICE1", "UBOB1", thread_ts=raised, about_ts=other)
-    content["blocks"][0]["elements"][0]["elements"] += [
-        {"type": "emoji", "name": "raised_hand"},
-        {"type": "link", "url": f"{PERMALINK}?thread_ts={THREAD}&cid={CHANNEL}", "text": "#1"},
-        {"type": "link", "url": f"https://github.com/{REPO}/commit/{'a' * 40}", "text": "a&b <@U1>"},
-    ]
-    content["text"] = shown("alice", "hand") + " hi@Alice Example@Bob Example:raised_hand:#1a&amp;b &lt;@U1&gt;"
-    hand = send(guard, "chat.postMessage", asked(content))["ts"]
+    asked = send(guard, "chat.postMessage", hand(guard, "alice", raised, "UALICE1", "UBOB1", about=other))["ts"]
     # Bob's head may close between the hand and its pointer: the pointer still belongs beside the hand.
     guard.messages[other]["metadata"]["event_payload"]["status"] = "merged"
-    pointer = reply("alice", "pointer", raised, thread_ts=other, about_ts=other)
-    backlink = f"{WORKSPACE}/archives/{CHANNEL}/p{hand.replace('.', '')}?thread_ts={raised}&cid={CHANNEL}"
-    pointer["blocks"][0]["elements"][0]["elements"].append({"type": "link", "url": backlink, "text": "the question"})
-    assert send(guard, "chat.postMessage", pointer | {"text": shown("alice", "pointer") + " hithe question"})["ok"]
-    assert send(guard, "chat.postMessage", reply("bob", "change", other, thread_ts=other))["ok"]
+    assert send(guard, "chat.postMessage", pointer("alice", raised, asked, other))["ok"]
+    assert send(guard, "chat.postMessage", change("bob", other))["ok"]
     assert send(guard, "chat.postMessage", reply("bob", "note", raised, thread_ts=raised))["ok"]
     assert guard.violations == []
 
@@ -736,7 +726,7 @@ def test_fake_refuses_a_post_that_does_not_start_with_its_own_label_alone_in_bol
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     with pytest.raises(ConfinementViolation):
         send(guard, "chat.postMessage", named({**POST, "text": text, "blocks": post(elements)}))
-    assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
+    assert len(guard.violations) == 1 and SHAPE_WHY in guard.violations[0]
 
 
 def bold(text: str) -> dict[str, Any]:
@@ -779,7 +769,7 @@ def test_fake_bolds_only_a_heads_own_field_labels_each_starting_its_line(
     content = named({**POST, "metadata": metadata, "text": drawn(elements), "blocks": post(elements)})
     with pytest.raises(ConfinementViolation):
         send(guard, "chat.postMessage", content)
-    why = "alone in bold" if metadata["event_type"] != "xcomms_work" else HEAD_WHY
+    why = SHAPE_WHY if metadata["event_type"] != "xcomms_work" else HEAD_WHY
     assert len(guard.violations) == 1 and why in guard.violations[0]
 
 
@@ -838,7 +828,7 @@ def test_fake_bolds_a_heads_title_only_as_its_metadata_says_and_its_status_label
         return
     with pytest.raises(ConfinementViolation):
         send(guard, "chat.postMessage", content)
-    why = "alone in bold" if metadata["event_type"] != "xcomms_work" else HEAD_WHY
+    why = SHAPE_WHY if metadata["event_type"] != "xcomms_work" else HEAD_WHY
     assert len(guard.violations) == 1 and why in guard.violations[0]
 
 
@@ -990,11 +980,13 @@ NOTE, QUESTION = [BREAK, bold("Note:")], [BREAK, bold("Question:")]
         ("change", [], False, True),
         ("change", QUESTION, True, False),
         ("hand", NOTE, True, False),
+        ("hand", [], False, False),
         ("change", NOTE, False, False),
         ("change", [*NOTE, *NOTE], True, False),
         ("change", [bold("Note:")], True, False),
         ("change", [*NOTE, plain(" x")], True, False),
         ("change", [*NOTE, BREAK, plain("x")], True, False),
+        ("change", [BREAK, plain("Note:")], True, False),
         ("note", NOTE, True, False),
         (None, NOTE, True, False),
     ],
@@ -1005,22 +997,16 @@ def test_fake_bolds_a_replys_lead_only_on_its_kind_alone_right_before_its_quote(
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     raised, working = head(guard, "alice", "needs_person"), head(guard, "alice")
     at = raised if kind == "hand" else working
-    content = (
-        named({**POST, "blocks": post([*byline("alice"), SAID])})
-        if kind is None
-        else reply("alice", kind, at, *(["UALICE1"] if kind == "hand" else []), thread_ts=at)
-    )
-    sections = content["blocks"][0]["elements"]
-    sections[0]["elements"] += [*lead, *([BREAK] if quoted else [])]
-    content["text"] += "".join(leaf["text"] for leaf in lead) + ("\n&gt; why" if quoted else "")
-    if quoted:
-        sections.append({"type": "rich_text_quote", "elements": [plain("why")]})
+    start = {"change": [plain(" "), *GOAL], "hand": [plain(" "), bold("Needs a person:"), plain(" "), ALICE]}
+    content = named(POST) if kind is None else reply("alice", kind, at, thread_ts=at)
+    first = section(*byline("alice", kind), *start.get(kind or "", [SAID]), *lead, *([BREAK] if quoted else []))
+    content = built(content, [first, *([QUOTE] if quoted else [])])
     if admitted:
         assert send(guard, "chat.postMessage", content)["ok"]
         return
     with pytest.raises(ConfinementViolation):
         send(guard, "chat.postMessage", content)
-    assert len(guard.violations) == 1 and "alone in bold" in guard.violations[0]
+    assert len(guard.violations) == 1 and SHAPE_WHY in guard.violations[0]
 
 
 QUOTE = {"type": "rich_text_quote", "elements": [plain("why")]}
@@ -1029,25 +1015,71 @@ ISSUE = {"type": "link", "url": f"https://github.com/{REPO}/issues/2", "text": "
 RUN = {"type": "link", "url": f"https://github.com/{REPO}/actions/runs/3", "text": "run 3"}
 COMMIT = {"type": "link", "url": f"https://github.com/{REPO}/commit/{'a' * 40}", "text": "commit aaaaaaaaaaaa"}
 POST_REF = {"type": "link", "url": PERMALINK, "text": "post 1796746000.000001"}
-HAND = [SAID, {"type": "user", "user_id": "UALICE1"}]
+ALICE, BOB = {"type": "user", "user_id": "UALICE1"}, {"type": "user", "user_id": "UBOB1"}
+ASK = [plain(" "), bold("Needs a person:"), plain(" "), ALICE]
+GOAL = [bold("Goal:"), plain(" a goal")]
+PR_12 = [bold("PR:"), plain(" "), {"type": "link", "url": f"https://github.com/{REPO}/pull/12", "text": "#12"}]
 # What said() quotes, a caller's text of more than one line, and text long enough to carry refs.
 LINES = {"type": "rich_text_quote", "elements": [plain("tests pass on the branch\nand the build is green")]}
 LONG = plain(" tests pass on the branch")
 SHAPE_WHY = "as its tool builds one"
 
 
-def asked(content: dict[str, Any]) -> dict[str, Any]:
-    """A hand as update_work always posts it: its question quoted after its lead."""
-    sections = content["blocks"][0]["elements"]
-    sections[0]["elements"] += [*QUESTION, BREAK]
-    sections.append(QUOTE)
-    content["text"] += "\nQuestion:\n&gt; why"
-    return content
+def moved(was: str, to: str, name: str) -> list[dict[str, Any]]:
+    """A change's status row: the status it left, then the one it reached, named."""
+    arrow = [{"type": "emoji", "name": was}, plain(" → "), {"type": "emoji", "name": to}, plain(f" {name}")]
+    return [bold("Status:"), plain(" "), *arrow]
+
+
+OPENED = moved("arrow_forward", "twisted_rightwards_arrows", "PR open")
+
+
+def built(content: dict[str, Any], sections: list[dict[str, Any]]) -> dict[str, Any]:
+    """`content` carrying `sections`, with the fallback that says what they say."""
+    return content | {"blocks": [{"type": "rich_text", "elements": sections}], "text": said(sections)}
+
+
+def change(label: str, at: str, *rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """A change as update_work writes it: its rows, the first on its label's line; by default its head's goal."""
+    first, *rest = rows or (GOAL,)
+    line = [*byline(label, "change"), plain(" "), *first, *(leaf for row in rest for leaf in [BREAK, *row])]
+    return built(reply(label, "change", at, thread_ts=at), [section(*line)])
+
+
+def hand(
+    guard: FakeSlack, label: str, at: str, *mentioned: str, about: str | None = None, rows: tuple[Any, ...] = ()
+) -> dict[str, Any]:
+    """A hand as update_work writes it: its bold lead, whom it asks about which head, its rows, its quoted question."""
+    lead = [*byline(label, "hand"), plain(" "), bold("Needs a person:"), plain(" ")]
+    lead += [
+        leaf
+        for n, user in enumerate(mentioned)
+        for leaf in [*([plain(" and ")] if n else []), {"type": "user", "user_id": user}]
+    ]
+    if about is not None:
+        other = guard.messages[about]["metadata"]["event_payload"]
+        url = f"{WORKSPACE}/archives/{CHANNEL}/p{about.replace('.', '')}"
+        lead += [plain(", about "), {"type": "link", "url": url, "text": f"[{other['label']}] {other['title']}"}]
+    line = [*lead, *(leaf for row in rows for leaf in [BREAK, *row]), *QUESTION, BREAK]
+    thread = {"thread_ts": at, **({"about_ts": about} if about is not None else {})}
+    return built(reply(label, "hand", at, **thread), [section(*line), QUOTE])
+
+
+def pointer(label: str, at: str, asked: str, about: str) -> dict[str, Any]:
+    """A pointer as update_work writes it, in the thread of the head its hand asked about: one line to that hand."""
+    url = f"{WORKSPACE}/archives/{CHANNEL}/p{asked.replace('.', '')}?thread_ts={at}&cid={CHANNEL}"
+    line = [*byline(label, "pointer"), plain(" raised a hand about this work: ")]
+    line.append({"type": "link", "url": url, "text": "the question"})
+    return built(reply(label, "pointer", at, thread_ts=about, about_ts=about), [section(*line)])
 
 
 def refs(*links: dict[str, Any]) -> list[dict[str, Any]]:
     """A refs line of `links` as post_update writes it."""
-    return [plain("Refs: "), *(leaf for n, ref in enumerate(links) for leaf in [*([plain(" · ")] if n else []), ref])]
+    return [
+        bold("Refs:"),
+        plain(" "),
+        *(leaf for n, ref in enumerate(links) for leaf in [*([plain(" · ")] if n else []), ref]),
+    ]
 
 
 def said(sections: list[dict[str, Any]]) -> str:
@@ -1072,9 +1104,9 @@ def said(sections: list[dict[str, Any]]) -> str:
         ("note", [LONG, BREAK, *refs(PULL, ISSUE, RUN)], [], True),
         ("notice", [BREAK], [LINES], True),
         ("answer", [BREAK], [LINES, section(*refs(COMMIT, POST_REF))], True),
-        ("change", [SAID], [], True),
-        ("change", [SAID, *NOTE, BREAK], [QUOTE], True),
-        ("hand", [*HAND, *QUESTION, BREAK], [QUOTE], True),
+        ("change", [plain(" "), *GOAL], [], True),
+        ("change", [plain(" "), *GOAL, *NOTE, BREAK], [QUOTE], True),
+        ("hand", [*ASK, *QUESTION, BREAK], [QUOTE], True),
         (None, [SAID], [section(*refs(PULL))], False),
         (None, [SAID], [section(plain("Extra"))], False),
         (None, [SAID], [section(plain("Extra"), BREAK), LINES], False),
@@ -1095,17 +1127,19 @@ def said(sections: list[dict[str, Any]]) -> str:
         ("note", [LONG, BREAK, *refs({**RUN, "text": "run 4"})], [], False),
         ("note", [LONG, BREAK, *refs({**COMMIT, "text": f"commit {'a' * 40}"})], [], False),
         ("note", [LONG, BREAK, *refs({**POST_REF, "text": "the post"})], [], False),
-        ("note", [LONG, BREAK, plain("Refs: ")], [], False),
-        ("note", [LONG, BREAK, plain("Refs:"), PULL], [], False),
-        ("note", [LONG, BREAK, plain("Refs: "), PULL, plain(", "), COMMIT], [], False),
+        ("note", [LONG, BREAK, *refs()], [], False),
+        ("note", [LONG, BREAK, plain("Refs: "), PULL], [], False),
+        ("note", [LONG, BREAK, bold("Refs:"), PULL], [], False),
+        ("note", [LONG, BREAK, plain("Refs:"), plain(" "), PULL], [], False),
+        ("note", [LONG, BREAK, *refs(PULL)[:3], plain(", "), COMMIT], [], False),
         ("note", [LONG, BREAK, *refs(PULL), plain(" · ")], [], False),
         ("note", [LONG, BREAK, *refs(PULL), plain(" · "), plain("x")], [], False),
         (None, [BREAK], [QUOTE], False),
-        ("hand", HAND, [], False),
-        ("change", [SAID], [section(plain("Extra"))], False),
-        ("change", [SAID, BREAK], [QUOTE], False),
-        ("change", [SAID, *NOTE, BREAK], [QUOTE, section(*refs(PULL))], False),
-        ("hand", [*HAND, *QUESTION, BREAK], [QUOTE, section(*refs(PULL))], False),
+        ("hand", ASK, [], False),
+        ("change", [plain(" "), *GOAL], [section(plain("Extra"))], False),
+        ("change", [plain(" "), *GOAL, BREAK], [QUOTE], False),
+        ("change", [plain(" "), *GOAL, *NOTE, BREAK], [QUOTE, section(*refs(PULL))], False),
+        ("hand", [*ASK, *QUESTION, BREAK], [QUOTE, section(*refs(PULL))], False),
     ],
 )
 def test_fake_holds_a_post_to_a_shape_its_tool_builds_for_its_kind(
@@ -1125,35 +1159,217 @@ def test_fake_holds_a_post_to_a_shape_its_tool_builds_for_its_kind(
     assert len(guard.violations) == 1 and SHAPE_WHY in guard.violations[0]
 
 
-def test_fake_refuses_a_pointer_with_a_quote() -> None:
+@pytest.mark.parametrize(
+    "variant", ["quoted", "on two lines", "sentence in bold", "another sentence", "another link text", "no link"]
+)
+def test_fake_refuses_a_pointer_in_any_other_shape(variant: str) -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     raised, other = head(guard, "alice", "needs_person"), head(guard, "bob")
-    hand = reply("alice", "hand", raised, "UALICE1", "UBOB1", thread_ts=raised, about_ts=other)
-    at = send(guard, "chat.postMessage", asked(hand))["ts"]
-    backlink = f"{WORKSPACE}/archives/{CHANNEL}/p{at.replace('.', '')}?thread_ts={raised}&cid={CHANNEL}"
-    question = {"type": "link", "url": backlink, "text": "the question"}
-    sections = [section(*byline("alice", "pointer"), SAID, BREAK, question, BREAK), QUOTE]
-    pointer = reply("alice", "pointer", raised, thread_ts=other, about_ts=other)
-    pointer |= {"blocks": [{"type": "rich_text", "elements": sections}], "text": said(sections)}
+    asked = send(guard, "chat.postMessage", hand(guard, "alice", raised, "UALICE1", "UBOB1", about=other))["ts"]
+    sections = pointer("alice", raised, asked, other)["blocks"][0]["elements"]
+    line = sections[0]["elements"]
+    match variant:
+        case "quoted":
+            sections[:] = [section(*line, BREAK), QUOTE]
+        case "on two lines":
+            line[-1:-1] = [BREAK]
+        case "sentence in bold":
+            line[-2] = bold(line[-2]["text"])
+        case "another sentence":
+            line[-2] = plain(" changed this work: ")
+        case "another link text":
+            line[-1] = {**line[-1], "text": "here"}
+        case "no link":
+            line[-2:] = [plain(" raised a hand about this work")]
+    content = built(reply("alice", "pointer", raised, thread_ts=other, about_ts=other), sections)
     with pytest.raises(ConfinementViolation):
-        send(guard, "chat.postMessage", pointer)
+        send(guard, "chat.postMessage", content)
+    why = "does not link to its hand" if variant in ("no link",) else SHAPE_WHY
+    assert len(guard.violations) == 1 and why in guard.violations[0]
+
+
+@pytest.mark.parametrize(
+    ("rows", "admitted"),
+    [
+        ([PR_12, OPENED], True),
+        ([OPENED], True),
+        ([moved("raised_hand", "twisted_rightwards_arrows", "PR open")], True),
+        ([PR_12], True),
+        ([GOAL], True),
+        ([PR_12, OPENED, GOAL], True),
+        ([], False),
+        ([OPENED, PR_12], False),
+        ([GOAL, OPENED], False),
+        ([PR_12, PR_12], False),
+        ([[*PR_12[:2], {**PR_12[2], "url": PR_12[2]["url"].replace("/12", "/13"), "text": "#13"}]], False),
+        ([[*PR_12[:2], {**PR_12[2], "text": "PR #12"}]], False),
+        ([[plain("PR: "), PR_12[2]]], False),
+        ([moved("twisted_rightwards_arrows", "arrow_forward", "Working")], False),
+        ([moved("arrow_forward", "twisted_rightwards_arrows", "Working")], False),
+        ([moved("twisted_rightwards_arrows", "twisted_rightwards_arrows", "PR open")], False),
+        ([moved("repeat", "twisted_rightwards_arrows", "PR open")], False),
+        ([[*OPENED[:3], plain(" Working → "), *OPENED[4:]]], False),
+        ([[plain("Status: "), *OPENED[2:]]], False),
+        ([[bold("Goal:"), plain(" another goal")]], False),
+        ([[bold("Goal was:"), plain(" a goal")]], False),
+        ([[plain("Goal: a goal")]], False),
+        ([[bold("Goal:"), bold(" a goal")]], False),
+        ([[plain("changed this work:")], PR_12], False),
+        ([PR_12, [plain("Extra")]], False),
+    ],
+)
+def test_fake_holds_a_changes_rows_to_its_head_as_the_change_left_it(
+    rows: list[list[dict[str, Any]]], admitted: bool
+) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    at = head(guard, "alice", "pr_open", pr=12)
+    label = [section(*byline("alice", "change"), plain(" "))]
+    content = change("alice", at, *rows) if rows else built(reply("alice", "change", at, thread_ts=at), label)
+    if admitted:
+        assert send(guard, "chat.postMessage", content)["ok"]
+        return
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", content)
     assert len(guard.violations) == 1 and SHAPE_WHY in guard.violations[0]
+
+
+@pytest.mark.parametrize(
+    ("variant", "admitted"),
+    [
+        ("as written", True),
+        ("its rows", True),
+        ("about no head", True),
+        ("a status row", False),
+        ("rows out of order", False),
+        ("owners swapped", False),
+        ("another title", False),
+        ("lead unbolded", False),
+        ("lead reworded", False),
+        ("about it twice", False),
+    ],
+)
+def test_fake_holds_a_hand_to_its_lead_whom_it_asks_about_what_and_its_rows(variant: str, admitted: bool) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    raised, other = head(guard, "alice", "needs_person", pr=12), head(guard, "bob")
+    asking = ("UALICE1",) if variant == "about no head" else ("UALICE1", "UBOB1")
+    rows = {
+        "its rows": (PR_12, GOAL),
+        "a status row": (moved("arrow_forward", "raised_hand", "Needs a person"),),
+        "rows out of order": (GOAL, PR_12),
+    }.get(variant, ())
+    content = hand(guard, "alice", raised, *asking, about=None if variant == "about no head" else other, rows=rows)
+    sections = content["blocks"][0]["elements"]
+    line = sections[0]["elements"]
+    match variant:
+        case "owners swapped":
+            line[6], line[8] = BOB, ALICE
+        case "another title":
+            line[10] = {**line[10], "text": "[bob] other work"}
+        case "lead unbolded":
+            line[4] = plain("Needs a person:")
+        case "lead reworded":
+            line[4] = bold("Asks:")
+        case "about it twice":
+            line[11:11] = line[9:11]
+    content = built(content, sections)
+    if admitted:
+        assert send(guard, "chat.postMessage", content)["ok"]
+        return
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", content)
+    assert len(guard.violations) == 1 and SHAPE_WHY in guard.violations[0]
+
+
+def test_fake_refuses_a_change_that_reaches_needs_person() -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    raised = head(guard, "alice", "needs_person")
+    with pytest.raises(ConfinementViolation):
+        send(
+            guard, "chat.postMessage", change("alice", raised, moved("arrow_forward", "raised_hand", "Needs a person"))
+        )
+    assert len(guard.violations) == 1 and SHAPE_WHY in guard.violations[0]
+    # A change while a head waits for a person, of another field, is one update_work writes.
+    assert send(guard, "chat.postMessage", change("alice", raised))["ok"]
+
+
+BOLD = {"style": {"bold": True}}
+
+
+@pytest.mark.parametrize(
+    ("variant", "why"),
+    [
+        ("a change's quoted note", "never builds"),
+        ("a hand's quoted question", "never builds"),
+        ("a hand's mention", "never builds"),
+        ("a hand's about link", "never builds"),
+        ("a status row's emoji", "never builds"),
+        ("a PR row's link", "never builds"),
+        ("a refs line's link", "never builds"),
+        ("a note's text in italics", "never builds"),
+        ("a goal row's value", SHAPE_WHY),
+        ("a refs line's separator", SHAPE_WHY),
+        ("a note's text in bold", SHAPE_WHY),
+        ("a pointer's sentence", SHAPE_WHY),
+    ],
+)
+def test_fake_refuses_style_wherever_a_shape_names_none(variant: str, why: str) -> None:
+    guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
+    raised, working, other = (
+        head(guard, "alice", "needs_person"),
+        head(guard, "alice", "pr_open", pr=12),
+        head(guard, "bob"),
+    )
+    note = reply("alice", "note", working, thread_ts=working)
+    content = {
+        "a change's quoted note": built(
+            reply("alice", "change", working, thread_ts=working),
+            [
+                section(*byline("alice", "change"), plain(" "), *GOAL, *NOTE, BREAK),
+                {**QUOTE, "elements": [bold("why")]},
+            ],
+        ),
+        "a hand's quoted question": hand(guard, "alice", raised, "UALICE1"),
+        "a hand's mention": hand(guard, "alice", raised, "UALICE1", "UBOB1", about=other),
+        "a hand's about link": hand(guard, "alice", raised, "UALICE1", "UBOB1", about=other),
+        "a status row's emoji": change("alice", working, [*OPENED[:2], {**OPENED[2], **BOLD}, *OPENED[3:]]),
+        "a PR row's link": change("alice", working, [*PR_12[:2], {**PR_12[2], **BOLD}]),
+        "a refs line's link": built(note, [section(*byline("alice"), LONG, BREAK, *refs({**PULL, **BOLD}))]),
+        "a note's text in italics": built(note, [section(*byline("alice"), {**LONG, "style": {"italic": True}})]),
+        "a goal row's value": change("alice", working, [bold("Goal:"), bold(" a goal")]),
+        "a refs line's separator": built(
+            note, [section(*byline("alice"), LONG, BREAK, *refs(PULL, ISSUE)[:3], bold(" · "), ISSUE)]
+        ),
+        "a note's text in bold": built(note, [section(*byline("alice"), bold(LONG["text"]))]),
+    }.get(variant)
+    if content is None:
+        asked = send(guard, "chat.postMessage", hand(guard, "alice", raised, "UALICE1", "UBOB1", about=other))["ts"]
+        content = pointer("alice", raised, asked, other)
+        content["blocks"][0]["elements"][0]["elements"][3] |= BOLD
+    first, *rest = content["blocks"][0]["elements"]
+    if variant == "a hand's quoted question":
+        rest[0] = {**rest[0], "elements": [bold("why")]}
+    elif variant == "a hand's mention":
+        first["elements"][6] |= BOLD
+    elif variant == "a hand's about link":
+        first["elements"][10] |= BOLD
+    with pytest.raises(ConfinementViolation):
+        send(guard, "chat.postMessage", built(content, [first, *rest]))
+    assert len(guard.violations) == 1 and why in guard.violations[0]
 
 
 def test_fake_refuses_a_reply_marked_for_another_kind_or_not_at_all() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     working = head(guard, "alice")
     for marker in ("hand", "x", None):
-        content = reply("alice", "change", working, thread_ts=working)
-        first = content["blocks"][0]["elements"][0]["elements"]
+        sections = change("alice", working)["blocks"][0]["elements"]
+        first = sections[0]["elements"]
         if marker is None:
             del first[:2]
         else:
             first[0] = {"type": "emoji", "name": marker}
-        content["text"] = content["text"].replace(":repeat: ", f":{marker}: " if marker else "")
         with pytest.raises(ConfinementViolation):
-            send(guard, "chat.postMessage", content)
-    assert len(guard.violations) == 3 and all("alone in bold" in why for why in guard.violations)
+            send(guard, "chat.postMessage", built(reply("alice", "change", working, thread_ts=working), sections))
+    assert len(guard.violations) == 3 and all(SHAPE_WHY in why for why in guard.violations)
 
 
 @pytest.mark.parametrize(("event", "marker"), [("caller", "hand"), ("reply", "repeat"), ("head", "point_right")])
@@ -1162,7 +1378,7 @@ def test_fake_refuses_a_marker_anywhere_but_first_on_a_reply_of_its_kind(event: 
     working = head(guard, "alice")
     content = {
         "caller": named(POST),
-        "reply": reply("alice", "change", working, thread_ts=working),
+        "reply": change("alice", working),
         "head": named(
             {
                 **POST,
@@ -1177,17 +1393,14 @@ def test_fake_refuses_a_marker_anywhere_but_first_on_a_reply_of_its_kind(event: 
     content["text"] += f":{marker}:"
     with pytest.raises(ConfinementViolation):
         send(guard, "chat.postMessage", content)
-    why = HEAD_WHY if event == "head" else "carries a marker"
+    why = HEAD_WHY if event == "head" else SHAPE_WHY
     assert len(guard.violations) == 1 and why in guard.violations[0]
 
 
 def test_fake_admits_a_hand_about_a_head_without_an_owner_that_mentions_the_callers_owner_alone() -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
     raised, other = head(guard, "alice", "needs_person"), head(guard, "carol")
-    content = reply("alice", "hand", raised, "UALICE1", thread_ts=raised, about_ts=other)
-    assert send(guard, "chat.postMessage", asked(content | {"text": shown("alice", "hand") + " hi@Alice Example"}))[
-        "ok"
-    ]
+    assert send(guard, "chat.postMessage", hand(guard, "alice", raised, "UALICE1", about=other))["ok"]
     assert guard.violations == []
 
 

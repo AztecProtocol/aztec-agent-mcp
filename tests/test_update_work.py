@@ -38,7 +38,29 @@ async def test_a_pr_number_sets_pr_open_links_it_and_records_the_change(server: 
     assert head_read["work"]["title"] == "alice work"
     assert record["ts"] == answer["reply_ts"] and record["kind"] == "change" and record["work_ts"] == ts
     posted = next(call for call in fake.calls if call.method == "chat.postMessage").params
-    assert len(posted["blocks"][0]["elements"]) == 1 and "Note:" not in record["text"]  # no note, no label
+    pull = {"type": "link", "url": f"https://github.com/{REPO}/pull/201", "text": "#201"}
+    arrow = [{"type": "emoji", "name": "arrow_forward"}, {"type": "text", "text": " → "}]
+    reached = [{"type": "emoji", "name": "twisted_rightwards_arrows"}, {"type": "text", "text": " PR open"}]
+    # The rows it changed, as the head shows them and in its order; only the server's labels are bold.
+    assert posted["blocks"][0]["elements"] == [
+        {
+            "type": "rich_text_section",
+            "elements": [
+                {"type": "emoji", "name": "repeat"},
+                {"type": "text", "text": " "},
+                {"type": "text", "text": "[alice]", "style": {"bold": True}},
+                {"type": "text", "text": " "},
+                {"type": "text", "text": "PR:", "style": {"bold": True}},
+                {"type": "text", "text": " "},
+                pull,
+                {"type": "text", "text": "\n"},
+                {"type": "text", "text": "Status:", "style": {"bold": True}},
+                {"type": "text", "text": " "},
+                *arrow,
+                *reached,
+            ],
+        }
+    ]
     assert await server.error("bob", "update_work", ts=ts, status="merged") == (
         "not_your_work: only the label that declared this head may change it."
     )
@@ -69,22 +91,26 @@ async def test_each_reply_starts_with_its_kind_and_label_and_a_note_starts_its_o
     assert lines[0] == "Needs a person: @Alice Example and @Bob Example, about [bob] bob work"
     assert lines[-2:] == ["Question:", "Same file?"]
     pointer_read = (await thread(server, theirs))[-1]
-    assert (pointer_read["kind"], pointer_read["text"]) == ("pointer", "raised a hand about this work:\nthe question")
+    assert (pointer_read["kind"], pointer_read["text"]) == ("pointer", "raised a hand about this work: the question")
 
 
-async def test_a_new_goal_is_recorded_with_the_old_one(server: Server, fake: FakeSlack) -> None:
-    ts = head(fake, "alice")
-    # A note that starts like the label is still only the caller's quoted text.
-    await server.call("alice", "update_work", ts=ts, goal="A sharper goal", note="Note: scope cut after review")
-    record = (await thread(server, ts))[1]
-    assert record["text"].splitlines() == [
-        "changed this work:",
-        "Goal was: a goal",
-        "Goal now: A sharper goal",
-        "Note:",
-        "Note: scope cut after review",
+async def test_each_reply_reads_as_the_rows_it_changed_or_whom_it_asks(server: Server, fake: FakeSlack) -> None:
+    mine, theirs = head(fake, "alice"), head(fake, "bob")
+    await server.call("alice", "update_work", ts=mine, pr=201)
+    await server.call("alice", "update_work", ts=mine, status="needs_person", note="Same file?", about=theirs)
+    await server.call("alice", "update_work", ts=mine, status="working")
+    # A note that starts like a label is still only the caller's quoted text.
+    await server.call("alice", "update_work", ts=mine, goal="A sharper goal", note="Note: scope cut after review")
+    await server.call("alice", "update_work", ts=mine, status="cancelled")
+    assert [reply["text"] for reply in (await thread(server, mine))[1:]] == [
+        "PR: #201\nStatus: :arrow_forward: → :twisted_rightwards_arrows: PR open",
+        "Needs a person: @Alice Example and @Bob Example, about [bob] bob work\nQuestion:\nSame file?",
+        "Status: :raised_hand: → :arrow_forward: Working",
+        "Goal: A sharper goal\nNote:\nNote: scope cut after review",
+        "Status: :arrow_forward: → :x: Cancelled",
     ]
-    quote = next(call for call in fake.calls if call.method == "chat.postMessage").params["blocks"][0]["elements"][-1]
+    noted = [call for call in fake.calls if call.method == "chat.postMessage" and call.params.get("thread_ts") == mine]
+    quote = noted[3].params["blocks"][0]["elements"][-1]
     assert quote == {"type": "rich_text_quote", "elements": [{"type": "text", "text": "Note: scope cut after review"}]}
 
 
