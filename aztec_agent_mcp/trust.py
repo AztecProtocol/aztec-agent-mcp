@@ -13,6 +13,9 @@ from aztec_agent_mcp.slack import Identity
 
 # Slack's own notices arrive with this user and no bot id.
 SLACKBOT = "USLACKBOT"
+# The one subtype a person's own post may carry: a thread reply also sent to the channel. A file share or /me message
+# stays a system post, since neither can yet be told from another app's upload or chat.meMessage.
+BROADCAST = "thread_broadcast"
 
 
 @dataclass(frozen=True)
@@ -45,12 +48,14 @@ def provenance(message: Mapping[str, Any], identity: Identity) -> Provenance:
             return Provenance("legacy", bot_id=bot_id)
         return Provenance("agent", label=payload.label, payload=payload)
     user = message.get("user")
-    # An app posting with a person's token carries app_id; joins, tombstones and the like carry a subtype.
+    subtype = message.get("subtype")
+    # An app posting with a person's token carries app_id; joins, tombstones and the like carry another subtype.
     if (
         isinstance(user, str)
         and user
         and user not in (SLACKBOT, identity.user_id)
-        and not any(message.get(field) for field in ("app_id", "subtype", "bot_profile"))
+        and (not subtype or subtype == BROADCAST)
+        and not any(message.get(field) for field in ("app_id", "bot_profile"))
     ):
         return Provenance("person", user_id=user)
     return Provenance("system")
