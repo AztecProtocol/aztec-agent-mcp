@@ -40,6 +40,9 @@ ROOT, CACHE = Path(__file__).resolve().parent.parent, Path.home() / ".cache" / "
 URLS = {e: f"https://agents-mcp{s}.aztec.foundation/mcp" for e, s in (("production", ""), ("staging", "-staging"))}
 PREFIX = {"production": "/aztec-agent-mcp", "staging": "/aztec-agent-mcp-staging"}
 KIT = ("kit_extract.py", "relctl.py", "sync_keys.py", "verify.py")
+# The label commissioning authenticates as, which never takes an owner: once one is mirrored, deleting the record or
+# changing its member makes the mirror withhold this label's key and delete its digest, and commissioning stops.
+COMMISSION = "commission"
 OPT, MAX_BASE64 = "/opt/aztec-agent-mcp-host", 48 * 1024
 # The fetched main itself: a local branch or a fetched tag named origin/main would take precedence over it.
 MAIN = "refs/remotes/origin/main"
@@ -318,28 +321,43 @@ def send(cfg: dict[str, Any], env: str, action: str, script: str) -> int:
     return 0 if ok else 1
 
 
-def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
-    """Write a new agent key, and its owner unless --no-owner. The key is made in the call and goes only to SSM."""
+def member(args: argparse.Namespace) -> tuple[str, str, str, dict[str, str] | None]:
+    """The label, its key and owner parameters, and its owner record (None for issue --no-owner), checked once."""
     label, name, user = args.label or "", args.name or "", args.user_id or ""
     owned = USER_ID.fullmatch(user) and name.isprintable() and 0 < len(name) <= NAME_MAX
-    if not LABEL.fullmatch(label) or ((args.name, args.user_id) != (None, None) if args.no_owner else not owned):
-        raise Refused(f"issue needs --label, then --user-id and a --name of 1 to {NAME_MAX} characters, or --no-owner")
-    key, owner = f"{PREFIX[args.env]}/client-keys/{label}", f"{PREFIX[args.env]}/owners/{label}"
-    record = None if args.no_owner else json.dumps({"name": name, "user_id": user})
-    if not args.apply:
-        whose = f"{owner} = {record}" if record else "none"
-        print(f"would write in {cfg['account']} {cfg['region']}: {key} (a new SecureString); owner: {whose}")
-        return 0
-    if args.target != args.env:
+    alone = args.no_owner and args.action == "issue"
+    mixed = (args.name, args.user_id) != (None, None) if alone else args.no_owner or not owned
+    if not LABEL.fullmatch(label) or mixed:
+        hint = ", or --no-owner" * (args.action == "issue")
+        raise Refused(f"{args.action} needs --label, then --user-id and a --name of 1 to {NAME_MAX} characters{hint}")
+    if label == COMMISSION and not alone:
+        raise Refused(f"{COMMISSION} never takes an owner: issue it with --no-owner")
+    if args.apply and args.target != args.env:
         raise Refused("--target must equal --env")
-    ssm = connect(cfg)
+    key, owner = (f"{PREFIX[args.env]}/{tree}/{label}" for tree in ("client-keys", "owners"))
+    return label, key, owner, None if alone else {"name": name, "user_id": user}
+
+
+def holder(ssm: Any, owner: str) -> tuple[Any, bool]:
+    """The owner record at `owner`, a String read without decryption, and whether there is one."""
     try:
-        current, held = json.loads(ssm.get_parameter(Name=owner, WithDecryption=False)["Parameter"]["Value"]), True
+        return json.loads(ssm.get_parameter(Name=owner, WithDecryption=False)["Parameter"]["Value"]), True
     except Exception as error:
         if code(error) != "ParameterNotFound":
             raise Refused(f"reading {owner}: {code(error)}") from None
-        current, held = None, False
-    if held and (record is None or not isinstance(current, dict) or current.get("user_id") != user):
+        return None, False
+
+
+def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    """Write a new agent key, and its owner unless --no-owner. The key is made in the call and goes only to SSM."""
+    label, key, owner, record = member(args)
+    if not args.apply:
+        whose = f"{owner} = {json.dumps(record)}" if record else "none"
+        print(f"would write in {cfg['account']} {cfg['region']}: {key} (a new SecureString); owner: {whose}")
+        return 0
+    ssm = connect(cfg)
+    current, held = holder(ssm, owner)
+    if held and (record is None or not isinstance(current, dict) or current.get("user_id") != args.user_id):
         raise Refused(f"{owner} names {'a' if record is None else 'another'} member; a label never changes hands")
     try:
         ssm.put_parameter(Name=key, Type="SecureString", Value=f"{label}.{secrets.token_urlsafe(32)}", Overwrite=False)
@@ -347,7 +365,7 @@ def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         raise Refused(f"writing {key}: {code(error)}") from None
     try:
         if record is not None:
-            ssm.put_parameter(Name=owner, Type="String", Value=record, Overwrite=held)
+            ssm.put_parameter(Name=owner, Type="String", Value=json.dumps(record), Overwrite=held)
     except Exception as error:
         failed = code(error)
         try:
@@ -359,9 +377,39 @@ def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     return 0
 
 
+def own(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    """Write the owner of a label whose key exists, and nothing else: the key is looked up by name, never read."""
+    _, key, owner, record = member(args)
+    if not args.apply:
+        print(f"would write in {cfg['account']} {cfg['region']}: {owner} = {json.dumps(record)}, if {key} exists")
+        return 0
+    ssm = connect(cfg)
+    named = [{"Key": "Name", "Option": "Equals", "Values": [key]}]
+    try:
+        pages = ssm.get_paginator("describe_parameters").paginate(ParameterFilters=named)
+        found = any(parameter["Name"] == key for page in pages for parameter in page["Parameters"])
+    except Exception as error:
+        raise Refused(f"looking up {key}: {code(error)}") from None
+    if not found:
+        raise Refused(f"{key} does not exist: a new label takes issue")
+    current, held = holder(ssm, owner)
+    if held and current != record:
+        other = not isinstance(current, dict) or current.get("user_id") != args.user_id
+        why = "another member; a label never changes hands" if other else "this member by another name"
+        raise Refused(f"{owner} names {why}")
+    try:
+        if not held:
+            ssm.put_parameter(Name=owner, Type="String", Value=json.dumps(record), Overwrite=False)
+    except Exception as error:
+        raise Refused(f"writing {owner}: {code(error)}") from None
+    done = "already held it; nothing written" if held else f"written in {cfg['account']} {cfg['region']}"
+    print(f"{owner} = {json.dumps(record)}: {done}; {key} untouched")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="deployctl", description=__doc__)
-    actions = ("build", "status", "size-probe", "setup", "deploy", "teardown", "restore-legacy", "issue")
+    actions = ("build", "status", "size-probe", "setup", "deploy", "teardown", "restore-legacy", "issue", "own")
     p.add_argument("action", choices=actions)
     p.add_argument("--env", choices=list(PREFIX))
     p.add_argument("--target", choices=list(PREFIX), help="with --apply: must equal --env")
@@ -369,7 +417,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--apply", action="store_true", help="send the script instead of printing it")
     p.add_argument("--no-owner", action="store_true", help="issue: a key no member owns")
     for flag in ("--commit", "--label", "--name", "--user-id"):
-        p.add_argument(flag, help="build, size-probe, setup, deploy" if flag == "--commit" else "issue")
+        p.add_argument(flag, help="build, size-probe, setup, deploy" if flag == "--commit" else "issue, own")
     args = p.parse_args(argv)
     try:
         if args.commit is None and args.action in ("build", "size-probe", "setup", "deploy"):
@@ -386,8 +434,8 @@ def main(argv: list[str] | None = None) -> int:
         if (args.env, args.action) in (("production", "teardown"), ("staging", "restore-legacy")):
             raise Refused(f"{args.action} does not take --env {args.env}")
         cfg = load_local(ROOT / "deploy" / "local.toml")
-        if args.action == "issue":
-            return issue(cfg, args)
+        if args.action in ("issue", "own"):
+            return (issue if args.action == "issue" else own)(cfg, args)
         body, notes = render(cfg, args)
         digest = sha((script := "\n".join(body) + "\n").encode())
         if not args.apply:

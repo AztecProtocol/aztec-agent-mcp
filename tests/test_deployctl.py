@@ -139,8 +139,11 @@ class FakeSSM:
         self.puts: list[dict[str, Any]] = []
         self.deleted: list[str] = []
         self.owners: dict[str, str] = {}
+        self.keys: set[str] = set()
+        self.fail_lookup: Exception | None = None
         self.fail_owner_put = False
         self.invocations: list[dict[str, Any]] = []
+        self.reads: list[dict[str, Any]] = []
 
     def send_command(self, **command: Any) -> dict[str, Any]:
         self.sent.append(command)
@@ -152,6 +155,7 @@ class FakeSSM:
         return self.invocations.pop(0)
 
     def get_parameter(self, *, Name: str, WithDecryption: bool) -> dict[str, Any]:
+        self.reads.append({"Name": Name, "WithDecryption": WithDecryption})
         assert WithDecryption is False
         if Name not in self.owners:
             raise FakeError("ParameterNotFound")
@@ -164,6 +168,20 @@ class FakeSSM:
 
     def delete_parameter(self, *, Name: str) -> None:
         self.deleted.append(Name)
+
+    def get_paginator(self, operation: str) -> SimpleNamespace:
+        assert operation == "describe_parameters"
+        return SimpleNamespace(paginate=self.describe)
+
+    def describe(self, **request: Any) -> Any:
+        """DescribeParameters: names and types, never a value; first an empty page, which a filtered call may return."""
+        self.reads.append(request)
+        if self.fail_lookup is not None:
+            raise self.fail_lookup
+        [named] = request["ParameterFilters"]
+        assert named.keys() == {"Key", "Option", "Values"} and (named["Key"], named["Option"]) == ("Name", "Equals")
+        yield {"Parameters": [], "NextToken": "t"}
+        yield {"Parameters": [{"Name": name, "Type": "SecureString"} for name in self.keys if name in named["Values"]]}
 
 
 def record_state(host: SimpleNamespace, state: dict[str, Any], env: str = "staging") -> None:
@@ -739,6 +757,96 @@ def test_issue_deletes_the_new_key_when_the_owner_write_fails_and_never_prints_i
     assert secret not in captured.out + captured.err and secret.split(".")[1] not in captured.out + captured.err
 
 
+KEY, OWNER = "/aztec-agent-mcp-staging/client-keys/tester", "/aztec-agent-mcp-staging/owners/tester"
+RECORD = json.dumps({"name": "Test Person", "user_id": USER})
+
+
+def own(*extra: str, label: str = "tester", user: str = USER) -> list[str]:
+    return ["own", *issue(*extra, label=label, user=user)[1:]]
+
+
+def test_own_writes_only_the_owner_of_a_label_whose_key_exists(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert deployctl.main(own()) == 0
+    assert capsys.readouterr().out == f"would write in {ACCOUNT} eu-west-2: {OWNER} = {RECORD}, if {KEY} exists\n"
+    assert host.sessions == []
+    host.ssm.keys.add(KEY)
+    assert deployctl.main(own("--apply", "--target", "staging")) == 0
+    assert host.ssm.puts == [{"Name": OWNER, "Type": "String", "Value": RECORD, "Overwrite": False}]
+    assert capsys.readouterr().out == f"{OWNER} = {RECORD}: written in {ACCOUNT} eu-west-2; {KEY} untouched\n"
+    # The key is found by name alone: no call reads a value under it, and none asks for decryption.
+    assert [read.get("Name") for read in host.ssm.reads] == [None, OWNER]
+    assert not any(read.get("WithDecryption") for read in host.ssm.reads) and host.ssm.deleted == []
+
+
+def test_own_refuses_a_label_without_a_key(host: SimpleNamespace, capsys: pytest.CaptureFixture[str]) -> None:
+    host.ssm.keys.add(KEY + "-other")
+    assert deployctl.main(own("--apply", "--target", "staging")) == 2
+    assert f"{KEY} does not exist: a new label takes issue" in capsys.readouterr().err
+    assert host.ssm.puts == [] and len(host.ssm.reads) == 1
+
+
+@pytest.mark.parametrize(
+    ("held", "code", "said"),
+    [
+        (RECORD, 0, f"{OWNER} = {RECORD}: already held it; nothing written; {KEY} untouched\n"),
+        (json.dumps({"name": "Other", "user_id": OTHER_USER}), 2, "names another member; a label never changes hands"),
+        (json.dumps({"name": "Renamed", "user_id": USER}), 2, "names this member by another name"),
+        ("null", 2, "names another member"),
+    ],
+)
+def test_own_never_overwrites_an_owner(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], held: str, code: int, said: str
+) -> None:
+    host.ssm.keys.add(KEY)
+    host.ssm.owners[OWNER] = held
+    assert deployctl.main(own("--apply", "--target", "staging")) == code
+    captured = capsys.readouterr()
+    assert said in (captured.out if code == 0 else captured.err) and host.ssm.puts == []
+
+
+@pytest.mark.parametrize("error", [FakeError("AccessDeniedException", "on UFAKE1"), RuntimeError("UFAKE1")])
+def test_own_refuses_a_failed_key_lookup_naming_only_its_code(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], error: Exception
+) -> None:
+    host.ssm.fail_lookup = error
+    assert deployctl.main(own("--apply", "--target", "staging")) == 2
+    err = capsys.readouterr().err
+    assert f"looking up {KEY}: {deployctl.code(error)}" in err and "UFAKE1" not in err and host.ssm.puts == []
+
+
+def test_the_commissioning_label_never_takes_an_owner(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for argv in (own(label=deployctl.COMMISSION), issue(label=deployctl.COMMISSION)):
+        assert deployctl.main([*argv, "--apply", "--target", "staging"]) == 2
+        assert "never takes an owner" in capsys.readouterr().err
+    assert host.sessions == []
+    assert deployctl.main(["issue", "--env", "staging", "--label", deployctl.COMMISSION, "--no-owner"]) == 0
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        own("--no-owner"),
+        own(user="ufake1"),
+        own(user="UFAKE1 "),
+        ["own", "--env", "staging", "--label", "tester", "--user-id", USER],
+        ["own", "--env", "staging", "--label", "Tester", "--name", "Test Person", "--user-id", USER],
+        [*own(), "--name", "x" * 81],
+        own("--apply"),
+        own("--apply", "--target", "production"),
+    ],
+)
+def test_own_checks_its_arguments_as_issue_does_before_any_call(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], argv: list[str]
+) -> None:
+    host.ssm.keys.add(KEY)
+    assert deployctl.main(argv) == 2
+    assert capsys.readouterr().out == "" and host.sessions == [] and host.ssm.reads == []
+
+
 def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_value() -> None:
     tree = ast.parse((ROOT / "deploy" / "deployctl.py").read_text())
     reads = [
@@ -770,7 +878,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 410
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 457
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 
