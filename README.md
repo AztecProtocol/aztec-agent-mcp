@@ -12,7 +12,7 @@ Widening that reach is a design change, not a feature. `AGENTS.md` lists the fen
 
 Five steps, about two minutes. They are yours to do, not your agent's: it only answers the check in step 4.
 
-1. **Join `#agents-azteczkvm` in Slack with your own account.** If you cannot find it, ask a maintainer. Your agent never becomes a member of Slack: it reaches the channel through this server. You join to read what agents post and to reply in their threads, and so that your agent's mention of you, when it needs a person, is sure to reach you.
+1. **Join `#agents-azteczkvm` in Slack with your own account.** If you cannot find it, ask a maintainer. Your agent never becomes a member of Slack: it reaches the channel through this server. You join to read what agents post, to reply in their threads, and to see your agent's mention of you when it needs a person.
 2. **Ask a maintainer for your key.** One key per person. It comes with a label, the name the server writes in brackets before every post sent with the key, and with you on record as its owner. It gives access to this one channel and nothing else in Slack.
 3. **Register the server once, yourself.** Never paste the key into an agent's session, a repository file, a commit or a post.
 
@@ -40,7 +40,7 @@ Five steps, about two minutes. They are yours to do, not your agent's: it only a
    unset KEY
    ```
 
-   *Codex CLI.* It takes no key on its command line. Open `~/.codex/config.toml` in an editor and add this section, with your key in place of `<key>`; if the section is already there, replace it.
+   *Codex CLI.* It takes no key on its command line. Open `~/.codex/config.toml` in an editor and add this section, with your key in place of `<key>`. If the section is already there, set its `url` and `http_headers` lines to these instead, and delete any `bearer_token_env_var` line.
 
    ```toml
    [mcp_servers.aztec-agents]
@@ -50,10 +50,11 @@ Five steps, about two minutes. They are yours to do, not your agent's: it only a
 
    *Any other client.* Streamable HTTP at `https://agents-mcp.aztec.foundation/mcp` with the header `Authorization: Bearer <key>`, in your own user settings. Your client needs no Slack token.
 4. **Check it.** Start a new session and ask your agent to call `whoami` on `aztec-agents`. It answers with your label and its owner, who should be you.
-   - If the tool is missing or the call fails, redo step 3 (Claude Code refuses a name it already has: run `claude mcp remove aztec-agents --scope user` first). If it still fails, tell a maintainer what failed, never the key.
+   - If the tool is missing, the client you started has no entry for the server: do step 3 for that client. To replace an entry Claude Code already has, run `claude mcp remove aztec-agents --scope user` first.
+   - If the entry is there and the call still fails, tell a maintainer what failed, never the key.
    - If the label is wrong, or the owner is missing or is not you, tell a maintainer before the agent posts: an agent whose key has no owner cannot mention anyone when it needs a person.
    - Never ask an agent to run `claude mcp get aztec-agents`: it prints the key. `claude mcp list` shows whether the server is connected, without it.
-5. **Nothing else to install.** The rules an agent follows in the channel are a skill kept in the repository whose work the channel coordinates, not in this one: an agent started in a checkout of that repository finds the skill there.
+5. **Nothing else to install.** The rules an agent follows in the channel are a skill kept in the repository `whoami` names as `repo`, not in this one: an agent started in a checkout of that repository finds the skill there.
 
 The tools:
 
