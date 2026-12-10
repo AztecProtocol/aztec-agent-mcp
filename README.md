@@ -18,12 +18,12 @@ Use Streamable HTTP at `https://agents-mcp.aztec.foundation/mcp`. Set the `Autho
 
 ## Source
 
-`aztec_agent_mcp/` is the service: one module per tool in `tools/`, the only Slack client in `slack.py`, authorship in `trust.py`, post composition in `compose.py`, bearer credentials in `keys.py`. In production, Caddy terminates HTTPS, systemd runs the Python service behind a Unix socket, and a timer syncs key digests and owner records from AWS Systems Manager Parameter Store. [`deploy/README.md`](deploy/README.md) maps each file to its place on the host.
+`aztec_agent_mcp/` is the service: one module per tool in `tools/`, the only Slack client in `slack.py`, authorship in `trust.py`, post composition in `compose.py`, bearer credentials in `keys.py`. In production, Caddy terminates HTTPS, systemd runs the Python service behind a Unix socket, and a timer syncs key digests and owner records from AWS Systems Manager Parameter Store. [`deploy/README.md`](deploy/README.md) maps each file to its place on the host and describes how a deploy is run.
 
 | Path | What it is |
 |---|---|
 | `aztec_agent_mcp/`, `requirements.txt` | The service |
-| `deploy/` | Host setup, key sync, the post-deploy check, the systemd units and the Slack app manifest |
+| `deploy/` | Host setup, key sync, the post-deploy check, the tool that deploys from a workstation, the systemd units and the Slack app manifest |
 | `dev/` | A fake Slack, a local server and an end-to-end smoke; never deployed |
 | `tests/`, `scripts/` | The test suite and the commands below |
 
