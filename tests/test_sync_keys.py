@@ -178,6 +178,12 @@ def test_keys_publish_with_or_without_an_owner_and_stale_ones_go(host: Host) -> 
     assert ssm.decrypted == {f"{PREFIX}/client-keys": True, f"{PREFIX}/owners": False}
 
 
+class ReadTimeoutError(ConnectionError):
+    """As botocore raises a read timeout: with a `response` attribute that is None."""
+
+    response = None
+
+
 @pytest.mark.parametrize("tree", ["keys", "owners"])
 def test_a_failed_page_touches_no_file_and_names_only_the_class(
     host: Host, capsys: pytest.CaptureFixture[str], tree: str
@@ -186,10 +192,11 @@ def test_a_failed_page_touches_no_file_and_names_only_the_class(
     (host.owners / "alpha.json").write_text(owner_file("Alpha", "UALPHA"))
     before = host.files()
     pages: dict[str, list[Page]] = {"keys": [{"beta": key("beta")}], "owners": [{"beta": owner("Beta", "UBETA")}]}
-    pages[tree].append(ConnectionError(key("leak")))
+    failure = {"keys": ConnectionError, "owners": ReadTimeoutError}[tree]  # no `response`, or one that is None
+    pages[tree].append(failure(key("leak")))
     assert host.refresh(StubSSM(**pages)) == 1
     assert host.files() == before
-    assert capsys.readouterr() == ("", "sync_keys: read failed: ConnectionError\n")
+    assert capsys.readouterr() == ("", f"sync_keys: read failed: {failure.__name__}\n")
 
 
 def test_a_client_error_prints_only_its_code(host: Host, capsys: pytest.CaptureFixture[str]) -> None:

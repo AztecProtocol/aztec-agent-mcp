@@ -49,7 +49,7 @@ def refresh(ssm: Any, prefix: str, keys_dir: Path, owners_dir: Path) -> int:
         keys = fetch(ssm, f"{prefix}/client-keys", decrypt=True)
         owners = fetch(ssm, f"{prefix}/owners", decrypt=False)
     except Exception as error:  # a message can quote request data; a code or a class cannot
-        code = getattr(error, "response", {}).get("Error", {}).get("Code") or type(error).__name__
+        code = (getattr(error, "response", None) or {}).get("Error", {}).get("Code") or type(error).__name__
         print(f"sync_keys: read failed: {code}", file=sys.stderr)
         return 1
     # Owners settle before keys, and their files are never deleted: a retired label's file records whom it belonged to.

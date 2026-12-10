@@ -39,7 +39,8 @@ REPO = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}"  # exactly what th
 LEGACY_UPSTREAM = "127.0.0.1:8765"
 LEGACY = "aztec-agent-mcp"  # production's units before releases
 PROBE = (f"https://{ENVS['production']['host']}/mcp", "POST", 401, 60)  # production answers anonymous calls 401
-SLACK_ERRORS = {"invalid_auth", "not_authed", "account_inactive", "token_revoked", "ratelimited", "unreachable"}
+SLACK_ERRORS = {"invalid_auth", "not_authed", "account_inactive", "token_revoked", "ratelimited", "not_in_channel"}
+REQUIRED, ALLOWED = {"channels:history", "chat:write"}, {"channels:history", "chat:write", "chat:write.customize"}
 MAIN_CADDYFILE = "{\n    admin off\n    auto_https disable_redirects\n}\nimport aztec-agent-mcp*.caddy\n"
 DROPIN = "[Service]\nOOMScoreAdjust=-500\n"
 INTERPRETER = "/usr/bin/python3.12"
@@ -124,7 +125,7 @@ def sh(*argv: str, stdin: Any = None, check: bool = True) -> subprocess.Complete
 
 def write(path: Path, text: str, mode: int = 0o644) -> bool:
     """Atomically replace `path`; returns whether the bytes changed."""
-    if path.is_file() and not path.is_symlink() and path.read_text() == text:
+    if path.is_file() and not path.is_symlink() and path.read_bytes() == text.encode():
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".")  # a dot name: never matched by `aztec-agent-mcp*.caddy`
@@ -458,22 +459,22 @@ def sealed(release: Path) -> bool:
     return release.is_dir() and not release.is_symlink() and done.is_file() and release.stat().st_uid == OWNER[0]
 
 
-def deploy(env: Env, commit: str, payload: Path | None) -> str:
+def deploy(env: Env, commit: str, payload: Path | None, restart: bool = False) -> str:
     """Build `commit` unless it is sealed here, then switch to it. Redeploying the previous commit is the rollback."""
     snap, adopting = snapshot(env), legacy_serves(env)
     release = env.rel / "releases" / commit
     if adopting and snap.current not in (None, commit):
         raise Refused("refused", f"production is moving to {snap.current}: deploy it again, or run restore-legacy")
-    if not adopting and snap.current == commit and sealed(release) and snap.units == app_units(env):
+    if not (adopting or restart) and snap.current == commit and sealed(release) and snap.units == app_units(env):
         with contextlib.suppress(Refused):  # `current` names C, but another process may serve: switch again below
             verify(env, "local")
             verify(env, "public")
             sh("systemctl", "enable", *app_units(env))  # a first deploy may have died before enabling them
             return "unchanged"
-    if shutil.disk_usage(env.rel).free < 400 * 2**20:
+    if not sealed(release) and shutil.disk_usage(env.rel).free < 400 * 2**20:
         raise Refused("refused", "less than 400 MB free")
-    if env.name == "production":
-        slack(env)
+    if env.name == "production" and (error := slack(env)):  # before the service that runs is touched
+        raise Refused("refused", f"slack: {error}; nothing changed")
     if not sealed(release) and (mem := available()) < 400:
         raise Refused("refused", f"{mem} MB of memory available; a build needs 400 and the host has no swap")
     sh("systemctl", "start", f"{env.unit}-keys.service")
@@ -492,17 +493,26 @@ def legacy_serves(env: Env) -> bool:
     return env.name == "production" and (enabled or active(f"{LEGACY}.service") == "active" or upstream(env) != "unix")
 
 
-def slack(env: Env) -> None:
-    """auth.test with the env's token, through HTTPS only and no redirect; the reason names an allowed code only."""
-    token = (env.cfg / "slack-bot-token").read_text().strip()
+def slack(env: Env, token: str | None = None) -> str | None:
+    """None once Slack, over HTTPS with no redirect, takes the token (the env's file by default) as a bot's, with every
+    scope the service needs and none outside them, and lets it read the env's channel; else a fixed code."""
+    token = (env.cfg / "slack-bot-token").read_text(errors="replace").strip() if token is None else token
     (opener := urllib.request.OpenerDirector()).add_handler(urllib.request.HTTPSHandler())
-    request = urllib.request.Request("https://slack.com/api/auth.test", headers={"Authorization": f"Bearer {token}"})
-    try:
-        error = json.loads(opener.open(request, timeout=15).read(65536)).get("error")
-    except Exception:
-        error = "unreachable"
-    if error is not None:
-        raise Refused("refused", f"slack: {error if error in SLACK_ERRORS else 'another error'}; nothing changed")
+    for call in ("auth.test", f"conversations.history?channel={ENVS[env.name]['channel']}&limit=1"):
+        request = urllib.request.Request(f"https://slack.com/api/{call}", headers={"Authorization": f"Bearer {token}"})
+        try:  # history's answer holds the latest message whole; kept: status, ok, error, auth.test's bot and scopes
+            with opener.open(request, timeout=15) as answer:
+                body, scopes = json.loads(answer.read(2**22)), ",".join(answer.headers.get_all("x-oauth-scopes") or [])
+                ok = answer.status == 200 and isinstance(body, dict) and body.get("ok") is True
+            ok = ok and (call != "auth.test" or (isinstance(body.get("bot_id"), str) and body["bot_id"] != ""))
+            error = body.get("error") if isinstance(body, dict) else None
+        except Exception:
+            return "unreachable"
+        if not ok:
+            return error if isinstance(error, str) and error in SLACK_ERRORS else "another error"
+        if call == "auth.test" and not REQUIRED <= {s.strip() for s in scopes.split(",")} - {""} <= ALLOWED:
+            return "scopes"
+    return None
 
 
 def available() -> int:
@@ -600,23 +610,30 @@ def recover(env: Env, snap: Snap) -> None:
 
 
 def fetch_token(env: Env) -> None:
-    """Mirror the Slack token from Parameter Store; a failed read keeps a token already here and says so in checks."""
-    if (path := env.cfg / "slack-bot-token").is_file() and env.name == "production":
-        os.chmod(path, 0o600)  # the legacy service loads this file too: only its mode is ours to tighten
+    """Mirror the Slack token from Parameter Store: a stored value replaces the token here only once it is a bot token,
+    not the other environment's, and `slack` takes it; otherwise the token here stays, and a check says why."""
+    if (path := env.cfg / "slack-bot-token").is_file() and legacy_serves(env):
+        os.chmod(path, 0o600)  # the legacy service loads this file too: while it serves, only its mode is ours
         return
+    other = Env("staging" if env.name == "production" else "production", env.root).cfg / "slack-bot-token"
+    held, theirs = (p.read_text(errors="replace").strip() if p.is_file() else "" for p in (path, other))
     try:
         ssm = importlib.import_module("boto3").client("ssm", region_name="eu-west-2")
         token = ssm.get_parameter(Name=f"/aztec-agent-mcp{env.suffix}/slack-bot-token", WithDecryption=True)
-        value = str(token["Parameter"]["Value"])
-    except Exception as error:  # boto's errors carry request detail; report the code or the class only
-        code = getattr(error, "response", {}).get("Error", {}).get("Code") or type(error).__name__
-        if not path.is_file():
-            raise Refused("refused", f"could not read the Slack token: {code}") from None
-        env.checks.append({"name": "slack-token", "ok": False, "ms": 0, "detail": f"{code}; kept the token here"})
-        value = path.read_text()
-    if not value.startswith("xoxb-"):
-        raise Refused("refused", "the Slack token is not a bot token")
-    write(path, value, 0o600)
+        value, why = str(token["Parameter"]["Value"]).strip(), ""
+    except Exception as error:  # boto's text holds request detail: only its code or class; a timeout's response is None
+        value, why = held, (getattr(error, "response", None) or {}).get("Error", {}).get("Code") or type(error).__name__
+    if not why and (value != held or not value):  # the service strips what it loads: only another token is checked
+        refused = None if re.fullmatch(r"xoxb-[0-9A-Za-z-]+", value) else "not a bot token"
+        refused = refused or ("the other environment's token" if value == theirs else slack(env, value))
+        why = f"refused the stored value: {refused}" if refused else ""
+    if why and not held:
+        raise Refused("refused", f"could not mirror the Slack token: {why}")
+    if value != held and not why:
+        write(path, value, 0o600)
+    if why or value != held:
+        detail = f"{why}; kept the token here" if why else "written; the service loads it when it next starts"
+        env.checks.append({"name": "slack-token", "ok": not why, "ms": 0, "detail": detail})
     os.chmod(path, 0o600)  # an unchanged file is not rewritten, and one placed by hand keeps no looser mode
 
 
@@ -754,6 +771,7 @@ def main(argv: list[str] | None = None, root: Path = Path("/")) -> int:
     parser.add_argument("--lock-fd", type=int)
     parser.add_argument("--expect-kit")
     parser.add_argument("--expect-current")
+    parser.add_argument("--restart", action="store_true", help="deploy: switch even to the release that runs")
     args = parser.parse_args(argv)
     if args.action == "build":
         build(args.dest)
@@ -775,7 +793,7 @@ def main(argv: list[str] | None = None, root: Path = Path("/")) -> int:
         if args.action == "setup":
             out["result"] = setup(env, args.repo)
         elif args.action == "deploy":
-            out["result"] = deploy(env, args.commit, args.payload)
+            out["result"] = deploy(env, args.commit, args.payload, args.restart)
         elif args.action == "teardown":
             out["result"] = teardown(env)
         elif args.action == "restore-legacy":

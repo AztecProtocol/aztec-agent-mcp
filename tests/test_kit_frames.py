@@ -154,9 +154,17 @@ def test_the_deploy_frame_delivers_the_release_and_relctl_accepts_deploy_and_tea
     assert (ran.returncode, ran.stdout.split()) == (0, sorted([*package, "requirements.host.txt"])), ran.stderr
     assert accepted(kit, relctl_line(script), tmp_path) == [
         ("expect", "staging", host.kit, "none"),
-        ("deploy", "staging", host.commit, Path("$d/p.tgz")),
+        ("deploy", "staging", host.commit, Path("$d/p.tgz"), False),
     ]
     record_state(host, {"kit": host.kit, "kit_commit": host.commit, "commit": host.commit})
+    script, _, _ = dry(capsys, "deploy", "--env", "staging", "--commit", host.commit, "--restart")
+    assert accepted(kit, relctl_line(script), tmp_path)[-1] == (
+        "deploy",
+        "staging",
+        host.commit,
+        Path("$d/p.tgz"),
+        True,
+    )
     script, _, _ = dry(capsys, "teardown", "--env", "staging")
     assert accepted(kit, relctl_line(script), tmp_path) == [
         ("expect", "staging", host.kit, host.commit),  # bound to the commit status recorded
@@ -201,7 +209,7 @@ def test_the_adoption_and_restore_legacy_frames_reach_relctl_and_show_the_kits_o
     assert (ran.returncode, ran.stdout.split()) == (0, sorted([*package, "requirements.host.txt"])), ran.stderr
     assert accepted(kit, relctl_line(script), tmp_path) == [
         ("expect", "production", host.kit, "none"),
-        ("deploy", "production", host.commit, Path("$d/p.tgz")),
+        ("deploy", "production", host.commit, Path("$d/p.tgz"), False),
     ]
     record_state(host, {**adopting, "commit": host.commit, "fragment": "unix"}, env="production")
     script, notes, _ = dry(capsys, "restore-legacy", "--env", "production")

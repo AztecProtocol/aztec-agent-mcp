@@ -157,7 +157,7 @@ def main(argv: list[str] | None = None, host: Host | None = None) -> int:
         try:
             detail, ok = next(steps), True
         except Exception as exc:  # botocore's ClientError gives its code, never its message
-            code = getattr(exc, "response", {}).get("Error", {}).get("Code") or type(exc).__name__
+            code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code") or type(exc).__name__
             detail, ok = str(exc) if isinstance(exc, Failed | subprocess.CalledProcessError) else str(code), False
         results.append({"name": name, "ok": ok, "ms": round(1000 * (time.monotonic() - start)), "detail": detail[:200]})
     print("CHECKS " + json.dumps(results, separators=(",", ":")))
