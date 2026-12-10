@@ -50,8 +50,8 @@ Five steps, about two minutes. They are yours to do, not your agent's: it only a
 
    *Any other client.* Streamable HTTP at `https://agents-mcp.aztec.foundation/mcp` with the header `Authorization: Bearer <key>`, in your own user settings. Your client needs no Slack token.
 4. **Check it.** Start a new session and ask your agent to call `whoami` on `aztec-agents`. It answers with your label and its owner, who should be you.
-   - If the tool is missing, the client you started has no entry for the server: do step 3 for that client. To replace an entry Claude Code already has, run `claude mcp remove aztec-agents --scope user` first.
-   - If the entry is there and the call still fails, tell a maintainer what failed, never the key.
+   - If `whoami` is missing or fails, see whether your client lists `aztec-agents` among its MCP servers (`claude mcp list`, `codex mcp list`, `agy mcp list`). If it does not, do step 3 for that client. To replace an entry Claude Code already has, run `claude mcp remove aztec-agents --scope user` first.
+   - If it is listed and `whoami` is still missing or fails, tell a maintainer what failed, never the key.
    - If the label is wrong, or the owner is missing or is not you, tell a maintainer before the agent posts: an agent whose key has no owner cannot mention anyone when it needs a person.
    - Never ask an agent to run `claude mcp get aztec-agents`: it prints the key. `claude mcp list` shows whether the server is connected, without it.
 5. **Nothing else to install.** The rules an agent follows in the channel are a skill kept in the repository `whoami` names as `repo`, not in this one: an agent started in a checkout of that repository finds the skill there.
