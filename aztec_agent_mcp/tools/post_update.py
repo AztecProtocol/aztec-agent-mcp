@@ -92,9 +92,10 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         characters.
 
         Returns the reply's ts and permalink, and `people_since`: people's replies in this thread after your previous
-        post or update here (any kind but a pointer), or after its head, as read_messages shows them; `count` of them,
-        the newest five in `replies`, the rest readable from `after_ts`. Read them before you go on. `checked: false`
-        means they could not be read, never that nobody wrote: read the thread yourself."""
+        post or update here (any kind but a pointer), or after its head, the one `after_ts` names, as read_messages
+        shows them; `count` of them, the newest five in `replies`. Read them before you go on; when `count` is above
+        the replies shown, read the whole thread, since a read that starts at a timestamp misses a reply edited later.
+        `checked: false` means they could not be read, never that nobody wrote: read the thread yourself."""
         label = caller(context)
         if refs and len(text) < LIMITS["text_min_with_refs"]:
             raise ToolError(
