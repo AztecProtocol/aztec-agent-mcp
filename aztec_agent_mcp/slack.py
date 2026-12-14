@@ -1,9 +1,13 @@
 """The only path to Slack: five methods, always on the configured channel, with markup and previews pinned off."""
 
 import hashlib
+import json
+import os
 import re
-from collections.abc import Callable
+import stat
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -25,8 +29,8 @@ PINNED = {
 # label's icon; without it Slack is reported to ignore both fields, so they are never sent.
 CUSTOMIZE = "chat:write.customize"
 SUFFIX = " · agent"
-# Standard Slack emoji that read well as small avatars. Each label always gets the same one, picked by a digest of the
-# label and never by anything a caller sends; with more labels than icons, two labels share one.
+# Standard Slack emoji that read well as small avatars. A label gets the one a maintainer assigned it on the host, or
+# else one no label was assigned, picked by a digest of the label; never by anything a caller sends.
 ICONS = (
     ":robot_face:",
     ":fox_face:",
@@ -45,11 +49,38 @@ ICONS = (
     ":lion_face:",
     ":crab:",
 )
+# The host's assignments, in the owners directory: the name holds a dot, so no label's owner file can take it.
+ICON_MAP = "icons.map"
+ICON_MAP_MAX = 4096
 
 
-def icon(label: str) -> str:
-    """The icon a label's posts carry: from SHA-256, which unlike hash() is the same in every process."""
-    return ICONS[int.from_bytes(hashlib.sha256(label.encode()).digest()[:8], "big") % len(ICONS)]
+def icon_table(data: object) -> dict[str, str] | None:
+    """`data` as a map of labels to icons if it is a JSON object of labels to distinct entries of ICONS, else None."""
+    if not isinstance(data, dict) or not all(isinstance(label, str) and LABEL.fullmatch(label) for label in data):
+        return None
+    shown = [entry for entry in data.values() if isinstance(entry, str) and entry in ICONS]
+    return data if len(set(shown)) == len(data) else None
+
+
+def assigned_icons(path: Path) -> dict[str, str]:
+    """The map at `path`, read on every call; anything but a regular file of at most ICON_MAP_MAX bytes holding a
+    valid map, a symlink, a FIFO or an unreadable file included, counts as no assignments and never raises."""
+    try:
+        with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC), "rb") as file:
+            data = file.read(ICON_MAP_MAX + 1) if stat.S_ISREG(os.fstat(file.fileno()).st_mode) else b""
+        table = icon_table(json.loads(data)) if 0 < len(data) <= ICON_MAP_MAX else None
+    except (OSError, ValueError, RecursionError):
+        table = None
+    return table or {}
+
+
+def icon(label: str, assigned: Mapping[str, str]) -> str:
+    """The icon a label's posts carry: its own assignment, else a SHA-256 pick, the same in every process unlike
+    hash(), among the icons assigned to nobody, in ICONS order (among all of them when none is left)."""
+    if label in assigned:
+        return assigned[label]
+    free = [entry for entry in ICONS if entry not in assigned.values()] or list(ICONS)
+    return free[int.from_bytes(hashlib.sha256(label.encode()).digest()[:8], "big") % len(free)]
 
 
 class SlackError(ToolError):
@@ -120,13 +151,15 @@ async def identify(token: str, client: httpx.AsyncClient) -> Identity:
 
 
 class Slack:
-    def __init__(self, token: str, channel: str, client: httpx.AsyncClient, *, named: bool) -> None:
+    def __init__(self, token: str, channel: str, client: httpx.AsyncClient, *, named: bool, icons: Path) -> None:
         if not token.startswith("xoxb-"):
             raise ValueError("A dedicated Slack bot token is required.")
         self._token = token
         self._channel = channel
         self._client = client
         self._named = named
+        # The host's icon map, read on every named post like owners and keys, so a change needs no restart.
+        self._icons = icons
 
     async def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         params = {**params, **PINNED.get(method, {}), "channel": self._channel}
@@ -155,7 +188,7 @@ class Slack:
             label = params["metadata"]["event_payload"]["label"]
             if not (isinstance(label, str) and LABEL.fullmatch(label)):
                 raise ValueError("a post is named only after a valid label")
-            params |= {"username": f"{label}{SUFFIX}", "icon_emoji": icon(label)}
+            params |= {"username": f"{label}{SUFFIX}", "icon_emoji": icon(label, assigned_icons(self._icons))}
         return await self._call("chat.postMessage", params)
 
     async def update(self, ts: str, **params: Any) -> dict[str, Any]:

@@ -23,7 +23,7 @@ from aztec_agent_mcp.config import Config, load
 from aztec_agent_mcp.fields import Branch, Number, Title
 from aztec_agent_mcp.keys import issue
 from aztec_agent_mcp.owners import owner
-from aztec_agent_mcp.slack import ICONS, Slack, icon, identify
+from aztec_agent_mcp.slack import ICON_MAP, ICONS, Slack, icon, identify
 from dev.fake_slack import FakeSlack, guard_sockets
 from tests.conftest import CHANNEL, ORIGIN, TOKEN
 from tests.support import NOT_ONE_LINE, OWNERS, REACH, write_owners
@@ -255,7 +255,8 @@ async def test_the_service_answers_on_the_socket_systemd_passes(
     write_owners(config.owners_dir, OWNERS)
     async with httpx.AsyncClient(transport=fake.transport) as upstream:
         identity = await identify(TOKEN, upstream)
-        app = create_app(config, identity, Slack(TOKEN, CHANNEL, upstream, named=identity.named))
+        slack = Slack(TOKEN, CHANNEL, upstream, named=identity.named, icons=config.owners_dir / ICON_MAP)
+        app = create_app(config, identity, slack)
         server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
         # The socket already listens, so a connection made before the server starts waits in its backlog.
         serving = asyncio.ensure_future(server.serve(sockets=[sock]))
@@ -310,19 +311,22 @@ async def test_names_are_on_only_when_the_token_lists_the_scope_exactly(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("label", ["Alice", "alice · admin", "", 7])
-async def test_a_post_is_named_only_after_a_valid_label(anyio_backend: str, label: Any) -> None:
+async def test_a_post_is_named_only_after_a_valid_label(anyio_backend: str, tmp_path: Path, label: Any) -> None:
     fake = FakeSlack(token=TOKEN, channel=CHANNEL, seed=1)
     metadata = {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": label}}
     with guard_sockets(fake):
         async with httpx.AsyncClient(transport=fake.transport) as upstream:
             with pytest.raises(ValueError, match="valid label"):
-                await Slack(TOKEN, CHANNEL, upstream, named=True).post(text="x", blocks=[], metadata=metadata)
+                slack = Slack(TOKEN, CHANNEL, upstream, named=True, icons=tmp_path / ICON_MAP)
+                await slack.post(text="x", blocks=[], metadata=metadata)
     assert fake.calls == []
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("named", [True, False])
-async def test_a_post_is_named_after_its_metadata_and_never_by_its_caller(anyio_backend: str, named: bool) -> None:
+async def test_a_post_is_named_after_its_metadata_and_never_by_its_caller(
+    anyio_backend: str, tmp_path: Path, named: bool
+) -> None:
     sent: list[dict[str, Any]] = []
 
     def answer(request: httpx.Request) -> httpx.Response:
@@ -332,17 +336,26 @@ async def test_a_post_is_named_after_its_metadata_and_never_by_its_caller(anyio_
     caller = {key: REACH[key] for key in ("username", "icon_emoji", "icon_url", "as_user")}
     metadata = {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": "alice"}}
     async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as upstream:
-        await Slack(TOKEN, CHANNEL, upstream, named=named).post(text="x", blocks=[], metadata=metadata, **caller)
+        slack = Slack(TOKEN, CHANNEL, upstream, named=named, icons=tmp_path / ICON_MAP)
+        await slack.post(text="x", blocks=[], metadata=metadata, **caller)
     name = {"username": "alice · agent", "icon_emoji": ":crab:"} if named else {}
     assert {key: value for key, value in sent[0].items() if key in caller} == name
 
 
-def test_each_label_keeps_one_icon_of_sixteen_whatever_the_process() -> None:
+def test_a_label_keeps_one_icon_whatever_the_process_and_never_takes_another_label_s() -> None:
     assert len(set(ICONS)) == len(ICONS) == 16 and ":robot_face:" in ICONS
-    # SHA-256 of the label, so these hold across processes and Python versions, unlike hash().
-    assert [icon(label) for label in ("alice", "bob", "carol", "dave")] == [
+    # SHA-256 of the label, so these hold across processes and Python versions, unlike hash(). With nothing
+    # assigned they are the icons every label carried before assignments existed.
+    assert [icon(label, {}) for label in ("alice", "bob", "carol", "dave")] == [
         ":crab:",
         ":rabbit:",
         ":lion_face:",
         ":octopus:",
     ]
+    assert [icon(label, {"alice": ":rabbit:"}) for label in ("alice", "bob", "carol")] == [
+        ":rabbit:",
+        ":penguin:",
+        ":owl:",
+    ]
+    # With every icon held, a label nobody assigned shares one, as before.
+    assert icon("carol", {f"agent-{n}": entry for n, entry in enumerate(ICONS)}) == ":lion_face:"

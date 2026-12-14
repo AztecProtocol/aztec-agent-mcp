@@ -23,7 +23,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from aztec_agent_mcp.app import create_app
 from aztec_agent_mcp.config import Config
 from aztec_agent_mcp.keys import issue
-from aztec_agent_mcp.slack import Slack, identify
+from aztec_agent_mcp.slack import ICON_MAP, Slack, identify
 from dev.fake_slack import REPO, FakeSlack, guard_sockets
 
 ORIGIN = "https://mcp.invalid"
@@ -110,7 +110,8 @@ def main() -> int:
             config = Config(CHANNEL, REPO, ORIGIN, keys_dir, owners_dir, send_message=True)
             client = httpx.AsyncClient(transport=fake.transport)
             identity = asyncio.run(identify(TOKEN, client))
-            app = create_app(config, identity, Slack(TOKEN, CHANNEL, client, named=identity.named), clock=fake.now)
+            slack = Slack(TOKEN, CHANNEL, client, named=identity.named, icons=owners_dir / ICON_MAP)
+            app = create_app(config, identity, slack, clock=fake.now)
             if args.fd is None:
                 app = loopback_host_shim(app, sock.getsockname()[1])
             asyncio.run(serve(sock, app, args.parent_pid))

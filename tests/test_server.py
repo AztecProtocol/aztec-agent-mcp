@@ -4,6 +4,7 @@ import asyncio
 import base64
 import dataclasses
 import json
+import os
 import pkgutil
 import socket
 import types
@@ -18,6 +19,7 @@ from aztec_agent_mcp.compose import escape
 from aztec_agent_mcp.config import CHANNELS, Config
 from aztec_agent_mcp.context import ToolContext
 from aztec_agent_mcp.keys import issue
+from aztec_agent_mcp.slack import ICON_MAP
 from aztec_agent_mcp.tools import Tools, register_all
 from dev.fake_slack import (
     BOT_ID,
@@ -636,6 +638,62 @@ def test_fake_reports_its_scopes_on_auth_test_and_keeps_a_planted_fault() -> Non
         answer = client.get(f"{API}auth.test", headers={"Authorization": f"Bearer {TOKEN}"})
     assert answer.headers.get_list("x-oauth-scopes") == ["chat:write"]
     assert answer.json()["ok"] is True and answer.json()["warning"] == "superfluous_charset"
+
+
+def sent_icons(fake: FakeSlack) -> list[str]:
+    return [call.params["icon_emoji"] for call in fake.calls if call.method == "chat.postMessage"]
+
+
+def plant_icon_map(config: Config, fake: FakeSlack, text: str) -> None:
+    (config.owners_dir / ICON_MAP).write_text(text)
+    fake.icon_map = text
+
+
+async def test_a_label_posts_under_its_assigned_icon_and_no_other_label_takes_it(
+    server: Server, fake: FakeSlack, config: Config
+) -> None:
+    # bob's own pick, held by alice, at the largest map the server reads.
+    plant_icon_map(config, fake, json.dumps({"alice": ":rabbit:"}).ljust(4096))
+    await server.call("alice", "send_message", text="hi")
+    await server.call("bob", "send_message", text="hi")
+    await server.call("bob", "post_update", ts=head(fake, "alice"), text="seen", kind="notice")
+    # Read on every post: with the map gone, bob is back on the icon he had before any assignment.
+    (config.owners_dir / ICON_MAP).unlink()
+    fake.icon_map = None
+    await server.call("bob", "send_message", text="hi")
+    assert sent_icons(fake) == [":rabbit:", ":penguin:", ":penguin:", ":rabbit:"]
+
+
+VALID_MAP = json.dumps({"alice": ":owl:"})
+UNTRUSTED_MAPS = {
+    "not JSON": VALID_MAP[:-1],
+    "not an object": json.dumps([["alice", ":owl:"]]),
+    "a value outside ICONS": json.dumps({"alice": ":owl:", "bob": ":smiling_imp:"}),
+    "a value twice": json.dumps({"alice": ":owl:", "bob": ":owl:"}),
+    "a key that is not a label": json.dumps({"alice": ":owl:", "Bob": ":frog:"}),
+    "oversize": VALID_MAP.ljust(4097),
+}
+
+
+@pytest.mark.parametrize("plant", [*UNTRUSTED_MAPS, "a symlink", "a directory", "unreadable"])
+async def test_an_icon_map_the_server_cannot_trust_assigns_nothing_and_fails_no_post(
+    server: Server, fake: FakeSlack, config: Config, plant: str
+) -> None:
+    path = config.owners_dir / ICON_MAP
+    if plant in UNTRUSTED_MAPS:
+        plant_icon_map(config, fake, UNTRUSTED_MAPS[plant])
+    elif plant == "a symlink":
+        (config.owners_dir / "elsewhere").write_text(VALID_MAP)
+        path.symlink_to("elsewhere")
+    elif plant == "a directory":
+        path.mkdir()
+    else:
+        if os.geteuid() == 0:
+            pytest.skip("root reads a file of mode 000")
+        path.write_text(VALID_MAP)
+        path.chmod(0)
+    await server.call("alice", "send_message", text="hi")
+    assert sent_icons(fake) == [":crab:"]
 
 
 def test_fake_refuses_a_named_post_from_a_token_without_the_scope() -> None:

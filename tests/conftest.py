@@ -16,7 +16,7 @@ from aztec_agent_mcp.app import create_app
 from aztec_agent_mcp.config import Config
 from aztec_agent_mcp.context import ToolContext
 from aztec_agent_mcp.keys import issue
-from aztec_agent_mcp.slack import Slack, identify
+from aztec_agent_mcp.slack import ICON_MAP, Slack, identify
 from dev.fake_slack import REPO, SCOPES, FakeSlack, guard_sockets
 from tests.support import OWNERS, write_owners
 
@@ -118,7 +118,7 @@ async def serving(fake: FakeSlack, config: Config) -> AsyncIterator[Server]:
     async with httpx.AsyncClient(transport=fake.transport) as upstream:
         identity = await identify(TOKEN, upstream)
         fake.calls.clear()
-        slack = Slack(TOKEN, config.channel, upstream, named=identity.named)
+        slack = Slack(TOKEN, config.channel, upstream, named=identity.named, icons=config.owners_dir / ICON_MAP)
         app = create_app(config, identity, slack, clock=fake.now)
         async with (
             app_lifespan(app),
@@ -140,6 +140,5 @@ async def context(anyio_backend: str, fake: FakeSlack, config: Config) -> AsyncI
     async with httpx.AsyncClient(transport=fake.transport) as upstream:
         identity = await identify(TOKEN, upstream)
         fake.calls.clear()
-        yield ToolContext(
-            config, identity, Slack(TOKEN, config.channel, upstream, named=identity.named), clock=fake.now
-        )
+        slack = Slack(TOKEN, config.channel, upstream, named=identity.named, icons=config.owners_dir / ICON_MAP)
+        yield ToolContext(config, identity, slack, clock=fake.now)

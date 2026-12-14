@@ -18,7 +18,7 @@ import uvicorn
 
 from aztec_agent_mcp.app import create_app
 from aztec_agent_mcp.config import Config, load
-from aztec_agent_mcp.slack import CUSTOMIZE, Identity, Slack, identify
+from aztec_agent_mcp.slack import CUSTOMIZE, ICON_MAP, Identity, Slack, identify
 
 SYSTEMD_FD = 3
 
@@ -70,7 +70,8 @@ def main() -> None:
     identity = asyncio.run(who_am_i(token))
     names = "on" if identity.named else f"off (the token lacks {CUSTOMIZE})"
     print(f"Sender names {names}", file=sys.stderr, flush=True)
-    app = create_app(config, identity, Slack(token, config.channel, client(), named=identity.named))
+    slack = Slack(token, config.channel, client(), named=identity.named, icons=config.owners_dir / ICON_MAP)
+    app = create_app(config, identity, slack)
     server = uvicorn.Server(uvicorn.Config(app, proxy_headers=False, access_log=False, workers=1))
     server.run(sockets=[sock])
 
