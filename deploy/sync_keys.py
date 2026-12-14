@@ -6,6 +6,7 @@ import importlib
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -15,8 +16,8 @@ from typing import Any
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 SECRET = re.compile(r"[A-Za-z0-9_-]{43}")
 USER_ID = re.compile(r"[UW][A-Z0-9]+")
-# Shape only: the kit cannot see the release's icons. The dot keeps the map's entry from ever being a label.
-MAP, ICON = "icons.map", re.compile(r":[a-z0-9_+-]{1,32}:")
+# Shape and the service's size cap, never the release's icons, which the kit cannot see; the dot is in no label.
+MAP, ICON, MAP_MAX = "icons.map", re.compile(r":[a-z0-9_+-]{1,32}:"), 4096
 
 
 def fetch(ssm: Any, path: str, decrypt: bool) -> dict[str, str]:
@@ -26,10 +27,12 @@ def fetch(ssm: Any, path: str, decrypt: bool) -> dict[str, str]:
 
 
 def write(path: Path, text: str) -> None:
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".", delete=False) as f:
+    # Unlinked on leaving the block unless the replace moved it, so a failed write leaves no temporary file.
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".", delete_on_close=False) as f:
         f.write(text)
+        f.flush()
         os.fchmod(f.fileno(), 0o644)
-    os.replace(f.name, path)
+        os.replace(f.name, path)
 
 
 def owner(text: str | bytes) -> dict[str, str] | None:
@@ -46,7 +49,7 @@ def owner(text: str | bytes) -> dict[str, str] | None:
 
 
 def icon_map(text: str) -> str | None:
-    """The canonical text of a map of at most 64 labels, each to its own shortcode, else None."""
+    """The canonical text of a map of at most 64 labels each to its own shortcode, within MAP_MAX, else None."""
     try:
         table = json.loads(text)
     except (ValueError, RecursionError):
@@ -54,7 +57,8 @@ def icon_map(text: str) -> str | None:
     if not isinstance(table, dict) or len(table) > 64 or not all(LABEL.fullmatch(label) for label in table):
         return None
     icons = {icon for icon in table.values() if isinstance(icon, str) and ICON.fullmatch(icon)}
-    return json.dumps(table, sort_keys=True) + "\n" if len(icons) == len(table) else None
+    canonical = json.dumps(table, sort_keys=True) + "\n"
+    return canonical if len(icons) == len(table) and len(canonical) <= MAP_MAX else None
 
 
 def refresh(ssm: Any, prefix: str, keys_dir: Path, owners_dir: Path) -> int:
@@ -105,8 +109,10 @@ def refresh(ssm: Any, prefix: str, keys_dir: Path, owners_dir: Path) -> int:
             path.unlink(missing_ok=True)
         elif (canonical := icon_map(stored)) is None:
             print(f"sync_keys: skipped invalid {MAP}", file=sys.stderr)
-        elif not path.exists() or path.read_bytes() != canonical.encode():
-            write(path, canonical)
+        else:  # only a regular file is read: a FIFO would block, and a symlink is not what the service reads
+            regular = os.path.lexists(path) and stat.S_ISREG(path.lstat().st_mode)
+            if not regular or path.read_bytes() != canonical.encode():
+                write(path, canonical)
     except Exception as error:
         print(f"sync_keys: {MAP} not mirrored: {type(error).__name__}", file=sys.stderr)
     return 0
