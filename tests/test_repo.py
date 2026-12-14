@@ -3,6 +3,7 @@
 import importlib.util
 import tomllib
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -33,10 +34,20 @@ def test_host_kit_stays_within_its_line_budgets() -> None:
     assert {name: size for name, size in sizes.items() if size > KIT_BUDGETS[name]} == {}
 
 
-def test_environment_table_names_no_repository() -> None:
-    # The repository is private: it reaches the host only as `setup --repo`, never from this public table.
+def envs() -> dict[str, dict[str, Any]]:
     spec = importlib.util.spec_from_file_location("relctl", ROOT / "deploy" / "relctl.py")
     assert spec is not None and spec.loader is not None
     relctl = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(relctl)
-    assert all(entry.keys() == {"host", "channel", "send"} for entry in relctl.ENVS.values())
+    table: dict[str, dict[str, Any]] = relctl.ENVS
+    return table
+
+
+def test_environment_table_names_no_repository() -> None:
+    # The repository is private: it reaches the host only as `setup --repo`, never from this public table.
+    assert all(entry.keys() == {"host", "channel", "send"} for entry in envs().values())
+
+
+def test_no_environment_serves_send_message() -> None:
+    # Free text in a deployed channel is a design change, made visible here.
+    assert {name: entry["send"] for name, entry in envs().items()} == {"production": False, "staging": False}

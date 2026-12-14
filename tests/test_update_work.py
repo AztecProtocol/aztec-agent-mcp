@@ -207,8 +207,27 @@ async def test_a_waiting_head_raises_a_new_hand_about_another_head(server: Serve
     assert len(writes(fake)) == 2
 
 
-async def test_a_cancelled_head_reopens_with_a_note_and_a_new_goal(server: Server, fake: FakeSlack) -> None:
-    ts = head(fake, "alice", "cancelled")
+async def test_work_without_a_pr_ends_done_and_shows_it(server: Server, fake: FakeSlack) -> None:
+    ts = head(fake, "alice")
+    answer = await server.call("alice", "update_work", ts=ts, status="done", note="Report delivered")
+    assert answer["status"] == "done"
+    edit = next(call for call in fake.calls if call.method == "chat.update")
+    assert "Status: :checkered_flag: · Done" in edit.params["text"].splitlines()
+    head_read, record = await thread(server, ts)
+    assert (head_read["work"]["status"], head_read["work"]["pr"]) == ("done", None)
+    assert record["kind"] == "change"
+    assert record["text"].splitlines() == [
+        "Status: :arrow_forward: → :checkered_flag: Done",
+        "Note:",
+        "Report delivered",
+    ]
+
+
+@pytest.mark.parametrize("closed", ["cancelled", "done"])
+async def test_a_closed_head_other_than_merged_reopens_with_a_note_and_a_new_goal(
+    server: Server, fake: FakeSlack, closed: str
+) -> None:
+    ts = head(fake, "alice", closed)
     answer = await server.call("alice", "update_work", ts=ts, status="working", goal="Narrower", note="Back on it")
     assert answer["status"] == "working"
     head_read, record = await thread(server, ts)
@@ -293,6 +312,11 @@ async def test_two_heads_of_one_owner_are_mentioned_once(server: Server, fake: F
         ("alice", "my-cancelled", {"status": "working", "pr": 7}, "closed: a cancelled head"),
         ("alice", "my-cancelled", {"status": "merged"}, "closed: a cancelled head"),
         ("bob", "my-cancelled", {"status": "working"}, "not_your_work"),
+        ("alice", "my-pr", {"status": "done"}, "done_with_pr"),
+        ("alice", "mine", {"status": "done", "pr": 7}, "done_with_pr"),
+        ("alice", "my-done", {"goal": "Later"}, "closed: a done head"),
+        ("alice", "my-done", {"status": "working", "pr": 7}, "closed: a done head"),
+        ("alice", "my-done", {"status": "needs_person", "note": "q"}, "closed: a done head"),
     ],
 )
 async def test_refused_updates_write_nothing(
@@ -306,6 +330,8 @@ async def test_refused_updates_write_nothing(
         "merged": head(fake, "bob", "merged"),
         "my-merged": head(fake, "alice", "merged"),
         "my-cancelled": head(fake, "alice", "cancelled"),
+        "my-done": head(fake, "alice", "done"),
+        "my-pr": head(fake, "alice", "pr_open", pr=7),
         "reply": ours(fake, update("alice", "change", mine), thread_ts=mine),
         "work-reply": ours(fake, work("alice"), thread_ts=mine),
         "legacy": str(fake.add("[alice] old", user=BOT_USER, bot_id=BOT_ID)["ts"]),

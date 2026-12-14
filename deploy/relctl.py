@@ -31,7 +31,7 @@ from typing import Any
 KIT = Path(__file__).resolve().parent
 # What each environment serves. Paths derive from the name, so a release never supplies them.
 ENVS: dict[str, dict[str, Any]] = {
-    "production": {"host": "agents-mcp.aztec.foundation", "channel": "C0CQ5LPDJ5V", "send": True},
+    "production": {"host": "agents-mcp.aztec.foundation", "channel": "C0CQ5LPDJ5V", "send": False},
     "staging": {"host": "agents-mcp-staging.aztec.foundation", "channel": "C0CRSD5JM3J", "send": False},
 }
 # GitHub owner/name for links; private, so it reaches the host only as `setup --repo`, never from this repository.

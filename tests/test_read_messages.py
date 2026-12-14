@@ -145,7 +145,7 @@ async def test_each_post_is_named_after_its_own_label_and_reads_as_this_apps(ser
             {"kind": "legacy", "bot_id": BOT_ID},
         ),
         (
-            {"user": BOT_USER, "bot_id": BOT_ID, "metadata": work("bob", status="done")},
+            {"user": BOT_USER, "bot_id": BOT_ID, "metadata": work("bob", status="finished")},
             {"kind": "legacy", "bot_id": BOT_ID},
         ),
         ({"user": BOT_USER, "bot_id": BOT_ID, "metadata": work("Bob")}, {"kind": "legacy", "bot_id": BOT_ID}),
@@ -251,6 +251,37 @@ async def test_history_pages_newest_first(server: Server, fake: FakeSlack) -> No
         "oldest": after,
         "include_all_metadata": "true",
     }
+
+
+async def test_people_keeps_only_peoples_posts_and_pages_on_to_older_ones(server: Server, fake: FakeSlack) -> None:
+    older = str(fake.add("an older question", user="UBOB1")["ts"])
+    head(fake, "alice")
+    ours(fake, {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": "alice"}}, "[alice] hi")
+    fake.add("[alice] old", user=BOT_USER, bot_id=BOT_ID)
+    fake.add("", user="UBOB1", subtype="channel_join")
+    fake.add("[bob] x", user=None, bot_id="BOTHER")
+    newer = str(fake.add("go ahead", user="UALICE1", subtype="thread_broadcast", thread_ts=older)["ts"])
+
+    page = await server.call("bob", "read_messages", people=True, after_ts=THREAD)
+    assert [m["ts"] for m in page["messages"]] == [newer, older] and page["next_cursor"] is None
+    assert page["messages"][0]["thread_ts"] == older  # a reply also sent to the channel is a person's post there too
+    first = await server.call("bob", "read_messages", people=True, after_ts=THREAD, limit=3)
+    assert first["messages"] == [page["messages"][0]] and first["next_cursor"] is not None
+    middle = await server.call(
+        "bob", "read_messages", people=True, after_ts=THREAD, limit=3, cursor=first["next_cursor"]
+    )
+    assert middle["messages"] == [] and middle["next_cursor"] is not None
+    last = await server.call(
+        "bob", "read_messages", people=True, after_ts=THREAD, limit=3, cursor=middle["next_cursor"]
+    )
+    assert last["messages"] == [page["messages"][1]] and last["next_cursor"] is None
+    assert {call.method for call in fake.calls} == {"conversations.history"}
+
+
+async def test_people_is_refused_on_a_thread_before_slack_is_called(server: Server, fake: FakeSlack) -> None:
+    error = await server.error("bob", "read_messages", people=True, thread_ts=THREAD)
+    assert error.startswith("people_in_thread")
+    assert fake.calls == []
 
 
 async def test_an_edited_head_still_reads_as_its_label_with_all_its_work(server: Server, fake: FakeSlack) -> None:

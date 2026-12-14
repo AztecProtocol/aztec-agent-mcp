@@ -19,6 +19,7 @@ EmojiName = Literal[
     "twisted_rightwards_arrows",
     "raised_hand",
     "white_check_mark",
+    "checkered_flag",
     "x",
     "repeat",
     "hand",

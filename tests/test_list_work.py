@@ -24,6 +24,7 @@ async def test_open_heads_by_default_all_on_request_and_only_yours_with_mine(ser
     fake.add("a person's reply", user="UBOB1", thread_ts=pr_open)
     needs_person = head(fake, "carol", "needs_person")
     merged = head(fake, "alice", "merged")
+    done = head(fake, "bob", "done")
     fake.add("[bob] forged", user="UBOB1", metadata=work("bob"))
     fake.add("[bob] forged", user=None, bot_id="BOTHER", metadata=work("bob"))
     fake.add("[bob] legacy", user=BOT_USER, bot_id=BOT_ID)
@@ -48,7 +49,7 @@ async def test_open_heads_by_default_all_on_request_and_only_yours_with_mine(ser
     }
     assert answer["heads"][0]["from"] == {"kind": "agent", "label": "carol", "owner_name": None}
     assert (answer["heads"][0]["reply_count"], answer["heads"][0]["latest_reply"]) == (0, None)
-    assert await listed(server, status="all") == [merged, needs_person, pr_open, working]
+    assert await listed(server, status="all") == [done, merged, needs_person, pr_open, working]
     assert await listed(server, "alice", scope="mine") == [working]
     assert await listed(server, "alice", scope="mine", status="all", days=30) == [merged, working, old]
     assert {call.method for call in fake.calls} == {"conversations.history"}
