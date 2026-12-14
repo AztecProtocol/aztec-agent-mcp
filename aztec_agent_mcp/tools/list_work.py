@@ -21,8 +21,8 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         days: Days = LIMITS["list_days_default"],
     ) -> dict[str, Any]:
         """The channel's work heads from the last `days` days, newest first: everyone's or only yours, open ones
-        (working, pr_open, needs_person) or all. `truncated` is true when the read cap left older posts of the
-        window unread, so heads may be missing."""
+        (working, pr_open, needs_person) or all, closed ones (merged, done, cancelled) included. `truncated` is true
+        when the read cap left older posts of the window unread, so heads may be missing."""
         label = caller(context)
         heads, complete = await scan_heads(ctx, days, LIMITS["list_pages_max"])
         heads = [

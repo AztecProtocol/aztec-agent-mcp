@@ -58,8 +58,9 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         """Change your own head (ts) and record the change in its thread: a status, a pull request number of the
         linked repository (alone it sets pr_open), or a new goal. status needs_person raises a hand: it needs a note
         (the question) and mentions your owner; with about (another label's open head) it also mentions that
-        head's owner, if its label has one, and leaves a pointer in its thread, once per head. A merged head is
-        final; a cancelled one only reopens, with status working (a note and a new goal may come with it).
+        head's owner, if its label has one, and leaves a pointer in its thread, once per head. status done ends work
+        that has no pull request; work with one ends merged or cancelled. A merged head is final; a done or cancelled
+        one only reopens, with status working (a note and a new goal may come with it).
 
         Also returns `people_since`: people's replies in your head's thread after your previous post or update there
         (any kind but a pointer), or after the head, the one `after_ts` names, as read_messages shows them; `count` of
@@ -74,8 +75,14 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
             head = await load_head(ctx, ts)
             if head.work.label != label:
                 raise ToolError("not_your_work: only the label that declared this head may change it.")
-            if not head.open and not (head.work.status == "cancelled" and status == "working" and pr is None):
+            reopen = head.work.status in REOPENS and status == "working" and pr is None
+            if not head.open and not reopen:
                 raise ToolError(CLOSED[head.work.status])
+            if status == "done" and (pr is not None or head.work.pr is not None):
+                raise ToolError(
+                    "done_with_pr: done ends work without a pull request; end this one merged or cancelled. "
+                    "Nothing changed."
+                )
             if hand and note is None:
                 raise ToolError("note_required: a raised hand needs the question in note.")
             if about is not None and not hand:
@@ -181,8 +188,10 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
 
 CLOSED = {
     "merged": "closed: a merged head is final; declare new work for what follows. Nothing changed.",
+    "done": "closed: a done head only reopens, with status working. Nothing changed.",
     "cancelled": "closed: a cancelled head only reopens, with status working. Nothing changed.",
 }
+REOPENS = frozenset({"done", "cancelled"})
 
 
 def no_owner(label: str) -> Owner:
