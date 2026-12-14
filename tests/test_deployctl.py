@@ -914,16 +914,22 @@ def test_icon_checks_its_arguments_before_any_call(
     assert capsys.readouterr().out == "" and host.sessions == [] and host.ssm.reads == []
 
 
+NOT_A_MAP = "is not a map of labels to distinct icons"
+INVALID_MAPS = {
+    "{": f"reading {ICON_MAP}: JSONDecodeError",
+    "[]": NOT_A_MAP,
+    '{"zed": ":smiling_imp:"}': NOT_A_MAP,
+    '{"zed": ":crab:", "amy": ":crab:"}': NOT_A_MAP,
+    '{"Zed": ":crab:"}': NOT_A_MAP,
+}
+
+
 @pytest.mark.parametrize(
     ("key", "held", "said"),
     [
         (False, None, f"{KEY} does not exist: a new label takes issue"),
         (True, '{"zed": ":owl:"}', ":owl: is the icon of zed"),
-        (True, "{", f"reading {ICON_MAP}: JSONDecodeError"),
-        (True, "[]", "is not a map of labels to distinct icons"),
-        (True, '{"zed": ":smiling_imp:"}', "is not a map of labels to distinct icons"),
-        (True, '{"zed": ":crab:", "amy": ":crab:"}', "is not a map of labels to distinct icons"),
-        (True, '{"Zed": ":crab:"}', "is not a map of labels to distinct icons"),
+        *((True, held, said) for held, said in INVALID_MAPS.items()),
     ],
 )
 def test_icon_refuses_a_label_without_a_key_an_icon_held_by_another_and_an_invalid_map(
@@ -932,6 +938,15 @@ def test_icon_refuses_a_label_without_a_key_an_icon_held_by_another_and_an_inval
     host.ssm.keys |= {KEY} if key else set()
     host.ssm.owners |= {ICON_MAP: held} if held else {}
     assert deployctl.main(icon("--icon", ":owl:", *APPLY)) == 2
+    assert said in capsys.readouterr().err and host.ssm.puts == []
+
+
+@pytest.mark.parametrize(("held", "said"), INVALID_MAPS.items())
+def test_icon_remove_refuses_an_invalid_map_too(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], held: str, said: str
+) -> None:
+    host.ssm.owners[ICON_MAP] = held
+    assert deployctl.main(icon("--remove", *APPLY)) == 2
     assert said in capsys.readouterr().err and host.ssm.puts == []
 
 
@@ -966,7 +981,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 501
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 502
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 

@@ -458,8 +458,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--restart", action="store_true", help="deploy: switch even to the release that runs")
     p.add_argument("--remove", action="store_true", help="icon: the label keeps no icon of its own")
     p.add_argument("--icon", help="icon: one of the server's icons, held by no other label")
+    uses = {"--commit": "build, size-probe, setup, deploy", "--label": "issue, own, icon"}
     for flag in ("--commit", "--label", "--name", "--user-id"):
-        p.add_argument(flag, help="build, size-probe, setup, deploy" if flag == "--commit" else "issue, own, icon")
+        p.add_argument(flag, help=uses.get(flag, "issue, own"))
     args = p.parse_args(argv)
     try:
         if args.commit is None and args.action in ("build", "size-probe", "setup", "deploy"):
