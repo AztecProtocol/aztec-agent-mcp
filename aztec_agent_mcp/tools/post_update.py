@@ -85,7 +85,8 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         refs: Refs | None = None,
     ) -> dict[str, Any]:
         """Reply in the thread of an open work head: a progress note on your own, a notice on another label's when the
-        work overlaps, or an answer. Shown literally: no mentions, formatting or typed links.
+        work overlaps, or an answer on either. A note under another label's head, or a notice under your own, is
+        refused. Shown literally: no mentions, formatting or typed links.
 
         `refs` (at most 3) become links the server builds, each one of {pr: n}, {issue: n}, {run: id},
         {commit: full sha} of the linked repository or {post: ts} of this channel; with refs, text needs at least 20
@@ -105,6 +106,8 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         head = await load_head(ctx, ts)
         if not head.open:
             raise ToolError(f"not_open: this head is {head.work.status}; post under an open one. Nothing posted.")
+        if kind in WRONG_KIND and (head.work.label == label) == (kind == "notice"):
+            raise ToolError(WRONG_KIND[kind])
         linked = [await link(ref) for ref in refs or []]
         body = said(label, text)
         if linked:
@@ -122,3 +125,12 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
             "permalink": ctx.permalink(reply_ts, ts),
             "people_since": await people_since(ctx, label, ts, reply_ts),
         }
+
+
+# Whose head a kind belongs under is decided from the caller's label and the head's metadata label alone.
+WRONG_KIND = {
+    "note": "wrong_kind: a note goes under your own head; under another label's, post a notice or an answer. "
+    "Nothing posted.",
+    "notice": "wrong_kind: a notice goes under another label's head; under your own, post a note or an answer. "
+    "Nothing posted.",
+}

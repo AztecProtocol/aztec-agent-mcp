@@ -264,6 +264,20 @@ async def test_only_an_open_head_of_this_app_takes_an_update(
 
 
 @pytest.mark.parametrize(
+    ("owner", "kind", "use"), [("alice", "notice", "post a note"), ("bob", "note", "post a notice")]
+)
+async def test_a_kind_meant_for_the_other_labels_heads_is_refused_before_its_refs(
+    server: Server, fake: FakeSlack, owner: str, kind: str, use: str
+) -> None:
+    ts = head(fake, owner)
+    error = await server.error(
+        "alice", "post_update", ts=ts, text="see the earlier post", kind=kind, refs=[{"post": ts}]
+    )
+    assert error.startswith("wrong_kind") and use in error
+    assert [call.method for call in fake.calls] == ["conversations.replies"]
+
+
+@pytest.mark.parametrize(
     ("arguments", "error"),
     [
         ({"kind": "hand"}, "literal_error"),
