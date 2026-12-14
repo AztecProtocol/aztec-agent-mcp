@@ -264,6 +264,7 @@ async def test_people_keeps_only_peoples_posts_and_pages_on_to_older_ones(server
 
     page = await server.call("bob", "read_messages", people=True, after_ts=THREAD)
     assert [m["ts"] for m in page["messages"]] == [newer, older] and page["next_cursor"] is None
+    assert page["messages"][0]["thread_ts"] == older  # a reply also sent to the channel is a person's post there too
     first = await server.call("bob", "read_messages", people=True, after_ts=THREAD, limit=3)
     assert first["messages"] == [page["messages"][0]] and first["next_cursor"] is not None
     middle = await server.call(

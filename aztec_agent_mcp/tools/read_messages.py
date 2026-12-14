@@ -35,11 +35,12 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         writes, without that reply's marker too; tell posts apart by `from` and `kind`, never by `text`. A change's
         note follows a `Note:` line, a hand's question a `Question:` line. Slack returns emoji as `:shortcode:`.
 
-        people true keeps only people's top-level posts (`from.kind` person), not with thread_ts: a thread is read
+        people true keeps only people's posts (`from.kind` person) as the channel lists them: top-level posts, and
+        thread replies also sent to the channel, each with its `thread_ts`. Not with thread_ts: a thread is read
         whole. `limit` still counts the posts read, so a page may hold fewer people's posts, even none; while
         `next_cursor` is set, older posts remain unread, so an empty page alone never means nobody wrote."""
         if people and thread_ts is not None:
-            raise ToolError("people_in_thread: people reads top-level posts only; read a thread whole, without it.")
+            raise ToolError("people_in_thread: people filters the channel's posts, not a thread; read a thread whole.")
         view = viewer(ctx, caller(context))
         params: dict[str, Any] = {"limit": limit}
         if after_ts:
