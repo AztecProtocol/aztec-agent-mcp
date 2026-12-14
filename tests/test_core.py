@@ -23,7 +23,7 @@ from aztec_agent_mcp.config import Config, load
 from aztec_agent_mcp.fields import Branch, Number, Title
 from aztec_agent_mcp.keys import issue
 from aztec_agent_mcp.owners import owner
-from aztec_agent_mcp.slack import ICON_MAP, ICONS, Slack, icon, identify
+from aztec_agent_mcp.slack import ICON_MAP, ICONS, Slack, assigned_icons, icon, identify
 from dev.fake_slack import FakeSlack, guard_sockets
 from tests.conftest import CHANNEL, ORIGIN, TOKEN
 from tests.support import NOT_ONE_LINE, OWNERS, REACH, write_owners
@@ -359,3 +359,13 @@ def test_a_label_keeps_one_icon_whatever_the_process_and_never_takes_another_lab
     ]
     # With every icon held, a label nobody assigned shares one, as before.
     assert icon("carol", {f"agent-{n}": entry for n, entry in enumerate(ICONS)}) == ":lion_face:"
+
+
+def test_reading_the_icon_map_leaves_no_descriptor_open(tmp_path: Path) -> None:
+    (tmp_path / "directory").mkdir()
+    os.mkfifo(tmp_path / "fifo")
+    (tmp_path / "symlink").symlink_to("directory")
+    before = len(os.listdir("/dev/fd"))
+    for _ in range(3):
+        assert [assigned_icons(tmp_path / name) for name in ("directory", "fifo", "symlink")] == [{}, {}, {}]
+    assert len(os.listdir("/dev/fd")) == before

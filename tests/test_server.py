@@ -645,8 +645,8 @@ def sent_icons(fake: FakeSlack) -> list[str]:
     return [call.params["icon_emoji"] for call in fake.calls if call.method == "chat.postMessage"]
 
 
-def plant_icon_map(config: Config, fake: FakeSlack, text: str) -> None:
-    (config.owners_dir / ICON_MAP).write_text(text)
+def plant_icon_map(config: Config, fake: FakeSlack, text: str | bytes) -> None:
+    (config.owners_dir / ICON_MAP).write_bytes(text if isinstance(text, bytes) else text.encode())
     fake.icon_map = text
 
 
@@ -666,8 +666,10 @@ async def test_a_label_posts_under_its_assigned_icon_and_no_other_label_takes_it
 
 
 VALID_MAP = json.dumps({"alice": ":owl:"})
-UNTRUSTED_MAPS = {
+UNTRUSTED_MAPS: dict[str, str | bytes] = {
     "not JSON": VALID_MAP[:-1],
+    "not UTF-8": b'{"alice": ":owl:", "bob": "\xff"}',
+    "a value that is not a string": json.dumps({"alice": ":owl:", "bob": []}),
     "not an object": json.dumps([["alice", ":owl:"]]),
     "a value outside ICONS": json.dumps({"alice": ":owl:", "bob": ":smiling_imp:"}),
     "a value twice": json.dumps({"alice": ":owl:", "bob": ":owl:"}),
@@ -676,7 +678,7 @@ UNTRUSTED_MAPS = {
 }
 
 
-@pytest.mark.parametrize("plant", [*UNTRUSTED_MAPS, "a symlink", "a directory", "unreadable"])
+@pytest.mark.parametrize("plant", [*UNTRUSTED_MAPS, "a symlink", "a directory", "a FIFO", "unreadable"])
 async def test_an_icon_map_the_server_cannot_trust_assigns_nothing_and_fails_no_post(
     server: Server, fake: FakeSlack, config: Config, plant: str
 ) -> None:
@@ -688,6 +690,8 @@ async def test_an_icon_map_the_server_cannot_trust_assigns_nothing_and_fails_no_
         path.symlink_to("elsewhere")
     elif plant == "a directory":
         path.mkdir()
+    elif plant == "a FIFO":
+        os.mkfifo(path)
     else:
         if os.geteuid() == 0:
             pytest.skip("root reads a file of mode 000")
