@@ -44,7 +44,9 @@ warning is stored without it; cursors are opaque offsets. A post that names its 
 example shows the subtype, the username and no user, and is the only shape the docs give; the icons shape, and that
 an edit keeps the name and icon, are guesses. Without `chat:write.customize`, Slack is reported to accept the
 two fields and ignore them, without an error, and the fake stores such a post unnamed; the fence refuses sending
-them at all from a token without the scope, and requires them on every post from a token with it.
+them at all from a token without the scope, and requires them on every post from a token with it. A named post's
+icon is one of the fake's own `ICONS`, the one its own reading of the host's icon map (`icon_map`, the text a test
+wrote there) gives the post's label: the label's own entry, else a digest pick among the icons nobody holds.
 
 Observed on Slack: a post's `text` comes back with emoji characters as shortcodes (U+1F501, U+270B and U+1F449 as
 `:repeat:`, `:hand:` and `:point_right:`). The fake rewrites only those three, so any other emoji a caller writes reads
@@ -144,7 +146,7 @@ class Rule:
     composed: frozenset[str] = frozenset()
     channel: bool = True
     # Sent together on every call from a token holding `chat:write.customize`, never from one without: each as its
-    # template filled with the label in the call's own metadata and that label's icon.
+    # template filled with the label in the call's own metadata and the icon `icon_for` gives that label.
     sender: dict[str, str] = field(default_factory=dict)
 
 
@@ -172,9 +174,28 @@ ICONS = (
 )
 
 
-def icon_for(label: str) -> str:
-    """The one icon a label's posts may carry: the entry a SHA-256 digest of the label picks."""
-    return ICONS[int.from_bytes(hashlib.sha256(label.encode()).digest()[:8], "big") % len(ICONS)]
+def held_icons(icon_map: str | bytes | None) -> dict[str, str]:
+    """The host's icon map, from the text of the regular file at its path (None when there is none): a JSON object of
+    at most 4096 bytes from labels to distinct entries of ICONS, or else nothing assigned."""
+    raw = icon_map.encode() if isinstance(icon_map, str) else icon_map or b""
+    try:
+        table = json.loads(raw) if 0 < len(raw) <= 4096 else None
+    except (ValueError, RecursionError):
+        return {}
+    if not isinstance(table, dict) or not all(LABEL.fullmatch(label) for label in table):
+        return {}
+    icons = list(table.values())
+    return table if all(icon in ICONS for icon in icons) and len(set(icons)) == len(icons) else {}
+
+
+def icon_for(label: str, icon_map: str | bytes | None = None) -> str:
+    """The one icon a label's posts may carry under the host's icon map: its own entry, else the one a SHA-256 digest
+    of the label picks among the icons nobody holds, in order, or among all of them when every one is held."""
+    held = held_icons(icon_map)
+    if label in held:
+        return held[label]
+    free = [icon for icon in ICONS if icon not in held.values()] or list(ICONS)
+    return free[int.from_bytes(hashlib.sha256(label.encode()).digest()[:8], "big") % len(free)]
 
 
 # Kept apart from the handlers, so adding a handler never widens what the server may call.
@@ -357,6 +378,7 @@ class FakeSlack:
         repo: str = REPO,
         owners: Mapping[str, str] | None = None,
         scopes: frozenset[str] = SCOPES,
+        icon_map: str | bytes | None = None,
     ):
         self.token = token
         self.channel = channel
@@ -365,6 +387,8 @@ class FakeSlack:
         self.repo = repo
         # Label to member id, as the host's owner files say: the only people a raised hand may mention.
         self.owners = dict(owners or {})
+        # The text a test wrote as the host's icon map; None when the path holds no regular file the service can read.
+        self.icon_map = icon_map
         self.messages: dict[str, dict[str, Any]] = {}
         self.calls: list[Call] = []
         self.violations: list[str] = []
@@ -794,10 +818,11 @@ class FakeSlack:
         return event, metadata["event_payload"]
 
     def _check_sender(self, method: str, params: dict[str, Any], payload: dict[str, Any]) -> None:
-        """A named post is named after the label in its own metadata, under that label's icon, and nothing else."""
+        """A named post is named after the label in its own metadata, under the icon the fake's own reading of the
+        host's icon map gives that label, and nothing else."""
         label = payload["label"]
         for name, template in self.policy[method].sender.items():
-            if name in params and params[name] != template.format(label=label, icon=icon_for(label)):
+            if name in params and params[name] != template.format(label=label, icon=icon_for(label, self.icon_map)):
                 self.violation(f"{method} sends {name} {params[name]!r} on a post of {label!r}")
 
     def _owner_id(self, method: str, label: str) -> str:
