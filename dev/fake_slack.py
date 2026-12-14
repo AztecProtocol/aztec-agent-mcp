@@ -8,13 +8,13 @@ builds for its kind: a change's rows as its head now reads, a hand's lead and wh
 link to its hand, a refs line only on a note, notice or answer and as post_update writes it, and bold only on the
 labels the server writes; links only to this channel or the configured repository; metadata of this app's three
 event types in exactly their shapes; and a fallback `text` that says what the blocks say, entity-escaped. Work is
-posted only at the top level and an update only in the thread of a head: a change or hand under its own label's
-head, a pointer under the other head of a hand its label raised, linking to that hand. `user` elements appear
-only in a hand raised in the thread of its label's head waiting for a person, about at most one head of another
-label, once per pair, and mention exactly its label's owner and that head's owner, if that label has one. An edit
-must keep a head a whole head of the same label. Anything else is recorded in `violations` and raised as
-`ConfinementViolation`. The server reports an unexpected exception as a tool error, so callers must also assert
-`violations == []` afterwards.
+posted only at the top level and an update only in the thread of a head: a change, hand or note under its own
+label's head, a notice under another label's, a pointer under the other head of a hand its label raised, linking to
+that hand. `user` elements appear only in a hand raised in the thread of its label's head waiting for a person, about
+at most one head of another label, once per pair, and mention exactly its label's owner and that head's owner, if
+that label has one. An edit must keep a head a whole head of the same label. Anything else is recorded in
+`violations` and raised as `ConfinementViolation`. The server reports an unexpected exception as a tool error, so
+callers must also assert `violations == []` afterwards.
 
 The fake checks its own rules independently of the server's models, so a mistake in one is not repeated in the other.
 
@@ -839,8 +839,10 @@ class FakeSlack:
         if source is None:
             self.violation(f"{method} posts a {kind} about {work_ts}, which is not a head")
         own = source["label"] == label
-        if kind in ("change", "hand", "pointer") and not own:
+        if kind in ("change", "hand", "pointer", "note") and not own:
             self.violation(f"{method} posts a {kind} for {label} in the thread of another label's head")
+        if kind == "notice" and own:
+            self.violation(f"{method} posts a notice for {label} in the thread of its own head")
         other = self._head(about) if about is not None else None
         if about is not None and (other is None or other["label"] == label):
             self.violation(f"{method} posts a {kind} about {about}, which is not another label's head")

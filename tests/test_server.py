@@ -659,6 +659,8 @@ def test_fake_refuses_a_named_post_from_a_token_without_the_scope() -> None:
         ("alice", "hand", "reply", "reply", ["UALICE1"], None, "not a head"),
         ("alice", "hand", "bob", "bob", ["UALICE1"], None, "another label's head"),
         ("alice", "change", "bob", "bob", [], None, "another label's head"),
+        ("alice", "note", "bob", "bob", [], None, "another label's head"),
+        ("alice", "notice", "working", "working", [], None, "its own head"),
         ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "partial", "another label's head"),
         ("alice", "hand", "raised", "raised", ["UALICE1", "UBOB1"], "extra", "another label's head"),
         ("alice", "hand", "working", "working", ["UALICE1", "UBOB1"], "closed", "waiting for a person"),
@@ -702,7 +704,7 @@ def test_fake_admits_a_hand_its_pointer_and_replies_as_update_work_writes_them()
     guard.messages[other]["metadata"]["event_payload"]["status"] = "merged"
     assert send(guard, "chat.postMessage", pointer("alice", raised, asked, other))["ok"]
     assert send(guard, "chat.postMessage", change("bob", other))["ok"]
-    assert send(guard, "chat.postMessage", reply("bob", "note", raised, thread_ts=raised))["ok"]
+    assert send(guard, "chat.postMessage", reply("bob", "notice", raised, thread_ts=raised))["ok"]
     assert guard.violations == []
 
 
@@ -1147,8 +1149,8 @@ def test_fake_holds_a_post_to_a_shape_its_tool_builds_for_its_kind(
     kind: str | None, first: list[dict[str, Any]], rest: list[dict[str, Any]], admitted: bool
 ) -> None:
     guard = FakeSlack(token=TOKEN, channel=CHANNEL, owners=OWNER_IDS)
-    raised, working = head(guard, "alice", "needs_person"), head(guard, "alice")
-    at = raised if kind == "hand" else working
+    raised, working, theirs = head(guard, "alice", "needs_person"), head(guard, "alice"), head(guard, "bob")
+    at = {"hand": raised, "notice": theirs}.get(kind or "", working)
     sections = [section(*byline("alice", kind), *first), *rest]
     content = named(POST) if kind is None else reply("alice", kind, at, thread_ts=at)
     content |= {"blocks": [{"type": "rich_text", "elements": sections}], "text": said(sections)}
