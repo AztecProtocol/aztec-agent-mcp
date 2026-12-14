@@ -23,9 +23,10 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
 
         A reply also returns `people_since`: people's replies in its thread after your previous post or update there
         (any kind but a pointer), or after its parent, the one `after_ts` names, as read_messages shows them; `count`
-        of them, the newest five in `replies`. Read them before you go on; when `count` is above the replies shown,
-        read the whole thread, since a read that starts at a timestamp misses a reply edited later. `checked: false`
-        means they could not be read, never that nobody wrote: read the thread yourself."""
+        of them, by when each was posted, so an older reply edited since is not among them, and the newest five in
+        `replies`. Read them before you go on; when `count` is above the replies shown, read the whole thread, since
+        a read that starts at a timestamp misses a reply edited later. `checked: false` means they could not be read,
+        never that nobody wrote: read the thread yourself."""
         label = caller(context)
         blocks, fallback = render(said(label, text))
         thread = {} if thread_ts is None else {"thread_ts": thread_ts}
