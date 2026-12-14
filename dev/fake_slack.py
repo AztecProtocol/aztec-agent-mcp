@@ -177,10 +177,10 @@ ICONS = (
 def held_icons(icon_map: str | bytes | None) -> dict[str, str]:
     """The host's icon map, from the text of the regular file at its path (None when there is none): a JSON object of
     at most 4096 bytes from labels to distinct entries of ICONS, or else nothing assigned."""
-    raw = icon_map.encode() if isinstance(icon_map, str) else icon_map or b""
     try:
+        raw = icon_map.encode() if isinstance(icon_map, str) else icon_map or b""
         table = json.loads(raw) if 0 < len(raw) <= 4096 else None
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError):  # text with a lone surrogate, like bytes that are not UTF-8, is no map
         return {}
     if not isinstance(table, dict) or not all(LABEL.fullmatch(label) for label in table):
         return {}

@@ -30,6 +30,7 @@ from dev.fake_slack import (
     ConfinementViolation,
     FakeSlack,
     guard_sockets,
+    held_icons,
     icon_for,
 )
 from tests.conftest import CHANNEL, THREAD, TOKEN, Server, serving
@@ -694,6 +695,11 @@ async def test_an_icon_map_the_server_cannot_trust_assigns_nothing_and_fails_no_
         path.chmod(0)
     await server.call("alice", "send_message", text="hi")
     assert sent_icons(fake) == [":crab:"]
+
+
+def test_the_fake_reads_text_it_cannot_encode_as_no_icon_map() -> None:
+    assert held_icons('{"alice": ":owl:"}') == {"alice": ":owl:"}
+    assert held_icons('{"alice": ":owl:"}\ud800') == {}
 
 
 def test_fake_refuses_a_named_post_from_a_token_without_the_scope() -> None:
