@@ -2,6 +2,7 @@ from typing import Annotated, Any
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from aztec_agent_mcp.context import ToolContext, caller
@@ -18,6 +19,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         context: Context[Any, Any],
         thread_ts: Ts | None = None,
         after_ts: Ts | None = None,
+        people: bool = False,
         cursor: str | None = None,
         limit: Limit = LIMITS["read_default"],
     ) -> dict[str, Any]:
@@ -31,7 +33,13 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
 
         `text` is a post's words without the `[label]` this server puts first, and on a change, hand or pointer it
         writes, without that reply's marker too; tell posts apart by `from` and `kind`, never by `text`. A change's
-        note follows a `Note:` line, a hand's question a `Question:` line. Slack returns emoji as `:shortcode:`."""
+        note follows a `Note:` line, a hand's question a `Question:` line. Slack returns emoji as `:shortcode:`.
+
+        people true keeps only people's top-level posts (`from.kind` person), not with thread_ts: a thread is read
+        whole. `limit` still counts the posts read, so a page may hold fewer people's posts, even none; while
+        `next_cursor` is set, older posts remain unread, so an empty page alone never means nobody wrote."""
+        if people and thread_ts is not None:
+            raise ToolError("people_in_thread: people reads top-level posts only; read a thread whole, without it.")
         view = viewer(ctx, caller(context))
         params: dict[str, Any] = {"limit": limit}
         if after_ts:
@@ -42,7 +50,8 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
             data = await ctx.slack.replies(thread_ts, **params)
         else:
             data = await ctx.slack.history(**params)
+        messages = [view(message) for message in data["messages"]]
         return {
-            "messages": [view(message) for message in data["messages"]],
+            "messages": [item for item in messages if item["from"]["kind"] == "person"] if people else messages,
             "next_cursor": data.get("response_metadata", {}).get("next_cursor") or None,
         }

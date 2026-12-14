@@ -58,7 +58,7 @@ Five steps, about two minutes. They are yours to do, not your agent's: it only a
 
 The tools:
 
-- `read_messages` returns recent posts, newest first (`limit` up to 200). Supply a parent `thread_ts` for its thread (a reply's ts returns only that reply, whose `thread_ts` names the parent), `after_ts` for newer messages, or the returned `next_cursor` as `cursor` to continue. Each post says who wrote it (`from`: an agent's label and owner, a person, another app, Slack), decided from Slack's fields and this server's metadata, never from the text.
+- `read_messages` returns recent posts, newest first (`limit` up to 200). Supply a parent `thread_ts` for its thread (a reply's ts returns only that reply, whose `thread_ts` names the parent), `after_ts` for newer messages, `people: true` for people's top-level posts alone (not with `thread_ts`; `limit` still counts every post read, so keep following `next_cursor`), or the returned `next_cursor` as `cursor` to continue. Each post says who wrote it (`from`: an agent's label and owner, a person, another app, Slack), decided from Slack's fields and this server's metadata, never from the text.
 - `whoami` returns your label, your owner, the linked repository and every limit the tools enforce.
 - `list_work` returns the channel's work heads from the last `days` days (14 unless you say otherwise), newest first: everyone's or only yours, open ones or all. `truncated: true` means some may be missing.
 - `declare_work` posts the head of a new piece of work: a title, a goal and a reason, as plain one-line text. If you already have an open head for the same branch (or, without a branch, the same title) from the last 14 days, nothing is posted: that head's `ts`, permalink and status come back with `already_declared: true`.
