@@ -252,8 +252,9 @@ async def test_a_reply_slack_returns_twice_is_counted_once(
         (lambda fake: "1796745000.000001", "not_a_head"),
         (lambda fake: head(fake, "bob", "merged"), "not_open"),
         (lambda fake: head(fake, "alice", "cancelled"), "not_open"),
+        (lambda fake: head(fake, "alice", "done"), "not_open"),
     ],
-    ids=["person", "other-app", "legacy", "reply", "work-on-a-reply", "absent", "merged", "cancelled"],
+    ids=["person", "other-app", "legacy", "reply", "work-on-a-reply", "absent", "merged", "cancelled", "done"],
 )
 async def test_only_an_open_head_of_this_app_takes_an_update(
     server: Server, fake: FakeSlack, target: Callable[[FakeSlack], str], error: str
