@@ -36,9 +36,10 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         note follows a `Note:` line, a hand's question a `Question:` line. Slack returns emoji as `:shortcode:`.
 
         people true keeps only people's posts (`from.kind` person) as the channel lists them: top-level posts, and
-        thread replies also sent to the channel, each with its `thread_ts`. Not with thread_ts: a thread is read
-        whole. `limit` still counts the posts read, so a page may hold fewer people's posts, even none; while
-        `next_cursor` is set, older posts remain unread, so an empty page alone never means nobody wrote."""
+        thread replies also sent to the channel, which carry their parent's `thread_ts`; that parent's ts as
+        thread_ts reads the thread whole, never with people. `limit` still counts the posts read, so a page may
+        hold fewer people's posts, even none; while `next_cursor` is set, older posts remain unread, so an empty
+        page alone never means nobody wrote."""
         if people and thread_ts is not None:
             raise ToolError("people_in_thread: people filters the channel's posts, not a thread; read a thread whole.")
         view = viewer(ctx, caller(context))
