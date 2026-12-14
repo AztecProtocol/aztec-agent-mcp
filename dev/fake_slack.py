@@ -95,17 +95,20 @@ EVENTS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 }
 # The longest each text field of work may be.
 WORDS = {"title": 60, "goal": 140, "reason": 200, "part_of": 80, "branch": 200}
-STATUS = frozenset({"working", "pr_open", "needs_person", "merged", "cancelled"})
+STATUS = frozenset({"working", "pr_open", "needs_person", "merged", "done", "cancelled"})
 # How a head shows each status: kept apart from the composer's table, so each checks the other.
 SHOWN = {
     "working": ("arrow_forward", "Working"),
     "pr_open": ("twisted_rightwards_arrows", "PR open"),
     "needs_person": ("raised_hand", "Needs a person"),
     "merged": ("white_check_mark", "Merged"),
+    "done": ("checkered_flag", "Done"),
     "cancelled": ("x", "Cancelled"),
 }
 KINDS = frozenset({"note", "notice", "answer", "change", "hand", "pointer"})
-EMOJI = frozenset({"arrow_forward", "twisted_rightwards_arrows", "raised_hand", "white_check_mark", "x"})
+EMOJI = frozenset(
+    {"arrow_forward", "twisted_rightwards_arrows", "raised_hand", "white_check_mark", "checkered_flag", "x"}
+)
 # The only thing before a post's label: the emoji marker of a reply the server writes for a caller, by its kind, and
 # nowhere else in any post.
 MARKERS = {"change": "repeat", "hand": "hand", "pointer": "point_right"}
@@ -313,7 +316,9 @@ def _payload_ok(event: str, payload: Any) -> bool:
             return False
     if event == "xcomms_work":
         pr = payload.get("pr", 1)
-        return payload["status"] in STATUS and type(pr) is int and 0 < pr < 2**53
+        # Done ends work without a pull request; work with one ends merged or cancelled.
+        done_with_pr = payload["status"] == "done" and "pr" in payload
+        return payload["status"] in STATUS and type(pr) is int and 0 < pr < 2**53 and not done_with_pr
     if event == "xcomms_update":
         kind, work, about = payload["kind"], payload["work_ts"], payload.get("about_ts")
         stamps = all(isinstance(ts, str) and STAMP.fullmatch(ts) for ts in (work, work if about is None else about))

@@ -19,6 +19,7 @@ STATUS: dict[str, tuple[EmojiName, str]] = {
     "pr_open": ("twisted_rightwards_arrows", "PR open"),
     "needs_person": ("raised_hand", "Needs a person"),
     "merged": ("white_check_mark", "Merged"),
+    "done": ("checkered_flag", "Done"),
     "cancelled": ("x", "Cancelled"),
 }
 NOT_A_HEAD = "not_a_head: ts is not a work head of this app in this channel."

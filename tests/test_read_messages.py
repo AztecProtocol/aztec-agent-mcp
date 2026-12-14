@@ -145,7 +145,7 @@ async def test_each_post_is_named_after_its_own_label_and_reads_as_this_apps(ser
             {"kind": "legacy", "bot_id": BOT_ID},
         ),
         (
-            {"user": BOT_USER, "bot_id": BOT_ID, "metadata": work("bob", status="done")},
+            {"user": BOT_USER, "bot_id": BOT_ID, "metadata": work("bob", status="finished")},
             {"kind": "legacy", "bot_id": BOT_ID},
         ),
         ({"user": BOT_USER, "bot_id": BOT_ID, "metadata": work("Bob")}, {"kind": "legacy", "bot_id": BOT_ID}),

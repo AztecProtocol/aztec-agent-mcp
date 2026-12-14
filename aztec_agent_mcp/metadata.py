@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 from aztec_agent_mcp.fields import Branch, Goal, Label, Number, PartOf, Reason, Title, Ts
 
-Status = Literal["working", "pr_open", "needs_person", "merged", "cancelled"]
+Status = Literal["working", "pr_open", "needs_person", "merged", "done", "cancelled"]
 OPEN: frozenset[str] = frozenset({"working", "pr_open", "needs_person"})
 # The kinds a caller may choose; `change`, `hand` and `pointer` are written only by the server.
 CallerKind = Literal["note", "notice", "answer"]
