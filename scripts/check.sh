@@ -8,3 +8,4 @@ uv run --no-sync ruff format --check .
 uv run --no-sync mypy
 uv run --no-sync pytest
 uv run --no-sync python -m dev.smoke
+uv run --no-sync python -m dev.load
