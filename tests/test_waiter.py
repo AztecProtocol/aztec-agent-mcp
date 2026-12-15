@@ -553,7 +553,16 @@ SILENT: dict[str, Reply] = {
     "cuts its answer short": answer([])[:-3],
     "only says it is stopping": response(503, retry_after="0"),
     "a gateway in front of it fails": response(504),
+    "a proxy that times every request out": response(408),
 }
+
+
+async def test_a_server_holding_its_caps_past_the_outage_limit_is_up(machine: Machine) -> None:
+    ts = "1796746001.000001"
+    async with scripted(*[response(429, retry_after="0")] * 12, answer([ts])) as (url, got):
+        run = await machine.spawn(url, [TICKET], OUTAGE_SECONDS=0.3)
+        assert await run.done() == (0, [f"news {ts}", "exit 0 news"])
+    assert got[-1][0] - got[0][0] > 0.3
 
 
 async def test_no_useful_answer_for_its_outage_limit_ends_it_with_a_queue(machine: Machine) -> None:

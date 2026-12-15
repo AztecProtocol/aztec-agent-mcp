@@ -240,6 +240,7 @@ class Log:
         if path is None:
             return
         try:
+            # O_NONBLOCK: a FIFO with no reader would block this open before fstat can refuse it.
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         except OSError:
             raise Failure("log") from None
