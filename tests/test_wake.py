@@ -227,10 +227,13 @@ async def test_reads_are_paced_by_kind_across_cycles_and_idle_gaps(fake: FakeSla
         hub.waits.clear()
         await hub.cycle()
         virtual.now += 1
+        rearmed = len(virtual.calls)
         hub.admit(tuple(ticket(fake, ts) for ts in heads))
         for ts in heads:
             ours(fake, update("alice", "note", ts), thread_ts=ts)
         await cycles(hub, 3)
+        after = {method for _, method, _ in virtual.calls[rearmed:]}
+        assert after == {"conversations.history", "conversations.replies"}
     for method, gap, most in (("conversations.history", 5, 12), ("conversations.replies", 2.5, 24)):
         times = virtual.at(method)
         assert min(b - a for a, b in itertools.pairwise(times)) >= gap
@@ -868,3 +871,53 @@ async def test_a_sweep_ends_when_the_poller_goes_idle(fake: FakeSlack, config: C
         hub.admit((ticket(fake, deep),))
         await hub.cycle()
     assert ["cursor" in page for page in virtual.params("conversations.history")] == [False, False]
+
+
+async def test_a_page_with_a_malformed_row_changes_nothing(
+    fake: FakeSlack, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mine = head(fake, "alice")
+    chatter(fake, 1)
+    history = fake._handlers["conversations.history"]
+
+    def malformed(params: dict[str, Any]) -> dict[str, Any]:
+        data = history(params)
+        return {
+            **data,
+            "messages": [{k: v for k, v in m.items() if m["ts"] != mine or k != "ts"} for m in data["messages"]],
+        }
+
+    monkeypatch.setitem(fake._handlers, "conversations.history", malformed)
+    async with polling(fake, config) as (hub, _):
+        wait = hub.admit((ticket(fake, mine),))
+        await hub.cycle()
+        assert answer(wait) is None and hub.board.sweep is None and not hub.board.entries[mine].seen
+
+
+async def test_an_unreadable_thread_holds_back_neither_the_sweep_nor_other_threads(
+    fake: FakeSlack, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deep = head(fake, "alice")
+    chatter(fake, 450)
+    near = head(fake, "alice")
+    handle = fake.handle
+
+    def unreadable(request: httpx.Request) -> httpx.Response:
+        response = handle(request)
+        if request.url.path.endswith("conversations.replies") and request.url.params["ts"] == near:
+            return httpx.Response(200, content=b"not json")
+        return response
+
+    monkeypatch.setattr(fake, "handle", unreadable)
+    async with polling(fake, config) as (hub, _):
+        stuck = hub.admit((ticket(fake, near),))
+        ours(fake, update("alice", "note", near), thread_ts=near)
+        heard = hub.admit((ticket(fake, deep),))
+        person(fake, deep)
+        polling_task = asyncio.ensure_future(hub._poll())
+        try:
+            await asyncio.wait_for(asyncio.shield(heard.future), 5)
+        finally:
+            polling_task.cancel()
+            await asyncio.gather(polling_task, return_exceptions=True)
+        assert answer(heard) == ([deep], []) and answer(stuck) is None

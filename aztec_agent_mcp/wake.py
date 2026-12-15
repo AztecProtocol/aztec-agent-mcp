@@ -150,13 +150,17 @@ class Board:
         sweep = self.sweep
         if sweep is None:
             return
-        listed = data.get("messages")
-        if not isinstance(listed, list):
+        messages, meta = data.get("messages"), data.get("response_metadata") or {}
+        # A row that cannot be placed could be a watched head: such a page proves nothing, and ends the sweep.
+        if not (
+            isinstance(messages, list)
+            and isinstance(meta, dict)
+            and all(isinstance(m, dict) and stamp(m.get("ts")) is not None for m in messages)
+        ):
             self.sweep = None
             return
         first = sweep.pages == 0
         sweep.pages += 1
-        messages = [m for m in listed if isinstance(m, dict) and stamp(m.get("ts")) is not None]
         shown = {m["ts"]: m for m in messages if m["ts"] in sweep.heads and m["ts"] in self.entries}
         for ts, message in shown.items():
             entry = self.entries[ts]
@@ -174,7 +178,7 @@ class Board:
             low, high = min(stamps), Decimal("Infinity") if first else max(stamps)
             self._gone(head for head in sweep.heads if head not in shown and low <= Decimal(head) <= high)
             sweep.floor = low if sweep.floor is None else min(sweep.floor, low)
-        cursor = (data.get("response_metadata") or {}).get("next_cursor") or None
+        cursor = meta.get("next_cursor") or None
         exhausted = cursor is None and not data.get("has_more")
         capped = sweep.pages >= self._n["history_pages"]
         reached = sweep.floor is not None and sweep.floor <= min(Decimal(head) for head in sweep.heads)
@@ -508,7 +512,6 @@ class Hub:
                 await self.cycle()
             except Exception as error:  # a bug in one cycle must not end the waits' only reader
                 print(f"wake: a poller cycle failed ({type(error).__name__})", file=sys.stderr, flush=True)
-                self.board.end_sweep()
                 await self._sleep(self._n["history_gap_seconds"])
         # An idle gap leaves a sweep's cursor stale: the next wait starts at page 1.
         self.board.end_sweep()
@@ -523,9 +526,11 @@ class Hub:
             return
         try:
             data = await self._slack.history(**request)
-        except SlackError:
+        except Exception as error:  # an answer that is not JSON too: the next cycle starts at page 1
             self.board.end_sweep()
-            return
+            if isinstance(error, SlackError):
+                return
+            raise
         self.board.page(data)
         self._deliver()
         for _ in range(self._n["replies_per_cycle"]):
@@ -537,9 +542,11 @@ class Hub:
             self._last["replies"] = self._clock()
             try:
                 scan = await self._slack.scan("conversations.replies", 1, ts=read.head, oldest=str(read.after))
-            except SlackError:
+            except Exception as error:  # the turn passes either way, so one bad thread holds back no other
                 self.board.read_failed(read, self._clock())
-                return
+                if isinstance(error, SlackError):
+                    return
+                raise
             self.board.thread(read, scan.messages, scan.complete, self._clock())
             self._deliver()
 
