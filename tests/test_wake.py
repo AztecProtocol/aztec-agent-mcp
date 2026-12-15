@@ -17,6 +17,7 @@ import pytest
 import uvicorn
 from starlette.types import Message
 
+from aztec_agent_mcp import keys
 from aztec_agent_mcp.app import Server as Uvicorn
 from aztec_agent_mcp.app import create_app
 from aztec_agent_mcp.config import Config
@@ -227,6 +228,8 @@ async def test_reads_are_paced_by_kind_across_cycles_and_idle_gaps(fake: FakeSla
         await hub.cycle()
         virtual.now += 1
         hub.admit(tuple(ticket(fake, ts) for ts in heads))
+        for ts in heads:
+            ours(fake, update("alice", "note", ts), thread_ts=ts)
         await cycles(hub, 3)
     for method, gap, most in (("conversations.history", 5, 12), ("conversations.replies", 2.5, 24)):
         times = virtual.at(method)
@@ -716,3 +719,120 @@ async def test_a_stop_answers_open_waits_at_once_and_lets_mcp_calls_finish(
             gate.set()
             assert (await reading).status_code == 200
         await asyncio.wait_for(running, 5)
+
+
+async def test_an_empty_backfill_never_joins_a_newer_interval_it_did_not_reach(
+    fake: FakeSlack, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mine = head(fake, "alice")
+    async with polling(fake, config) as (hub, _):
+        missed = person(fake, mine)
+        newer = hub.admit((ticket(fake, mine),))
+        ours(fake, update("alice", "answer", mine), thread_ts=mine)
+        await hub.cycle()
+        assert answer(newer) is None
+        replies = fake._handlers["conversations.replies"]
+
+        def lagging(params: dict[str, Any]) -> dict[str, Any]:
+            return {**replies(params), "messages": [], "has_more": False}
+
+        monkeypatch.setitem(fake._handlers, "conversations.replies", lagging)
+        older = hub.admit((ticket(fake, mine, cursor=mine),))
+        await hub.cycle()
+        assert answer(older) is None
+        monkeypatch.setitem(fake._handlers, "conversations.replies", replies)
+        await cycles(hub, 14)
+        assert answer(older) == ([mine], []) and missed in fake.messages
+
+
+async def test_news_kept_past_the_idle_limit_is_dropped_before_a_new_wait_sees_it(
+    fake: FakeSlack, config: Config
+) -> None:
+    mine = head(fake, "alice")
+    async with polling(fake, config) as (hub, virtual):
+        first = hub.admit((ticket(fake, mine),))
+        said = person(fake, mine)
+        await hub.cycle()
+        assert answer(first) == ([mine], [])
+        delete(fake, said)
+        virtual.now += WAKE["cache_idle_seconds"]
+        later = hub.admit((ticket(fake, mine, cursor=mine),))
+        assert answer(later) is None
+
+
+async def test_a_page_slack_answered_unreadably_resolves_nothing_and_restarts_the_sweep(
+    fake: FakeSlack, config: Config, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    deep = head(fake, "alice")
+    chatter(fake, 450)
+    handle = fake.handle
+    faults = iter([None, b"not json", b'{"ok": true, "has_more": false}'])
+
+    def unreadable(request: httpx.Request) -> httpx.Response:
+        fault = next(faults, None) if request.url.path.endswith("conversations.history") else None
+        response = handle(request)
+        return response if fault is None else httpx.Response(200, content=fault)
+
+    monkeypatch.setattr(fake, "handle", unreadable)
+    async with polling(fake, config) as (hub, virtual):
+        wait = hub.admit((ticket(fake, deep),))
+        person(fake, deep)
+        await asyncio.wait_for(hub._poll(), 5)
+        assert answer(wait) == ([deep], [])
+    # A page that is not JSON, then one with no messages: each ends its sweep and resolves nothing.
+    assert ["cursor" in page for page in virtual.params("conversations.history")] == [
+        False,
+        True,
+        False,
+        False,
+        True,
+        True,
+    ]
+    assert capsys.readouterr().err.count("wake: a poller cycle failed (JSONDecodeError)") == 1
+
+
+async def test_a_head_that_joins_a_sweep_late_is_judged_only_by_the_next(fake: FakeSlack, config: Config) -> None:
+    deep = head(fake, "alice")
+    chatter(fake, 150)
+    late = head(fake, "alice")
+    chatter(fake, 300)
+    async with polling(fake, config) as (hub, _):
+        hub.admit((ticket(fake, deep),))
+        await hub.cycle()
+        joined = hub.admit((ticket(fake, late),))
+        fake.messages[late]["metadata"] = work("alice", "merged")
+        await cycles(hub, 2)
+        assert answer(joined) is None and hub.board.sweep is None
+        await cycles(hub, 2)
+        assert answer(joined) == ([], [late])
+
+
+async def test_a_wait_stops_checking_tickets_at_the_first_refused(
+    woken: Server, fake: FakeSlack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    head(fake, "alice")
+    good = list((await watch(woken)).values())
+    read: list[str] = []
+    digest = keys.digest
+
+    def counted(directory: Path, label: str) -> str | None:
+        read.append(label)
+        return digest(directory, label)
+
+    monkeypatch.setattr(keys, "digest", counted)
+    forged = good[0].rpartition(":")[0] + ":" + "A" * 22
+    response = await wake(woken, [forged, *good])
+    assert (response.status_code, read) == (403, ["alice"])
+
+
+async def test_a_close_wins_over_a_body_that_ends_with_it(woken: Server) -> None:
+    hub = hub_of(woken)
+    exchange = Exchange(b"not json")
+
+    async def closing() -> Message:
+        hub._closing = True
+        hub._closed.set()
+        return await exchange.receive()
+
+    await hub.serve(scope(content_length="8"), closing, exchange.send)
+    assert exchange.status == 503

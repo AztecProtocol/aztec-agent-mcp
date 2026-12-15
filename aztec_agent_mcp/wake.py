@@ -147,10 +147,14 @@ class Board:
         sweep = self.sweep
         if sweep is None:
             return
+        listed = data.get("messages")
+        if not isinstance(listed, list):
+            self.sweep = None
+            return
         first = sweep.pages == 0
         sweep.pages += 1
-        messages = [m for m in data.get("messages", []) if isinstance(m, dict) and stamp(m.get("ts")) is not None]
-        shown = {m["ts"]: m for m in messages if m["ts"] in self.entries}
+        messages = [m for m in listed if isinstance(m, dict) and stamp(m.get("ts")) is not None]
+        shown = {m["ts"]: m for m in messages if m["ts"] in sweep.heads and m["ts"] in self.entries}
         for ts, message in shown.items():
             entry = self.entries[ts]
             head = as_head(message, self._identity)
@@ -253,7 +257,8 @@ class Board:
                 entry.news = ts if entry.news is None else max(entry.news, ts)
         top = read.after if newest is None else newest
         if read.replace:
-            reached = complete or (entry.start is not None and top >= entry.start)
+            # A read that stops short of the old interval says nothing of the gap, complete or not: Slack may lag.
+            reached = entry.start is not None and entry.end is not None and top >= entry.start
             entry.end = max(top, entry.end) if reached and entry.end is not None else top
             entry.start = read.after
         else:
@@ -339,10 +344,10 @@ class Hub:
         if isinstance(body, int):
             return await self._ended(body)(scope, receive, send)
         raw = self._parse(body)
-        tickets = tuple(ticket for ticket in map(self.tickets.verify, raw or []) if ticket is not None)
+        tickets = self._verified(raw or [])
         if raw is None:
             response = respond(400, {"error": "body"})
-        elif len(tickets) < len(raw):
+        elif tickets is None:
             response = respond(403, {"refused": True})
         elif len({t.label for t in tickets}) != 1 or len({t.head for t in tickets}) != len(tickets):
             response = respond(400, {"error": "tickets"})
@@ -356,11 +361,19 @@ class Hub:
                 return None
             if answer == STOPPING:
                 response = self._ended(503)
-            elif not all(self.tickets.verify(ticket) for ticket in raw):
+            elif self._verified(raw) is None:
                 response = respond(403, {"refused": True})
             else:
                 response = respond(200, {"news": answer[0], "gone": answer[1]})
         return await response(scope, receive, send)
+
+    def _verified(self, raw: list[str]) -> tuple[Ticket, ...] | None:
+        tickets = []
+        for each in raw:
+            if (ticket := self.tickets.verify(each)) is None:
+                return None
+            tickets.append(ticket)
+        return tuple(tickets)
 
     def _ended(self, status: int) -> JSONResponse:
         if status == 503:
@@ -403,7 +416,7 @@ class Hub:
             for pending in (task, closed):
                 if not pending.done():
                     pending.cancel()
-        return task.result() if task.done() and not task.cancelled() else None
+        return task.result() if task.done() and not task.cancelled() and not self._closed.is_set() else None
 
     async def _read(self, receive: Receive, length: int) -> bytes | int | None:
         """The body; else the status that ends the request, or None when the client left and needs no answer."""
@@ -460,6 +473,8 @@ class Hub:
     def admit(self, tickets: tuple[Ticket, ...]) -> Wait:
         """Register a wait, answered at once when what is known already settles it."""
         wait = Wait(tickets[0].label, tickets, asyncio.get_running_loop().create_future())
+        # Evict first: what no wait used for the idle limit must not answer this one.
+        self.board.evict(self.waits, self._clock())
         self.waits.add(wait)
         self.board.watch(wait, self._clock())
         self._deliver()
@@ -487,14 +502,15 @@ class Hub:
                 await self.cycle()
             except Exception as error:  # a bug in one cycle must not end the waits' only reader
                 print(f"wake: a poller cycle failed ({type(error).__name__})", file=sys.stderr, flush=True)
+                self.board.page_failed()
                 await self._sleep(self._n["history_gap_seconds"])
 
     async def cycle(self) -> None:
         """One history page, then at most `replies_per_cycle` thread reads, each paced from its own kind's last."""
         if not await self._pace("history"):
             return
-        self._last["history"] = self._clock()
         request = self.board.page_request(self.waits)
+        self._last["history"] = self._clock()
         if request is None:
             return
         try:

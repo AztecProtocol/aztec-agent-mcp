@@ -176,8 +176,9 @@ async def identify(token: str, client: httpx.AsyncClient) -> Identity:
 
 
 class Tally:
-    """Slack calls and rate-limit answers by method. Once a minute in which any were made, one line to stderr: per
-    method that minute's calls, its rate-limit answers and the most calls any 60 s ending in it held. Counts only."""
+    """Slack calls, counted as they start, and rate-limit answers, as they arrive, by method. Once a minute in which
+    either happened, one line to stderr: per method that minute's calls, its rate-limit answers and the most calls any
+    60 s ending in it started. Counts only."""
 
     def __init__(self, monotonic: Callable[[], float], wall: Callable[[], float]) -> None:
         self._monotonic = monotonic
@@ -188,20 +189,26 @@ class Tally:
         self._counts: dict[str, list[int]] = {}
         self._timer: asyncio.TimerHandle | None = None
 
-    def count(self, method: str, limited: bool) -> None:
-        now, minute = self._monotonic(), int(self._wall() // 60)
-        if minute != self._minute:
-            self._flush()
-            self._minute = minute
-            self._arm(minute)
+    def started(self, method: str) -> None:
+        now, counts = self._monotonic(), self._now(method)
         recent = self._recent[method]
         recent.append(now)
         while recent[0] <= now - 60:
             recent.popleft()
-        counts = self._counts.setdefault(method, [0, 0, 0])
         counts[0] += 1
-        counts[1] += limited
         counts[2] = max(counts[2], len(recent))
+
+    def limited(self, method: str) -> None:
+        self._now(method)[1] += 1
+
+    def _now(self, method: str) -> list[int]:
+        """The current minute's counts for `method`, writing the last minute's line first when it has ended."""
+        minute = int(self._wall() // 60)
+        if minute != self._minute:
+            self._flush()
+            self._minute = minute
+            self._arm(minute)
+        return self._counts.setdefault(method, [0, 0, 0])
 
     def _arm(self, minute: int) -> None:
         delay = max(0.0, (minute + 1) * 60 - self._wall())
@@ -255,14 +262,14 @@ class Slack:
         params = {**params, **PINNED.get(method, {}), "channel": self._channel}
         if method not in WRITES:
             params["include_all_metadata"] = "true"
+        self._tally.started(method)
         try:
             data, _ = await _send(self._client, self._token, method, params)
         except SlackError as error:
-            self._tally.count(method, error.retry_after is not None)
             if error.retry_after is not None:
+                self._tally.limited(method)
                 self.quiet_until = max(self.quiet_until, self._monotonic() + error.retry_after)
             raise
-        self._tally.count(method, False)
         # Slack accepts a post whose metadata it refuses, answers ok, and says so only in a warning; such a post
         # reads as legacy and can never be edited as work.
         warnings = [str(data.get("warning", "")), *data.get("response_metadata", {}).get("warnings", [])]

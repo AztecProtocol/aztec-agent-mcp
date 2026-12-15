@@ -47,7 +47,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         if ctx.minter is None:
             return {"heads": items, "truncated": not complete}
         newest = ctx.clock() - WAKE["head_days"] * DAY
-        # Only where the hub's sweep reaches, so a wait can always learn whether its head is gone.
+        # Only heads within the hub's sweep.
         cursors = {
             head.ts: str(head.message.get("latest_reply") or head.ts)
             for head in heads

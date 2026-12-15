@@ -274,6 +274,30 @@ async def test_slack_calls_are_counted_by_method_once_a_minute(
     assert capsys.readouterr().err == "slack-calls 2026-12-08T16:08Z conversations.history=1/0/1\n"
 
 
+async def test_a_call_counts_when_it_starts_not_when_slack_answers(
+    anyio_backend: str, fake: FakeSlack, config: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clocks = Clocks(wall=29_945_766 * 60.0)
+    released = asyncio.Event()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("limit") == "2":
+            await released.wait()
+        return fake.handle(request)
+
+    slack = clocked(httpx.MockTransport(handle), config, clocks)
+    slow = asyncio.ensure_future(slack.history(limit=2))
+    await asyncio.sleep(0)
+    clocks.advance(59)
+    await slack.history(limit=1)
+    clocks.advance(61)
+    released.set()
+    await slow
+    clocks.advance(60)
+    await slack.history(limit=1)
+    assert capsys.readouterr().err.splitlines()[0] == "slack-calls 2026-12-08T16:06Z conversations.history=2/0/2"
+
+
 @pytest.mark.parametrize(
     ("tool", "arguments", "message"),
     [

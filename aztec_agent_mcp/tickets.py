@@ -1,8 +1,8 @@
 """Watch tickets, the only thing that authorizes a wait: `w1:<label>:<head ts>:<cursor ts>:<expiry>:<mac>`.
 
 The MAC is HMAC-SHA256, truncated to 128 bits, under a key drawn when the process starts and never stored, over the
-channel, the five fields before it and the label's key digest on record. A restart, a key rotated or revoked, and
-the expiry each refuse a ticket; nothing else ever does.
+channel, the five fields before it and the label's key digest on record. A restart, the label's key rotated or
+revoked, and the expiry each refuse every ticket minted before them.
 """
 
 import base64
