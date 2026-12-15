@@ -311,6 +311,7 @@ def test_the_icon_map_is_mirrored_in_canonical_form_only_when_it_changes_and_rem
         json.dumps({"alpha": "crab"}),
         json.dumps({"alpha": ":Crab:"}),
         json.dumps({"alpha": 1}),
+        '{"alpha": ' + "[" * 2000 + "]" * 2000 + "}",
         json.dumps({"alpha": ":crab:", "bob": ":crab:"}),
     ],
 )
@@ -351,6 +352,19 @@ def test_whatever_else_holds_the_icon_map_s_path_is_replaced_unread(host: Host, 
     assert refresh_at_once(host, StubSSM(owners=[{"icons.map": ICON_MAP}])) == 0
     assert stat.S_ISREG(path.lstat().st_mode) and path.read_text() == ICON_FILE
     assert stat.S_ISREG(target.lstat().st_mode) and target.read_text() == ICON_FILE
+
+
+def test_a_regular_file_at_the_icon_map_s_path_is_read_only_at_the_canonical_size(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path, ssm = host.owners / "icons.map", StubSSM(owners=[{"icons.map": ICON_MAP}])
+    path.write_text(ICON_FILE.replace("owl", "cat"))
+    assert host.refresh(ssm) == 0 and path.read_text() == ICON_FILE
+    path.write_text(ICON_FILE * 4096)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", lambda self: pytest.fail(f"read {self.name} whole"))
+        assert host.refresh(ssm) == 0
+    assert path.read_text() == ICON_FILE and capsys.readouterr().err == ""
 
 
 def test_a_directory_at_the_icon_map_s_path_leaves_no_temporary_file(

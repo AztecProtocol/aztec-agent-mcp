@@ -27,12 +27,15 @@ def fetch(ssm: Any, path: str, decrypt: bool) -> dict[str, str]:
 
 
 def write(path: Path, text: str) -> None:
-    # Unlinked on leaving the block unless the replace moved it, so a failed write leaves no temporary file.
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".", delete_on_close=False) as f:
-        f.write(text)
-        f.flush()
-        os.fchmod(f.fileno(), 0o644)
-        os.replace(f.name, path)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".", delete=False) as f:
+        try:
+            f.write(text)
+            os.fchmod(f.fileno(), 0o644)
+            f.close()
+            os.replace(f.name, path)
+        except BaseException:
+            os.unlink(f.name)
+            raise
 
 
 def owner(text: str | bytes) -> dict[str, str] | None:
@@ -56,9 +59,10 @@ def icon_map(text: str) -> str | None:
         return None
     if not isinstance(table, dict) or len(table) > 64 or not all(LABEL.fullmatch(label) for label in table):
         return None
-    icons = {icon for icon in table.values() if isinstance(icon, str) and ICON.fullmatch(icon)}
-    canonical = json.dumps(table, sort_keys=True) + "\n"
-    return canonical if len(icons) == len(table) and len(canonical) <= MAP_MAX else None
+    if len({icon for icon in table.values() if isinstance(icon, str) and ICON.fullmatch(icon)}) != len(table):
+        return None
+    canonical = json.dumps(table, sort_keys=True) + "\n"  # from checked values only: nothing nested reaches it
+    return canonical if len(canonical) <= MAP_MAX else None
 
 
 def refresh(ssm: Any, prefix: str, keys_dir: Path, owners_dir: Path) -> int:
@@ -109,9 +113,9 @@ def refresh(ssm: Any, prefix: str, keys_dir: Path, owners_dir: Path) -> int:
             path.unlink(missing_ok=True)
         elif (canonical := icon_map(stored)) is None:
             print(f"sync_keys: skipped invalid {MAP}", file=sys.stderr)
-        else:  # only a regular file is read: a FIFO would block, and a symlink is not what the service reads
-            regular = os.path.lexists(path) and stat.S_ISREG(path.lstat().st_mode)
-            if not regular or path.read_bytes() != canonical.encode():
+        else:  # only a regular file of the same size is read: a FIFO blocks, a symlink is not what the service reads
+            found, data = path.lstat() if os.path.lexists(path) else None, canonical.encode()
+            if not (found and stat.S_ISREG(found.st_mode) and found.st_size == len(data) and path.read_bytes() == data):
                 write(path, canonical)
     except Exception as error:
         print(f"sync_keys: {MAP} not mirrored: {type(error).__name__}", file=sys.stderr)
