@@ -7,6 +7,7 @@ from aztec_agent_mcp.compose import render, said
 from aztec_agent_mcp.context import ToolContext, caller
 from aztec_agent_mcp.fields import MessageText, Ts
 from aztec_agent_mcp.metadata import Message
+from aztec_agent_mcp.rules import writes
 from aztec_agent_mcp.since import people_since
 
 
@@ -15,6 +16,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         return
 
     @mcp.tool()
+    @writes
     async def send_message(
         context: Context[Any, Any], text: MessageText, thread_ts: Ts | None = None
     ) -> dict[str, Any]:

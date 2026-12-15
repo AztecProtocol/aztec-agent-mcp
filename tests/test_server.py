@@ -351,10 +351,10 @@ async def test_only_the_tools_that_write_end_their_description_with_where_the_ru
         "Before your first write, read `AGENTS.md` at the root of your checkout of the repository `whoami` returns as "
         "`repo`, and load the skill it names for this channel; without them, tell your owner instead of writing."
     )
-    assert {tool["name"] for tool in tools} == TOOLS
     ending = {tool["name"] for tool in tools if tool["description"].endswith(f".\n\n{sentence}")}
     holding = {tool["name"] for tool in tools if sentence in tool["description"]}
-    assert ending == holding == {"declare_work", "update_work", "post_update"}
+    assert ending == holding == {"declare_work", "update_work", "post_update", "send_message"}
+    assert {tool["name"] for tool in tools} - holding == {"whoami", "read_messages", "list_work"}
 
 
 API = "https://slack.com/api/"
