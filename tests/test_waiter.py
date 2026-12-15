@@ -552,6 +552,7 @@ SILENT: dict[str, Reply] = {
     "dribbles": dribble,
     "cuts its answer short": answer([])[:-3],
     "only says it is stopping": response(503, retry_after="0"),
+    "a gateway in front of it fails": response(504),
 }
 
 
@@ -579,6 +580,7 @@ def untrusted(elsewhere: str) -> dict[str, tuple[Reply, str]]:
     ts = "1796746001.000001"
     redirect = f"HTTP/1.1 307 Temporary Redirect\r\nLocation: {elsewhere}\r\nContent-Length: 9\r\n\r\n".encode()
     chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n-1\r\n" + b"x" * 65536
+    signed = answer([ts]).replace(b"Content-Length: ", b"Content-Length: +")
     return {
         "a redirect": (response(302, location=elsewhere), "redirect"),
         "a hostile redirect": (response(301, reason=HOSTILE, location="https://evil.example/"), "redirect"),
@@ -594,6 +596,7 @@ def untrusted(elsewhere: str) -> dict[str, tuple[Reply, str]]:
         "chunked, with a negative size": (chunked, "answer"),
         "two lengths": (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}", "answer"),
         "no length": (b'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{"news": [], "gone": []}', "answer"),
+        "a signed length": (signed, "answer"),
         "another status": (response(418, HOSTILE.encode(), reason=HOSTILE), "status"),
     }
 

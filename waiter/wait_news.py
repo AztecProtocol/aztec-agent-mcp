@@ -54,7 +54,7 @@ REQUEST_GAP_SECONDS = 1.0
 REFUSED_SPREAD_SECONDS = 600.0
 RENEW_MARGIN_SECONDS = 60.0
 RENEW_SPREAD_SECONDS = 600.0
-# The server's ticket lifetime: a waiter never runs longer, whatever expiry a ticket claims.
+# The server's ticket lifetime: renewal comes no later than this after start, whatever expiry a ticket claims.
 TICKET_SECONDS = 14400
 OUTAGE_SECONDS = 600.0
 BACKOFF_MIN_SECONDS = 2.0
@@ -77,6 +77,7 @@ TICKET = re.compile(
     r"w1:([a-z0-9][a-z0-9_-]{0,47}):([0-9]{10,}\.[0-9]{6}):[0-9]{10,}\.[0-9]{6}:([0-9]{1,12}):[A-Za-z0-9_-]{22}"
 )
 SESSION = re.compile(r"[\x21-\x7e]{1,256}")
+DECIMAL = re.compile("[0-9]+")
 UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 uniform = random.SystemRandom().uniform
@@ -213,13 +214,13 @@ def answer(data: bytes, sent: set[str]) -> tuple[set[str], set[str]]:
 
 
 def read_answer(response: http.client.HTTPResponse) -> bytes:
-    """A 200's body, framed by exactly one Content-Length within the cap: http.client reads a chunked body without
-    bound (a negative chunk size reads to the end of the stream)."""
+    """A 200's body, framed by exactly one decimal Content-Length within the cap: http.client reads a chunked body
+    without bound (a negative chunk size reads to the end of the stream) and takes a length int() accepts, as +2."""
     lengths = response.headers.get_all("Content-Length") or []
     length = response.length
     if response.getheader("Transfer-Encoding") is not None or len(lengths) != 1 or length is None:
         raise Failure("answer")
-    if length > ANSWER_MAX_BYTES:
+    if not DECIMAL.fullmatch(lengths[0].strip(" \t")) or length > ANSWER_MAX_BYTES:
         raise Failure("answer")
     data = response.read(length)
     if len(data) != length:
