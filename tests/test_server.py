@@ -335,6 +335,28 @@ def test_policy_admits_only_the_channel_methods() -> None:
     }
 
 
+async def test_initialize_tells_every_agent_where_the_channels_rules_are(server: Server) -> None:
+    result = (await server.rpc(server.keys["alice"], "initialize", INIT)).json()["result"]
+    assert result["instructions"] == (
+        "The Slack channel these tools reach has rules, and they are not in this server. They are in the repository "
+        "`whoami` returns as `repo`. Before you write in the channel, call `whoami`, read `AGENTS.md` at the root of "
+        "your checkout of that repository, and load the skill it names for this channel. If you cannot find that "
+        "checkout or those files, tell your owner and write nothing in the channel until you have them."
+    )
+
+
+async def test_only_the_tools_that_write_end_their_description_with_where_the_rules_are(server: Server) -> None:
+    tools = (await server.rpc(server.keys["alice"], "tools/list", {})).json()["result"]["tools"]
+    sentence = (
+        "Before your first write, read `AGENTS.md` at the root of your checkout of the repository `whoami` returns as "
+        "`repo`, and load the skill it names for this channel; without them, tell your owner instead of writing."
+    )
+    ending = {tool["name"] for tool in tools if tool["description"].endswith(f".\n\n{sentence}")}
+    holding = {tool["name"] for tool in tools if sentence in tool["description"]}
+    assert ending == holding == {"declare_work", "update_work", "post_update", "send_message"}
+    assert {tool["name"] for tool in tools} - holding == {"whoami", "read_messages", "list_work"}
+
+
 API = "https://slack.com/api/"
 JSON = "application/json"
 OUTSIDE = "outside https://slack.com/api/"

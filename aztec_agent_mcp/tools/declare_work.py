@@ -10,10 +10,12 @@ from aztec_agent_mcp.fields import Branch, Goal, PartOf, Reason, Title
 from aztec_agent_mcp.heads import Head, render_head, scan_heads
 from aztec_agent_mcp.limits import LIMITS
 from aztec_agent_mcp.metadata import Work
+from aztec_agent_mcp.rules import writes
 
 
 def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
     @mcp.tool()
+    @writes
     async def declare_work(
         context: Context[Any, Any],
         title: Title,

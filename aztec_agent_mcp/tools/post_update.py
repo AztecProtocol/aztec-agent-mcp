@@ -12,6 +12,7 @@ from aztec_agent_mcp.fields import Number, Sha, Ts, UpdateText
 from aztec_agent_mcp.heads import load_head
 from aztec_agent_mcp.limits import LIMITS
 from aztec_agent_mcp.metadata import CallerKind, Update
+from aztec_agent_mcp.rules import writes
 from aztec_agent_mcp.since import people_since
 from aztec_agent_mcp.slack import SlackError
 
@@ -77,6 +78,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
                 assert_never(ref)
 
     @mcp.tool()
+    @writes
     async def post_update(
         context: Context[Any, Any],
         ts: Ts,
