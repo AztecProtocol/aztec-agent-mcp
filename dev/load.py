@@ -119,8 +119,9 @@ class Exchange:
         await asyncio.gather(self.answer, return_exceptions=True)
 
     def abandon(self) -> None:
-        if self.writer is not None and self.answer is not None:
+        if self.writer is not None:
             self.writer.close()
+        if self.answer is not None:
             self.answer.cancel()
 
 
@@ -275,6 +276,7 @@ async def run(fake: FakeSlack, run_dir: Path) -> str:
             await until(lambda: server.started, "the server to start")
             summary = await exercise(hub, server, port, fake, mint, opened)
             check(bool((await asyncio.wait({serving}, timeout=5))[0]), "the server did not stop within 5 s")
+            serving.result()
         finally:
             server.should_exit = True
             for each in opened:
