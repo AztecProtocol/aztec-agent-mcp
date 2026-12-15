@@ -118,7 +118,7 @@ def load_local(path: Path) -> dict[str, Any]:
     return cfg
 
 
-Built = tuple[str, dict[str, dict[str, bytes]], str]  # what build returns: C, each action's payload files, K
+Built = tuple[str, dict[str, dict[str, bytes]], str]
 
 
 def build(commit: str) -> Built:
@@ -195,9 +195,10 @@ def relctl(kit: str, action: str, env: str, *args: str) -> list[str]:
     return [check, " ".join([f"/usr/bin/python3 -IB {path}", action, "--env", env, *args])]
 
 
-def capped(script: str, cap: int) -> str:
-    """`script`, refused when its UTF-8 bytes, which are what Run Command receives, exceed `cap`."""
-    if (size := len(script.encode())) > cap:
+def capped(script: str, probe: bool) -> str:
+    """`script`, refused when its UTF-8 bytes, which are what Run Command receives, exceed the cap: MAX_SCRIPT, or
+    PROBE_MAX for size-probe --bytes, which asks past MAX_SCRIPT on purpose."""
+    if (size := len(script.encode())) > (cap := PROBE_MAX if probe else MAX_SCRIPT):
         raise Refused(f"the script is {size} bytes, over the {cap}-byte cap")
     return script
 
@@ -234,7 +235,7 @@ def head(cfg: dict[str, Any], env: str) -> list[str]:
 
 def deploy_lines(top: list[str], env: str, built: Built, bound: list[str], restart: bool) -> list[str]:
     c, parts, k = built
-    flags = [*bound, *["--restart"] * restart]
+    flags = [*bound, *["--restart"] * restart]  # the commit that runs, switched to again: restarted, commissioned
     return [*frame(top, parts["deploy"]), *relctl(k, "deploy", env, "--commit", c, "--payload", '"$d/p.tgz"', *flags)]
 
 
@@ -296,7 +297,7 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
             raise Refused(f"the recorded kit_commit carries kit {kit}, not the recorded kit {state['kit']}")
         return plain, facts + flip(kit_module(parts), env, release=False)
     commit, parts, kit = built = build(args.commit)
-    if args.action != "setup":  # --restart: the commit that runs, switched to again: restarted, commissioned
+    if args.action != "setup":
         deploy = deploy_lines(top, env, built, bound, args.restart)
     if args.action == "deploy":
         if kit != state["kit"]:
@@ -347,10 +348,10 @@ def connect(cfg: dict[str, Any]) -> Any:
     return session.client("ssm")
 
 
-def send(cfg: dict[str, Any], env: str, action: str, script: str, cap: int) -> int:
+def send(cfg: dict[str, Any], env: str, action: str, script: str, probing: bool) -> int:
     limit = "30" if action in ("status", "size-probe") else "900"
     # Hardening: main capped this script when it rendered it; these are the very bytes sent, checked before any call.
-    parameters = {"commands": [capped(script, cap)], "executionTimeout": [limit]}
+    parameters = {"commands": [capped(script, probing and action == "size-probe")], "executionTimeout": [limit]}
     ssm = connect(cfg)
     try:
         sent = ssm.send_command(InstanceIds=[cfg["instance"]], DocumentName="AWS-RunShellScript", Parameters=parameters)
@@ -548,9 +549,9 @@ def main(argv: list[str] | None = None) -> int:
             raise Refused("--restart applies to deploy only")
         if args.action == "build":
             commit, parts, kit = built = build(args.commit)
-            sizes = widest(built)
-            print(f"commit {commit} kit {kit}\nscript bytes, for a region of 32 characters at most: {sizes}")
-            print(f"cap {MAX_SCRIPT} bytes on one script: {'fits' if max(sizes.values()) <= MAX_SCRIPT else 'over'}")
+            sizes, over = widest(built), "the widest target is over"
+            print(f"commit {commit} kit {kit}\nscript bytes for the widest target, a region of 32 characters at most:")
+            print(f"{sizes}; cap {MAX_SCRIPT}: {over if max(sizes.values()) > MAX_SCRIPT else 'every target fits'}")
             listing = [f"  {sha(d)}  {len(d):>7}  {a}: {n}" for a, p in parts.items() for n, d in sorted(p.items())]
             print("\n".join(listing))
             return 0 if max(sizes.values()) <= MAX_SCRIPT else 1
@@ -562,15 +563,14 @@ def main(argv: list[str] | None = None) -> int:
         if writer := {"issue": issue, "own": own, "icon": icon}.get(args.action):
             return writer(cfg, args)
         body, notes = render(cfg, args)
-        cap = MAX_SCRIPT if args.bytes is None else PROBE_MAX  # size-probe --bytes asks past the cap on purpose
-        digest = sha((script := capped("\n".join(body) + "\n", cap)).encode())
+        digest = sha((script := capped("\n".join(body) + "\n", args.bytes is not None)).encode())
         if not args.apply:
             print(f"{script}---\n{notes}script sha256 {digest}")
             return 0
         if args.target != args.env or args.script_sha != digest:
             raise Refused("--apply needs --target equal to --env and --script-sha equal to this script's sha256")
         CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
-        return send(cfg, args.env, args.action, script, cap)
+        return send(cfg, args.env, args.action, script, args.bytes is not None)
     except Refused as refusal:
         print(f"deployctl: {refusal}", file=sys.stderr)
         return 2

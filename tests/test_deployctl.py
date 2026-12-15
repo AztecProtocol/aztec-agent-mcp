@@ -283,13 +283,13 @@ def test_build_sizes_each_script_as_the_widest_target_renders_it_and_fails_one_o
     for action, *flag in (("setup",), ("deploy", "--restart")):
         script = dry_run(capsys, action, "--env", "production", "--commit", host.commit, *flag)[0]
         assert len(script.encode()) == sizes[action]
-    for cap, verdict in ((max(sizes.values()), "fits"), (max(sizes.values()) - 1, "over")):
+    for cap, verdict in (
+        (max(sizes.values()), "every target fits"),
+        (max(sizes.values()) - 1, "the widest target is over"),
+    ):
         monkeypatch.setattr(deployctl, "MAX_SCRIPT", cap)
-        assert deployctl.main(["build", "--commit", host.commit]) == (verdict == "over")
-        said = (
-            f"script bytes, for a region of 32 characters at most: {sizes}\ncap {cap} bytes on one script: {verdict}\n"
-        )
-        assert said in capsys.readouterr().out
+        assert deployctl.main(["build", "--commit", host.commit]) == verdict.endswith("over")
+        assert f"a region of 32 characters at most:\n{sizes}; cap {cap}: {verdict}\n" in capsys.readouterr().out
 
 
 def test_one_cap_holds_every_script_as_sent_at_render_and_again_before_send(
@@ -301,16 +301,22 @@ def test_one_cap_holds_every_script_as_sent_at_render_and_again_before_send(
     assert dry_run(capsys, "status", "--env", "staging")[0] == script
     monkeypatch.setattr(deployctl, "MAX_SCRIPT", size - 1)
     assert deployctl.main(["status", "--env", "staging"]) == 2
-    assert capsys.readouterr().err == f"deployctl: the script is {size} bytes, over the {size - 1}-byte cap\n"
+    assert capsys.readouterr() == ("", f"deployctl: the script is {size} bytes, over the {size - 1}-byte cap\n")
     cfg = deployctl.load_local(deployctl.ROOT / "deploy" / "local.toml")
-    for sent, cap in ((script, size - 1), ("\u00e9" * 3, 5)):  # UTF-8 bytes, not characters
+    for action, sent, probe, cap in (
+        ("status", script, False, size - 1),
+        ("status", script, True, size - 1),  # the probe's allowance is size-probe's alone
+        ("status", "\u00e9" * (size - 1), False, size - 1),  # UTF-8 bytes, not characters
+        ("size-probe", "x" * (deployctl.PROBE_MAX + 1), True, deployctl.PROBE_MAX),
+    ):
         with pytest.raises(deployctl.Refused, match=f"is {len(sent.encode())} bytes, over the {cap}-byte cap"):
-            deployctl.send(cfg, "staging", "status", sent, cap)
+            deployctl.send(cfg, "staging", action, sent, probe)
     assert host.clients == [] and host.ssm.sent == []
     deployctl.CACHE.mkdir(parents=True)
     ok = {"result": "ok", "kit": None, "kit_commit": None, "commit": None}
     host.ssm.invocations = [{"Status": "Success", "StandardOutputContent": f"RESULT {json.dumps(ok)}\n"}]
-    assert deployctl.send(cfg, "staging", "status", script, size) == 0
+    monkeypatch.setattr(deployctl, "MAX_SCRIPT", size)
+    assert deployctl.send(cfg, "staging", "status", script, False) == 0
     assert host.ssm.sent[0]["Parameters"]["commands"] == [script]
 
 
@@ -517,7 +523,7 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
 
 
 def test_size_probe_without_bytes_sends_filler_as_long_as_the_larger_real_script(
-    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record_state(host, {"kit": deployctl.build(host.commit)[2], "kit_commit": host.commit, "commit": None})
     frames = [dry_run(capsys, action, "--env", "staging", "--commit", host.commit)[0] for action in ("setup", "deploy")]
@@ -525,6 +531,8 @@ def test_size_probe_without_bytes_sends_filler_as_long_as_the_larger_real_script
     filler = "A" * max(len(frame.encode()) for frame in frames)
     ending = [": <<'PAYLOAD'", filler, "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""]
     assert (probe, notes) == ("\n".join([*frames[0].splitlines()[:3], *ending]) + "\n", "")
+    monkeypatch.setattr(deployctl, "MAX_SCRIPT", len(probe.encode()) - 1)  # only --bytes goes past the cap
+    assert deployctl.main(["size-probe", "--env", "staging", "--commit", host.commit]) == 2
 
 
 def test_size_probe_bytes_sends_exactly_that_many_bytes_which_the_host_checks_arrived_whole(
