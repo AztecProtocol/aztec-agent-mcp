@@ -65,20 +65,18 @@ def icon_table(data: object) -> dict[str, str] | None:
 def assigned_icons(path: Path) -> dict[str, str]:
     """The map at `path`, read on every call; anything but a regular file of at most ICON_MAP_MAX bytes holding a
     valid map, a symlink, a FIFO or an unreadable file included, counts as no assignments and never raises."""
-    try:
+    try:  # a NUL in the path is a ValueError; a directory opens too, so fstat decides before any read
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    except OSError:
-        return {}
-    try:  # a directory opens too; checked by fstat before any read, and closed on every path
-        data = b""
-        if stat.S_ISREG(os.fstat(fd).st_mode):
-            while len(data) <= ICON_MAP_MAX and (chunk := os.read(fd, ICON_MAP_MAX + 1 - len(data))):
-                data += chunk
+        try:
+            data = b""
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                while len(data) <= ICON_MAP_MAX and (chunk := os.read(fd, ICON_MAP_MAX + 1 - len(data))):
+                    data += chunk
+        finally:
+            os.close(fd)
         table = icon_table(json.loads(data)) if 0 < len(data) <= ICON_MAP_MAX else None
     except (OSError, ValueError, RecursionError):
-        table = None
-    finally:
-        os.close(fd)
+        return {}
     return table or {}
 
 

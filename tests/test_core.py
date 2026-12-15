@@ -361,6 +361,10 @@ def test_a_label_keeps_one_icon_whatever_the_process_and_never_takes_another_lab
     assert icon("carol", {f"agent-{n}": entry for n, entry in enumerate(ICONS)}) == ":lion_face:"
 
 
+def test_an_icon_map_path_the_system_refuses_assigns_nothing(tmp_path: Path) -> None:
+    assert assigned_icons(tmp_path / "icons\0map") == {}
+
+
 def test_reading_the_icon_map_leaves_no_descriptor_open(tmp_path: Path) -> None:
     (tmp_path / "directory").mkdir()
     os.mkfifo(tmp_path / "fifo")
