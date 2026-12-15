@@ -350,7 +350,7 @@ def connect(cfg: dict[str, Any]) -> Any:
 
 def send(cfg: dict[str, Any], env: str, action: str, script: str, probing: bool) -> int:
     limit = "30" if action in ("status", "size-probe") else "900"
-    # Hardening: main capped this script when it rendered it; these are the very bytes sent, checked before any call.
+    # Checked again on the exact bytes sent, not only at render.
     parameters = {"commands": [capped(script, probing and action == "size-probe")], "executionTimeout": [limit]}
     ssm = connect(cfg)
     try:
