@@ -32,7 +32,7 @@ The package `aztec_agent_mcp/`, `requirements.txt` and everything in `deploy/` a
 ## The loop
 
 ```sh
-scripts/check.sh                       # the verdict: uv sync, ruff, format, mypy, pytest, smoke
+scripts/check.sh                       # the verdict: uv sync, ruff, format, mypy, pytest, smoke, load
 uv run python -m dev.serve             # manual run against the fake Slack
 scripts/lint-actions.sh                # after touching .github/ or scripts/
 scripts/scan-commits.sh main..HEAD     # before handing work over
@@ -42,7 +42,8 @@ scripts/audit.py                       # after changing uv.lock: every locked pa
 - Tests run the real `create_app` in process with the fake injected as its HTTP client; `dev/smoke.py` runs it over real HTTP with the official MCP client. Neither needs a secret or the network.
 - The fake follows Slack's documented response shapes, cited in its docstring; its module docstring also lists the behaviours the docs leave open. Keep both true when adding a handler, and add a handler only together with a `POLICY` entry, which is the design change above.
 - A tool is one module in `aztec_agent_mcp/tools/` exposing `register(mcp, ctx)`, and one test file; shared pieces (`heads.py`, `compose.py`, `links.py`, the fake, `tests/support.py`) change in their own commit, not inside a tool's.
-- The smoke and `dev.serve` own their port (bound once, port 0), their process group and their directory under `.run-state/`; they never kill by name and are safe beside other runs.
+- The smoke and `dev.serve` own their port (bound once, port 0), their process group and their directory under `.run-state/`; they never kill by name and are safe beside other runs. `dev/load.py` holds every wait `WAKE` allows open in one process with no children, owning its port and directory the same way.
+- `waiter/wait_news.py` runs on owners' machines, not the host: standard library only, Python 3.9 and later (ruff holds `waiter/` to py39), never a key or a config file. `tests/test_waiter.py` runs it as a process on the interpreter `WAITER_PYTHON` names; CI runs that file on 3.9.
 - On the host the service serves only the Unix socket its systemd socket unit passes it; a config `port` is for development, and the two together, or neither, refuse to start.
 - Typing is mypy `strict` everywhere, the host kit included; `tests/test_repo.py` refuses any per-module override.
 - `scripts/audit.py` fails on any known vulnerability in `uv.lock`, every group and platform. To accept one, add it to `audit-exceptions.toml` with its id, a reason and an expiry at most 90 days ahead; past the expiry it fails again.
