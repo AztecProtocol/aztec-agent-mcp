@@ -19,7 +19,7 @@ from aztec_agent_mcp.compose import escape
 from aztec_agent_mcp.config import CHANNELS, Config
 from aztec_agent_mcp.context import ToolContext
 from aztec_agent_mcp.keys import issue
-from aztec_agent_mcp.slack import ICON_MAP
+from aztec_agent_mcp.slack import ICON_MAP, Slack, SlackError
 from aztec_agent_mcp.tools import Tools, register_all
 from dev.fake_slack import (
     BOT_ID,
@@ -183,6 +183,94 @@ async def test_slack_failures_are_reported_once_without_retrying(
     arguments = {"text": "hi"} if tool == "send_message" else {}
     assert await server.error("alice", tool, **arguments) == message
     assert len(fake.calls) == 1
+
+
+class Clocks:
+    """A monotonic and a wall clock that move only when a test moves them."""
+
+    def __init__(self, wall: float) -> None:
+        self.mono, self.wall = 1000.0, wall
+
+    def advance(self, seconds: float) -> None:
+        self.mono += seconds
+        self.wall += seconds
+
+
+def clocked(transport: httpx.MockTransport, config: Config, clocks: Clocks) -> Slack:
+    return Slack(
+        TOKEN,
+        config.channel,
+        httpx.AsyncClient(transport=transport),
+        named=False,
+        icons=config.owners_dir / ICON_MAP,
+        monotonic=lambda: clocks.mono,
+        wall=lambda: clocks.wall,
+    )
+
+
+async def test_a_rate_limit_answer_quiets_slack_until_the_latest_delay_it_named(
+    anyio_backend: str, fake: FakeSlack, config: Config
+) -> None:
+    clocks = Clocks(wall=1_796_746_000.0)
+    slack = clocked(fake.transport, config, clocks)
+    assert slack.quiet_until == float("-inf")
+    faults: list[tuple[dict[str, Any], float | None, float]] = [
+        ({"status": 429, "retry_after": 7}, 7.0, 1007.0),
+        ({"error": "ratelimited"}, 60.0, 1061.0),
+        ({"status": 429, "retry_after": 3}, 3.0, 1061.0),
+        ({"status": 503}, None, 1061.0),
+        ({"error": "channel_not_found"}, None, 1061.0),
+        ({"exc": httpx.ConnectError("refused")}, None, 1061.0),
+    ]
+    for fault, delay, quiet in faults:
+        fake.calls.clear()
+        fake.fail_next("conversations.history", **fault)
+        with pytest.raises(SlackError) as raised:
+            await slack.history(limit=1)
+        assert (raised.value.retry_after, slack.quiet_until, len(fake.calls)) == (delay, quiet, 1)
+        clocks.advance(1)
+
+
+@pytest.mark.parametrize("header", [b"soon", b"-5", b"1.5", "\u00b2".encode(), b"9" * 5000, None])
+async def test_a_delay_that_is_not_whole_seconds_reads_as_sixty(
+    anyio_backend: str, config: Config, header: bytes | None
+) -> None:
+    limited = httpx.Response(429, headers={} if header is None else {b"Retry-After": header})
+    slack = clocked(httpx.MockTransport(lambda _: limited), config, Clocks(wall=1_796_746_000.0))
+    with pytest.raises(SlackError) as raised:
+        await slack.replies(THREAD)
+    assert (raised.value.retry_after, slack.quiet_until) == (60.0, 1060.0)
+
+
+async def test_slack_calls_are_counted_by_method_once_a_minute(
+    anyio_backend: str, fake: FakeSlack, config: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    minute = 29_945_766  # 2026-12-08T16:06Z
+    clocks = Clocks(wall=minute * 60 + 50.0)
+    slack = clocked(fake.transport, config, clocks)
+    await slack.history(limit=1)
+    fake.fail_next("conversations.history", status=429)
+    with pytest.raises(SlackError):
+        await slack.history(limit=1)
+    clocks.advance(5)
+    await slack.replies(THREAD, limit=1)
+    assert capsys.readouterr().err == ""
+    # The next minute's first call writes the last one; its rolling peak holds the history calls of the last 60 s.
+    clocks.advance(6)
+    await slack.history(limit=1)
+    await slack.history(limit=1)
+    assert capsys.readouterr().err == (
+        "slack-calls 2026-12-08T16:06Z conversations.history=2/1/2 conversations.replies=1/0/1\n"
+    )
+    # A minute is written once it ends with no call after it, and a minute without a call is not written at all.
+    clocks.advance(60 + 58.98)
+    await slack.history(limit=1)
+    assert capsys.readouterr().err == "slack-calls 2026-12-08T16:07Z conversations.history=2/0/4\n"
+    await asyncio.sleep(0.05)
+    assert capsys.readouterr().err == ""
+    clocks.advance(0.04)
+    await asyncio.sleep(0.05)
+    assert capsys.readouterr().err == "slack-calls 2026-12-08T16:08Z conversations.history=1/0/1\n"
 
 
 @pytest.mark.parametrize(
