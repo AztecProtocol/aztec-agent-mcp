@@ -1,5 +1,7 @@
 """deploy/verify.py against a fake MCP server on a Unix socket, with stub systemd, ss, /proc, SSM and Slack."""
 
+import asyncio
+import dataclasses
 import http.server
 import json
 import shutil
@@ -16,7 +18,12 @@ from urllib.request import Request
 
 import pytest
 
+from aztec_agent_mcp.config import Config
+from aztec_agent_mcp.wake import WAKE
 from deploy import verify
+from dev.fake_slack import FakeSlack
+from tests.conftest import serving
+from tests.test_wake import Exchange, scope, until
 
 KEY = "commission.fake-commission-secret-0001"
 TOKEN = "xoxb-fake-token-secret-0002"
@@ -39,6 +46,7 @@ class FakeMCP(socketserver.ThreadingUnixStreamServer):
     def __init__(self, path: Path, key: str, tools: set[str]) -> None:
         self.key, self.tools, self.warmup, self.wake = key, tools, 0, False
         self.troubles: list[int] = []  # what /mcp?wake answers first, one per request
+        self.words, self.store = dict(verify.WORDS), "no-store"  # how the wait words its 400 and 429
         self.seen: list[tuple[dict[str, str], dict[str, Any]]] = []
         self.waits: list[tuple[dict[str, str], dict[str, Any]]] = []
         super().__init__(str(path), Handler)
@@ -48,7 +56,7 @@ class FakeMCP(socketserver.ThreadingUnixStreamServer):
 class Handler(http.server.BaseHTTPRequestHandler):
     """503 while warming up, then 401 without the server's bearer; otherwise a stateless MCP server. With `wake` on,
     `/mcp?wake` refuses an empty ticket list from the public host with 400, as the app does, before any bearer;
-    `troubles` come first."""
+    `troubles` come first. Its 400 and 429 carry `words` and `Cache-Control: <store>`."""
 
     server: FakeMCP
 
@@ -60,10 +68,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/mcp?wake":
             self.server.waits.append((dict(self.headers), body))
             if self.server.troubles:
-                return self.reply(self.server.troubles.pop(0))
+                return self.answer(self.server.troubles.pop(0))
             plain = self.headers["Host"] == HOSTNAME and self.headers["Content-Type"] == "application/json"
             if self.server.wake:
-                return self.reply(400 if plain and "Origin" not in self.headers and body == {"tickets": []} else 418)
+                return self.answer(400 if plain and "Origin" not in self.headers and body == {"tickets": []} else 418)
         else:
             self.server.seen.append((dict(self.headers), body))
         if self.server.warmup:
@@ -80,6 +88,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "tools/call": {"content": [{"type": "text", "text": "{}"}], "isError": False},
             }[body["method"]]
             self.reply(200, {"jsonrpc": "2.0", "id": body["id"], "result": result}, body["method"] == "initialize")
+
+    def answer(self, status: int) -> None:
+        data = self.server.words.get(status, b"")
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(data)))
+        if self.server.store:
+            self.send_header("Cache-Control", self.server.store)
+        self.end_headers()
+        self.wfile.write(data)
 
     def reply(self, status: int, payload: object = None, session: bool = False) -> None:
         data = b"" if payload is None else json.dumps(payload).encode()
@@ -209,6 +226,16 @@ def serves_no_waits(world: World) -> None:
     world.staging.wake = False
 
 
+def gateway_words(world: World) -> None:
+    serve_waits(world)
+    world.staging.words = {}
+
+
+def cacheable(world: World) -> None:
+    serve_waits(world)
+    world.staging.store = "max-age=60"
+
+
 @pytest.mark.parametrize(
     ("scopes", "names", "wake"),
     [
@@ -282,6 +309,8 @@ def repoint(world: World) -> None:
         ),
         pytest.param(serves_no_waits, "ready", "HTTP 401, expected 400 or 429", id="no-waits-when-on"),
         pytest.param(lambda w: w.staging.troubles.append(429), "ready", "HTTP 429, expected 401", id="busy-when-off"),
+        pytest.param(gateway_words, "ready", "HTTP 400 not in the wait's own words", id="gateway-400"),
+        pytest.param(cacheable, "ready", "HTTP 400 not in the wait's own words", id="cacheable-400"),
     ],
 )
 def test_a_broken_invariant_fails_its_check_and_stops_the_run(
@@ -340,10 +369,17 @@ def test_secrets_never_reach_the_output(world: World, capsys: pytest.CaptureFixt
         (False, [400], "HTTP 400, expected 401"),
         (False, [429], "HTTP 429, expected 401"),
         (True, [503, 401], "HTTP 401, expected 400 or 429"),
+        (True, [(400, b"", "no-store")], "HTTP 400 not in the wait's own words"),  # a gateway's own 400
+        (True, [(429, verify.WORDS[429] + b" ", "no-store")], "HTTP 429 not in the wait's own words"),
+        (True, [(429, verify.WORDS[429], "")], "HTTP 429 not in the wait's own words"),
     ],
 )
 def test_the_public_phase_wants_401_for_an_anonymous_post_and_the_wait_the_config_serves(
-    world: World, capsys: pytest.CaptureFixture[str], on: bool, answers: list[int | Exception], shown: str
+    world: World,
+    capsys: pytest.CaptureFixture[str],
+    on: bool,
+    answers: list[int | Exception | tuple[int, bytes, str]],
+    shown: str,
 ) -> None:
     sent: list[Request] = []
 
@@ -352,12 +388,15 @@ def test_the_public_phase_wants_401_for_an_anonymous_post_and_the_wait_the_confi
         if request.full_url.endswith("?wake"):
             if isinstance(answer := answers.pop(0), Exception):
                 raise answer
-            return SimpleNamespace(status=answer)
+            status, words, store = (
+                answer if isinstance(answer, tuple) else (answer, verify.WORDS.get(answer), "no-store")
+            )
+            return SimpleNamespace(status=status, headers={"Cache-Control": store}, read=lambda n: (words or b"")[:n])
         return SimpleNamespace(status=401 if len(sent) > 1 else 502)  # Caddy before and after its certificate
 
     if on:
         serve_waits(world)
-    tries, ok = len(answers), "expected" not in shown
+    tries, ok = len(answers), shown.startswith("and to")
     world.urlopen = urlopen  # type: ignore[method-assign]
     result, checks = commission(world, capsys, "--phase", "public")
     assert (result, [(check["name"], check["ok"]) for check in checks], answers) == (1 - ok, [("public", ok)], [])
@@ -367,3 +406,18 @@ def test_the_public_phase_wants_401_for_an_anonymous_post_and_the_wait_the_confi
     ] * tries
     assert (sent[-1].data, sent[-1].get_header("Content-type")) == (b'{"tickets": []}', "application/json")
     assert not any(request.has_header("Authorization") or request.has_header("Origin") for request in sent)
+
+
+@pytest.mark.parametrize(("wake", "full", "status"), [(True, False, 400), (True, True, 429), (False, False, 401)])
+async def test_the_real_app_answers_the_wait_probe_as_verify_takes_it(
+    anyio_backend: str, fake: FakeSlack, config: Config, wake: bool, full: bool, status: int
+) -> None:
+    stalled = [Exchange(b'{"tick', stall=True) for _ in range(int(WAKE["body_readers"]) * full)]
+    async with serving(fake, dataclasses.replace(config, wake=wake)) as server:
+        hub = server.hub
+        held = [asyncio.ensure_future(hub.serve(scope(content_length="40"), e.receive, e.send)) for e in stalled if hub]
+        await until(lambda: hub is None or hub._readers == len(stalled))  # every body reader held, when full
+        host = config.public_origin.removeprefix("https://")  # as verify sends it, from the config
+        answer = await server.http.post("/mcp?wake", content=verify.TICKETLESS, headers={"Host": host, **verify.JSON})
+        assert verify.wait_answer(answer.status_code, answer.headers, answer.content[:64]) == status
+    await asyncio.gather(*held)  # the hub's close ended them
