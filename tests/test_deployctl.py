@@ -272,7 +272,46 @@ def test_build_packs_commit_c_reproducibly_with_the_kit_digest_sha256sum_prints(
             members = tar.getmembers()
         assert [m.name for m in members] == sorted(files)
         assert {(m.type, m.mode, m.uid, m.gid, m.mtime) for m in members} == {(tarfile.REGTYPE, 0o644, 0, 0, 0)}
-        assert len(base64.b64encode(payload)) <= deployctl.MAX_BASE64
+
+
+def test_build_sizes_each_script_as_the_widest_target_renders_it_and_fails_one_over_the_cap(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sizes = deployctl.widest(built := deployctl.build(host.commit))
+    write_local(deployctl.ROOT, region="ab-" + "c" * 27 + "-1", production=deployctl.LONGEST_REPO)
+    record_state(host, {"kit": built[2], "kit_commit": host.commit, "commit": host.commit}, env="production")
+    for action, *flag in (("setup",), ("deploy", "--restart")):
+        script = dry_run(capsys, action, "--env", "production", "--commit", host.commit, *flag)[0]
+        assert len(script.encode()) == sizes[action]
+    for cap, verdict in ((max(sizes.values()), "fits"), (max(sizes.values()) - 1, "over")):
+        monkeypatch.setattr(deployctl, "MAX_SCRIPT", cap)
+        assert deployctl.main(["build", "--commit", host.commit]) == (verdict == "over")
+        said = (
+            f"script bytes, for a region of 32 characters at most: {sizes}\ncap {cap} bytes on one script: {verdict}\n"
+        )
+        assert said in capsys.readouterr().out
+
+
+def test_one_cap_holds_every_script_as_sent_at_render_and_again_before_send(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script, _, _ = dry_run(capsys, "status", "--env", "staging")
+    size = len(script.encode())
+    monkeypatch.setattr(deployctl, "MAX_SCRIPT", size)
+    assert dry_run(capsys, "status", "--env", "staging")[0] == script
+    monkeypatch.setattr(deployctl, "MAX_SCRIPT", size - 1)
+    assert deployctl.main(["status", "--env", "staging"]) == 2
+    assert capsys.readouterr().err == f"deployctl: the script is {size} bytes, over the {size - 1}-byte cap\n"
+    cfg = deployctl.load_local(deployctl.ROOT / "deploy" / "local.toml")
+    for sent, cap in ((script, size - 1), ("\u00e9" * 3, 5)):  # UTF-8 bytes, not characters
+        with pytest.raises(deployctl.Refused, match=f"is {len(sent.encode())} bytes, over the {cap}-byte cap"):
+            deployctl.send(cfg, "staging", "status", sent, cap)
+    assert host.clients == [] and host.ssm.sent == []
+    deployctl.CACHE.mkdir(parents=True)
+    ok = {"result": "ok", "kit": None, "kit_commit": None, "commit": None}
+    host.ssm.invocations = [{"Status": "Success", "StandardOutputContent": f"RESULT {json.dumps(ok)}\n"}]
+    assert deployctl.send(cfg, "staging", "status", script, size) == 0
+    assert host.ssm.sent[0]["Parameters"]["commands"] == [script]
 
 
 def test_build_refuses_a_commit_off_origin_main(clone: Path, host: SimpleNamespace) -> None:
@@ -523,8 +562,9 @@ def test_size_probe_bytes_sends_exactly_that_many_bytes_which_the_host_checks_ar
 def test_an_applied_probe_tells_a_command_never_accepted_from_one_that_failed_and_from_success(
     host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    argv = ["size-probe", "--env", "staging", "--bytes", "65536"]
+    argv = ["size-probe", "--env", "staging", "--bytes", str(deployctl.PROBE_MAX)]
     script, _, digest = dry_run(capsys, *argv)
+    assert len(script.encode()) > deployctl.MAX_SCRIPT  # the one script allowed past the cap
     apply = [*argv, "--apply", "--target", "staging", "--script-sha", digest]
     host.ssm.fail_send = FakeError("ValidationException", script, operation="SendCommand")
     assert deployctl.main(apply) == 2
@@ -1066,7 +1106,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 543
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 583
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 
