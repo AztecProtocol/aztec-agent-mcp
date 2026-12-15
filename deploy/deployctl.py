@@ -204,8 +204,8 @@ def probe(head: list[str], size: int) -> list[str]:
     def lines(filler: str) -> list[str]:
         digest = sha(f"{filler}\n".encode())  # a heredoc's body keeps its last line's newline
         failed = """{ echo 'RESULT {"result":"failed","reason":"the filler arrived altered"}'; exit 1; }"""
-        check = f"sha256sum <<'PAYLOAD' | grep -Fqx '{digest}  -' || {failed}"
-        return [*head, check, filler, "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""]
+        check = f"sha256sum <<'FILLER-END' | grep -Fqx '{digest}  -' || {failed}"
+        return [*head, check, filler, "FILLER-END", """echo 'RESULT {"result":"ok"}'"""]
 
     least = len("\n".join(lines("")).encode()) + 1
     if not least <= size <= PROBE_MAX:
@@ -316,9 +316,15 @@ def send(cfg: dict[str, Any], env: str, action: str, script: str) -> int:
     parameters = {"commands": [script], "executionTimeout": [limit]}
     try:
         sent = ssm.send_command(InstanceIds=[cfg["instance"]], DocumentName="AWS-RunShellScript", Parameters=parameters)
-        command = sent["Command"]["CommandId"]
     except Exception as error:
-        raise Refused(f"Run Command returned no command id: {code(error)}") from None
+        answer = getattr(error, "response", None)
+        meta = answer.get("ResponseMetadata") if isinstance(answer, dict) else None
+        # Only a 4xx to the first attempt shows nothing ran: botocore resends after a lost response, as after a 5xx.
+        if isinstance(meta, dict) and meta.get("HTTPStatusCode") in range(400, 500) and not meta.get("RetryAttempts"):
+            raise Refused(f"Run Command refused the command: {code(error)}") from None
+        print("deployctl: whether Run Command accepted the command is unknown: apply status", file=sys.stderr)
+        raise
+    command = sent["Command"]["CommandId"]
     print(f"Run Command accepted command {command}", file=sys.stderr)
     record = {"command": command, "instance": cfg["instance"], "env": env, "action": action}
     (CACHE / "last-command.json").write_text(json.dumps({**record, "script": sha(script.encode())}) + "\n")
@@ -335,6 +341,8 @@ def send(cfg: dict[str, Any], env: str, action: str, script: str) -> int:
     out = SECRET_SHAPES.sub("[redacted]", invocation.get("StandardOutputContent", ""))
     print(out, end="" if out.endswith("\n") else "\n")
     print(SECRET_SHAPES.sub("[redacted]", invocation.get("StandardErrorContent", "")), end="", file=sys.stderr)
+    if invocation["Status"] != "Success":
+        print(f"command {command} ended {invocation['Status']}", file=sys.stderr)
     found = [line.removeprefix("RESULT ") for line in out.splitlines() if line.startswith("RESULT ")]
     if not found or not isinstance(result := json.loads(found[-1]), dict):
         raise Refused(f"no RESULT line ({invocation['Status']}): the action was interrupted; apply status")

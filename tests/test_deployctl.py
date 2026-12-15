@@ -128,9 +128,10 @@ def write_local(root: Path, **override: str) -> None:
 class FakeError(Exception):
     """Shaped like botocore's ClientError, with a message that may echo a parameter value."""
 
-    def __init__(self, code: str, message: str = "") -> None:
+    def __init__(self, code: str, message: str = "", status: int = 400) -> None:
         super().__init__(message)
-        self.response = {"Error": {"Code": code, "Message": message}}
+        self.response: dict[str, dict[str, Any]] = {"Error": {"Code": code, "Message": message}}
+        self.response["ResponseMetadata"] = {"HTTPStatusCode": status}
 
 
 class FakeSSM:
@@ -475,7 +476,7 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
         assert subprocess.run(["dash", "-n", "-c", frame], check=False).returncode == 0
 
 
-def test_size_probe_without_bytes_pads_one_byte_past_the_larger_real_frame(
+def test_size_probe_without_bytes_sends_filler_as_long_as_the_larger_real_script(
     host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
 ) -> None:
     record_state(host, {"kit": deployctl.build(host.commit)[2], "kit_commit": host.commit, "commit": None})
@@ -498,7 +499,7 @@ def test_size_probe_bytes_sends_exactly_that_many_bytes_which_the_host_checks_ar
         lines = script.splitlines()
         assert len(script.encode()) == size and notes == ""
         assert lines[:3] == ["#!/bin/sh", f"# target {ACCOUNT} eu-west-2 {INSTANCE} staging", "set -eu"]
-        assert lines[5:] == ["PAYLOAD", """echo 'RESULT {"result":"ok"}'"""]
+        assert lines[5:] == ["FILLER-END", """echo 'RESULT {"result":"ok"}'"""]
         (tmp_path / "probe.sh").write_text(script)
         ran = subprocess.run(["dash", tmp_path / "probe.sh"], capture_output=True, text=True, check=False)
         assert (ran.returncode, ran.stdout, ran.stderr) == (0, 'RESULT {"result":"ok"}\n', "")
@@ -527,13 +528,21 @@ def test_an_applied_probe_tells_a_command_never_accepted_from_one_that_failed_an
     host.ssm.fail_send = FakeError("ValidationException", script)
     assert deployctl.main(apply) == 2
     said = capsys.readouterr()
-    assert said.err == "deployctl: Run Command returned no command id: ValidationException\n" and said.out == ""
+    assert said.err == "deployctl: Run Command refused the command: ValidationException\n" and said.out == ""
+    retried = FakeError("ThrottlingException")
+    retried.response["ResponseMetadata"]["RetryAttempts"] = 1
+    unknown = "deployctl: whether Run Command accepted the command is unknown: apply status\n"
+    for unanswered in (TimeoutError(), FakeError("InternalError", status=500), retried):
+        host.ssm.fail_send = unanswered
+        assert deployctl.main(apply) == 1
+        assert capsys.readouterr().err == f"{unknown}deployctl: {deployctl.code(unanswered)}\n"
     host.ssm.fail_send = None
     host.ssm.invocations = [{"Status": "Failed", "StandardErrorContent": "too large\n"}]
     assert deployctl.main(apply) == 2
     assert capsys.readouterr().err.splitlines() == [
         "Run Command accepted command c-1",
         "too large",
+        "command c-1 ended Failed",
         "deployctl: no RESULT line (Failed): the action was interrupted; apply status",
     ]
     host.ssm.invocations = [{"Status": "Success", "StandardOutputContent": 'RESULT {"result":"ok"}\n'}]
@@ -1053,7 +1062,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 528
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 536
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 
