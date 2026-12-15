@@ -11,8 +11,10 @@ every check passed within 20 s.
 import asyncio
 import json
 import logging
+import os
 import resource
 import shutil
+import signal
 import socket
 import sys
 import tempfile
@@ -34,7 +36,7 @@ from dev.serve import CHANNEL, ORIGIN, TOKEN, loopback_host_shim
 ROOT = Path(__file__).resolve().parent.parent
 BUDGET = 20.0
 PER_LABEL, TOTAL, READERS = (int(WAKE[name]) for name in ("waits_per_label", "waits_max", "body_readers"))
-# Labels enough to fill every cap (ten), and one more to ask for the wait past the total.
+# Labels enough to fill every cap, and one more to ask for the wait past the total.
 LABELS = [f"load-{n}" for n in range(-(-TOTAL // PER_LABEL) + 1)]
 FULL = LABELS[:-1]
 HEADS = 4
@@ -78,21 +80,25 @@ class Exchange:
             f"POST /mcp?wake HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Type: application/json\r\n"
             f"Content-Length: {len(self.body)}\r\nConnection: close\r\n\r\n"
         )
+        # Stamped before the server can see the headers, so a deadline it measures never reads short here.
+        self.sent = time.monotonic()
         self.writer.write(head.encode() + (b"" if self.stall else self.body))
         await self.writer.drain()
-        self.sent = time.monotonic()
-        self.answer = asyncio.ensure_future(self._read(reader))
+        self.answer = asyncio.ensure_future(self._read(reader, self.writer))
         return self
 
     @staticmethod
-    async def _read(reader: asyncio.StreamReader) -> tuple[int, bytes, float]:
-        status = int((await reader.readline()).split()[1])
-        length = 0
-        while (line := await reader.readline()) not in (b"\r\n", b""):
-            name, _, value = line.decode().partition(":")
-            if name.strip().lower() == "content-length":
-                length = int(value)
-        return status, await reader.readexactly(length), time.monotonic()
+    async def _read(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> tuple[int, bytes, float]:
+        try:
+            status = int((await reader.readline()).split()[1])
+            length = 0
+            while (line := await reader.readline()) not in (b"\r\n", b""):
+                name, _, value = line.decode().partition(":")
+                if name.strip().lower() == "content-length":
+                    length = int(value)
+            return status, await reader.readexactly(length), time.monotonic()
+        finally:
+            writer.close()
 
     @property
     def answered(self) -> bool:
@@ -109,32 +115,47 @@ class Exchange:
     async def leave(self) -> None:
         if self.writer is None or self.answer is None:
             raise LoadFailure("an exchange was never opened")
-        self.writer.close()
-        self.answer.cancel()
+        self.abandon()
         await asyncio.gather(self.answer, return_exceptions=True)
+
+    def abandon(self) -> None:
+        if self.writer is not None and self.answer is not None:
+            self.writer.close()
+            self.answer.cancel()
 
 
 class Cycles:
-    """Counts the poller's finished cycles, and the Slack calls made in a run of them."""
+    """The history and thread reads each finished poller cycle made."""
 
     def __init__(self, hub: Hub, fake: FakeSlack) -> None:
-        self.done = 0
-        self._fake = fake
+        self.made: list[tuple[int, int]] = []
         cycle = hub.cycle
 
         async def counted() -> None:
-            await cycle()
-            self.done += 1
+            before = len(fake.calls)
+            try:
+                await cycle()
+            finally:
+                methods = [call.method for call in fake.calls[before:]]
+                self.made.append((methods.count("conversations.history"), methods.count("conversations.replies")))
 
         setattr(hub, "cycle", counted)  # noqa: B010 - the poller calls self.cycle; this counts each one
 
-    async def calls(self, n: int) -> dict[str, float]:
-        """Slack calls a cycle, by method, over the next `n` cycles."""
-        start, made = self.done, len(self._fake.calls)
-        await until(lambda: self.done >= start + n, f"{n} poller cycles")
-        methods = [call.method for call in self._fake.calls[made:]]
-        cycles = self.done - start
-        return {method: methods.count(method) / cycles for method in ("conversations.history", "conversations.replies")}
+    @property
+    def done(self) -> int:
+        return len(self.made)
+
+    def since(self, start: int) -> tuple[int, int]:
+        return sum(history for history, _ in self.made[start:]), sum(replies for _, replies in self.made[start:])
+
+    async def calls(self, n: int, then: Callable[[], None]) -> tuple[int, int]:
+        """History and thread reads in the `n` cycles after `then` runs at the end of one."""
+        start = self.done
+        await until(lambda: self.done > start, "a poller cycle")
+        first = self.done
+        then()
+        await until(lambda: self.done >= first + n, f"{n} poller cycles")
+        return self.since(first)[0] - self.since(first + n)[0], self.since(first)[1] - self.since(first + n)[1]
 
 
 def plant_heads(fake: FakeSlack) -> dict[str, list[str]]:
@@ -149,17 +170,30 @@ def plant_heads(fake: FakeSlack) -> dict[str, list[str]]:
     return heads
 
 
-async def exercise(hub: Hub, server: Server, port: int, fake: FakeSlack, mint: Callable[[str], dict[str, str]]) -> str:
+def note(fake: FakeSlack, label: str, head: str) -> None:
+    """An agent's own note in its head's thread: news to no wait of that label, but a thread the poller must read."""
+    payload = {"v": 1, "label": label, "kind": "note", "work_ts": head}
+    metadata = {"event_type": "xcomms_update", "event_payload": payload}
+    fake.add("a note", user=BOT_USER, thread_ts=head, bot_id=BOT_ID, app_id=APP_ID, metadata=metadata)
+
+
+async def exercise(
+    hub: Hub, server: Server, port: int, fake: FakeSlack, mint: Callable[[str], dict[str, str]], opened: list[Exchange]
+) -> str:
     cycles = Cycles(hub, fake)
     tickets = {label: mint(label) for label in LABELS}
 
     def wait(label: str, n: int = 0, stall: bool = False) -> Exchange:
-        # The n-th wait of a label watches its first 1 to HEADS heads.
-        return Exchange(port, label, n, dict(list(tickets[label].items())[: 1 + n % HEADS]), stall)
+        opened.append(Exchange(port, label, n, dict(list(tickets[label].items())[: 1 + n % HEADS]), stall))
+        return opened[-1]
 
+    # The same workload, one own note on a watched thread, read with one wait and with every wait open.
+    expected = (CYCLES, 1)
     one = await wait(LABELS[0]).open()
     await until(lambda: len(hub.waits) == 1, "one wait")
-    single = await cycles.calls(CYCLES)
+    single = await cycles.calls(CYCLES, lambda: note(fake, LABELS[0], next(iter(tickets[LABELS[0]]))))
+    check(single == expected, f"history and thread reads with one wait: {single}, not {expected}")
+    check(not one.answered, "an agent's own note answered its wait")
     await one.leave()
     await until(lambda: not hub.waits, "a client that left to free its slot")
 
@@ -178,8 +212,8 @@ async def exercise(hub: Hub, server: Server, port: int, fake: FakeSlack, mint: C
     await until(lambda: hub._readers == READERS, f"{READERS} stalled bodies")
     extra = await wait(FULL[0], 0, stall=True).open()
     check((await extra.result())[0] == 429, f"body number {READERS + 1} was read beside {READERS} stalled ones")
-    many = await cycles.calls(CYCLES)
-    check(many == single, f"Slack calls a cycle: {many} with {TOTAL} waits, {single} with one")
+    many = await cycles.calls(CYCLES, lambda: note(fake, FULL[5], next(iter(tickets[FULL[5]]))))
+    check(many == single, f"history and thread reads: {many} with {TOTAL} waits, {single} with one")
     for each in stalled:
         status, _, at = await each.result()
         check(status == 408, f"a stalled body ended with {status}")
@@ -192,7 +226,8 @@ async def exercise(hub: Hub, server: Server, port: int, fake: FakeSlack, mint: C
     before = cycles.done
     fake.add("a person's reply", thread_ts=card)
     await until(lambda: all(each.answered for each in told), "the waits on the card a person replied on")
-    check(cycles.done - before <= 2, f"news took {cycles.done - before} cycles")
+    took, (_, reads) = cycles.done - before, cycles.since(before)
+    check(took <= 2 and reads == 1, f"news took {took} cycles and {reads} thread reads for {len(told)} waits")
     for each in told:
         status, body, _ = await each.result()
         check((status, json.loads(body)) == (200, {"news": [card], "gone": []}), f"news answered {status} {body!r}")
@@ -208,7 +243,7 @@ async def exercise(hub: Hub, server: Server, port: int, fake: FakeSlack, mint: C
     check({status for status, _, _ in answers} == {503}, "a wait open at the stop was not answered 503")
     slowest = max(at for _, _, at in answers) - stopping
     check(slowest < 1, f"the stop took {slowest:.2f} s to answer {TOTAL} waits")
-    return f"{len(held)} waits, {len(told)} told in {cycles.done - before} cycles, stop answered in {slowest:.2f} s"
+    return f"{len(held)} waits, {len(told)} told in {took} cycles, stop answered in {slowest:.2f} s"
 
 
 async def run(fake: FakeSlack, run_dir: Path) -> str:
@@ -235,13 +270,17 @@ async def run(fake: FakeSlack, run_dir: Path) -> str:
         port = sock.getsockname()[1]
         server = Server(uvicorn.Config(loopback_host_shim(app, port), log_level="warning"), hub)
         serving = asyncio.ensure_future(server.serve(sockets=[sock]))
+        opened: list[Exchange] = []
         try:
             await until(lambda: server.started, "the server to start")
-            summary = await exercise(hub, server, port, fake, mint)
-            await asyncio.wait_for(serving, 5)
+            summary = await exercise(hub, server, port, fake, mint, opened)
+            check(bool((await asyncio.wait({serving}, timeout=5))[0]), "the server did not stop within 5 s")
         finally:
             server.should_exit = True
-            await asyncio.gather(serving, return_exceptions=True)
+            for each in opened:
+                each.abandon()
+            if not (await asyncio.wait({serving}, timeout=5))[0]:
+                serving.cancel()
             sock.close()
         check(not hub.waits and hub._readers == 0, "the hub still holds a wait or a body reader")
         check(not hub.board.entries and hub.board.sweep is None, "the hub still holds a cache entry or a sweep")
@@ -269,6 +308,14 @@ def main() -> int:
     (ROOT / ".run-state").mkdir(exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix="load-", dir=ROOT / ".run-state"))
     fake = FakeSlack(token=TOKEN, channel=CHANNEL)
+
+    def backstop(signum: int, frame: object) -> None:
+        os.write(2, f"load FAILED: still running past its budget; run directory kept: {run_dir}\n".encode())
+        os._exit(1)
+
+    # A stop that never ends would hold even the cleanup that follows a timeout.
+    signal.signal(signal.SIGALRM, backstop)
+    signal.alarm(int(BUDGET) + 10)
     problem = None
     try:
         with guard_sockets(fake):
@@ -279,8 +326,10 @@ def main() -> int:
         problem = str(failure)
     if problem is None and fake.violations:
         problem = "the fake Slack received a request outside its policy"
+    signal.alarm(0)
     elapsed = time.monotonic() - started
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+    # Kilobytes on Linux, bytes on macOS.
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // (1024 * 1024 if sys.platform == "darwin" else 1024)
     if problem is not None:
         print(f"load FAILED after {elapsed:.1f} s: {problem}", *fake.violations, sep="\n  ", file=sys.stderr)
         print(f"run directory kept: {run_dir}", file=sys.stderr)
