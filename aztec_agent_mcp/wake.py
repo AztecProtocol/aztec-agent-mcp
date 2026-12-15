@@ -126,16 +126,19 @@ class Board:
 
     def page_request(self, waits: Iterable[Wait]) -> dict[str, Any] | None:
         """The next history page to read, starting a sweep over the heads watched now; None when none is."""
+        heads = frozenset(
+            ticket.head
+            for wait in waits
+            if wait.open
+            for ticket in wait.tickets
+            if ticket.head in self.entries and not self.entries[ticket.head].gone
+        )
+        if self.sweep is not None and not self.sweep.heads & heads:
+            self.sweep = None
         if self.sweep is None:
-            heads = frozenset(
-                ticket.head
-                for wait in waits
-                if wait.open
-                for ticket in wait.tickets
-                if ticket.head in self.entries and not self.entries[ticket.head].gone
-            )
             if not heads:
                 return None
+            # `oldest` is exclusive: a second before the oldest head keeps it on the pages.
             self.sweep = Sweep(min(Decimal(head) for head in heads) - 1, heads)
         cursor = {"cursor": self.sweep.cursor} if self.sweep.cursor else {}
         return {"oldest": str(self.sweep.oldest), "limit": LIMITS["page_size"], **cursor}
@@ -455,6 +458,9 @@ class Hub:
     ) -> tuple[list[str], list[str]] | Literal["stopping"] | None:
         """Register a wait and hold it: its answer, STOPPING, or None when the client left."""
         wait = self.admit(tickets)
+        if wait.future.done():
+            self.waits.discard(wait)
+            return wait.future.result()
         if self._poller is None or self._poller.done():
             self._poller = asyncio.create_task(self._poll())
         left = asyncio.ensure_future(receive())

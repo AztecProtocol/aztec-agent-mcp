@@ -836,3 +836,21 @@ async def test_a_close_wins_over_a_body_that_ends_with_it(woken: Server) -> None
 
     await hub.serve(scope(content_length="8"), closing, exchange.send)
     assert exchange.status == 503
+
+
+async def test_a_sweep_ends_once_no_head_it_was_for_is_watched(fake: FakeSlack, config: Config) -> None:
+    deep = head(fake, "alice")
+    chatter(fake, 450)
+    near = head(fake, "alice")
+    async with polling(fake, config) as (hub, virtual):
+        gone_away = hub.admit((ticket(fake, deep),))
+        await hub.cycle()
+        gone_away.future.cancel()
+        hub.waits.clear()
+        hub.admit((ticket(fake, near),))
+        await hub.cycle()
+    pages = virtual.params("conversations.history")
+    assert [("cursor" in page, page["oldest"]) for page in pages] == [
+        (False, str(Decimal(deep) - 1)),
+        (False, str(Decimal(near) - 1)),
+    ]
