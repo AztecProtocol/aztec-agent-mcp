@@ -392,10 +392,12 @@ def send(cfg: dict[str, Any], env: str, action: str, script: str, probing: bool)
         print(f"command {command} ended {invocation['Status']}", file=sys.stderr)
     if action == "deploy":  # whatever the result: a recovery restarts the earlier release on the config it finds
         try:
-            wake = str(httpx.post(f"{URLS[env]}?wake", json={"tickets": []}, timeout=15).status_code)
+            with httpx.stream("POST", f"{URLS[env]}?wake", json={"tickets": []}, timeout=15) as answer:
+                wake = str(answer.status_code)  # closed with its body unread
         except Exception as error:
             wake = f"no answer ({code(error)})"
-        print(f"POST {URLS[env]}?wake answered {wake}: 400 where the wait is on, 401 where it is off", file=sys.stderr)
+        hint = "400, or 429 when busy, where the wait is on; 401 where it is off"
+        print(f"POST {URLS[env]}?wake answered {wake}: {hint}", file=sys.stderr)
     found = [line.removeprefix("RESULT ") for line in out.splitlines() if line.startswith("RESULT ")]
     if not found or not isinstance(result := json.loads(found[-1]), dict):
         raise Refused(f"no RESULT line ({invocation['Status']}): the action was interrupted; apply status")

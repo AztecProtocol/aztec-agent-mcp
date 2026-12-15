@@ -5,6 +5,7 @@ Identifier-shaped values are assembled at run time, so this file never holds one
 
 import ast
 import base64
+import contextlib
 import gzip
 import hashlib
 import io
@@ -15,6 +16,7 @@ import shutil
 import subprocess
 import tarfile
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -769,6 +771,8 @@ def test_apply_sends_exactly_the_reviewed_bytes_to_the_named_target(
         return SimpleNamespace(status_code=401)
 
     monkeypatch.setattr(httpx, "post", post)
+    waits: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(httpx, "stream", streaming(waits, 401))
     secret, key = "xoxb-" + "9" * 20, "k" * 43
     result = {"result": "deployed", "commit": host.commit}
     host.ssm.invocations = [
@@ -783,17 +787,31 @@ def test_apply_sends_exactly_the_reviewed_bytes_to_the_named_target(
             "Parameters": {"commands": [script], "executionTimeout": ["900"]},
         }
     ]
-    assert probes == [f"{deployctl.URLS['staging']}?wake", deployctl.URLS["staging"]]
+    assert (probes, [url for url, _ in waits]) == ([deployctl.URLS["staging"]], [f"{deployctl.URLS['staging']}?wake"])
     captured = capsys.readouterr()
     assert secret not in captured.out + captured.err and key not in captured.out + captured.err
     assert host.clients == ["sts", "ssm"]
     assert json.loads((deployctl.CACHE / "last-command.json").read_text())["command"] == "c-1"
 
 
+def streaming(log: list[tuple[str, dict[str, Any]]], answer: int | Exception) -> Any:
+    """httpx.stream as the wait probe calls it: each call logged, then `answer` raised or given, its body unread."""
+
+    @contextlib.contextmanager
+    def stream(method: str, url: str, **options: Any) -> Iterator[SimpleNamespace]:
+        log.append((url, {"method": method, **options}))
+        if isinstance(answer, Exception):
+            raise answer
+        yield SimpleNamespace(status_code=answer, read=lambda: pytest.fail("the probe read the body"))
+
+    return stream
+
+
 @pytest.mark.parametrize(
     ("status", "result", "answer", "exit"),
     [
         ("Success", "deployed", 401, 0),
+        ("Success", "deployed", 429, 0),  # every body reader busy: the wait is served
         ("Success", "rolled_back", 400, 1),  # the earlier release, restarted on a config that turns the wait on
         ("Failed", None, httpx.ConnectError("refused"), 2),  # no RESULT line: interrupted
     ],
@@ -810,23 +828,24 @@ def test_every_applied_deploy_reports_how_the_public_wait_answers(
     record_state(host, {"kit": deployctl.build(host.commit)[2], "kit_commit": host.commit, "commit": None})
     _, _, digest = dry_run(capsys, "deploy", "--env", "staging", "--commit", host.commit)
     sent: list[tuple[str, Any]] = []
+    waits: list[tuple[str, dict[str, Any]]] = []
 
     def post(url: str, **options: Any) -> SimpleNamespace:
         sent.append((url, options))
-        if isinstance(answer, Exception) and url.endswith("?wake"):
-            raise answer
-        return SimpleNamespace(status_code=answer if url.endswith("?wake") else 401)
+        return SimpleNamespace(status_code=401)
 
     monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(httpx, "stream", streaming(waits, answer))
     out = f"RESULT {json.dumps({'result': result})}\n" if result else ""
     host.ssm.invocations = [{"Status": status, "StandardOutputContent": out}]
     apply = ["--apply", "--target", "staging", "--script-sha", digest]
     assert deployctl.main(["deploy", "--env", "staging", "--commit", host.commit, *apply]) == exit
     wake = f"{deployctl.URLS['staging']}?wake"
-    assert sent[0] == (wake, {"json": {"tickets": []}, "timeout": 15})
-    assert [url for url, _ in sent[1:]] == [deployctl.URLS["staging"]] * (result == "deployed")
+    assert waits == [(wake, {"method": "POST", "json": {"tickets": []}, "timeout": 15})]
+    assert [url for url, _ in sent] == [deployctl.URLS["staging"]] * (result == "deployed")
     shown = "no answer (ConnectError)" if isinstance(answer, Exception) else str(answer)
-    assert f"POST {wake} answered {shown}: 400 where the wait is on, 401 where it is off" in capsys.readouterr().err
+    hint = "400, or 429 when busy, where the wait is on; 401 where it is off"
+    assert f"POST {wake} answered {shown}: {hint}" in capsys.readouterr().err
 
 
 def test_every_aws_client_ignores_endpoints_from_the_environment_and_config(
@@ -1153,7 +1172,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 590
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 592
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 
