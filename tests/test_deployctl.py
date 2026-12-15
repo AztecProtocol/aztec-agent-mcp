@@ -853,6 +853,103 @@ def test_own_checks_its_arguments_as_issue_does_before_any_call(
     assert capsys.readouterr().out == "" and host.sessions == [] and host.ssm.reads == []
 
 
+ICON_MAP, APPLY = "/aztec-agent-mcp-staging/owners/icons.map", ("--apply", "--target", "staging")
+
+
+def icon(*extra: str, label: str = "tester") -> list[str]:
+    return ["icon", "--env", "staging", "--label", label, *extra]
+
+
+def test_icon_writes_the_whole_map_back_sorted_and_frees_an_icon_without_a_key(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    where = f"would write in {ACCOUNT} eu-west-2: {ICON_MAP} with"
+    assert deployctl.main(icon("--icon", ":owl:")) == deployctl.main(icon("--remove")) == 0
+    assert capsys.readouterr().out == (
+        f"{where} tester = :owl:, if {KEY} exists and no other label holds it\n{where} no icon for tester\n"
+    )
+    assert host.sessions == []
+    host.ssm.keys.add(KEY)
+    steps = [  # the map before, the arguments, the map written (None: nothing written)
+        (None, ("--icon", ":owl:"), '{"tester": ":owl:"}'),
+        ('{"zed": ":crab:"}', ("--icon", ":owl:"), '{"tester": ":owl:", "zed": ":crab:"}'),
+        ('{"tester": ":owl:", "zed": ":crab:"}', ("--icon", ":frog:"), '{"tester": ":frog:", "zed": ":crab:"}'),
+        ('{"tester": ":owl:"}', ("--icon", ":owl:"), None),
+        ('{"tester": ":owl:", "zed": ":crab:"}', ("--remove",), '{"zed": ":crab:"}'),
+        ('{"zed": ":crab:"}', ("--remove",), None),
+    ]
+    for before, extra, written in steps:
+        host.ssm.owners.pop(ICON_MAP, None)
+        host.ssm.owners |= {ICON_MAP: before} if before else {}
+        host.ssm.puts.clear()
+        assert deployctl.main(icon(*extra, *APPLY)) == 0
+        assert host.ssm.puts == (
+            [{"Name": ICON_MAP, "Type": "String", "Value": written, "Overwrite": True}] if written else []
+        )
+        said = f"written in {ACCOUNT} eu-west-2" if written else "already so; nothing written"
+        assert capsys.readouterr().out == f"{ICON_MAP} = {written or before}: {said}\n"
+    host.ssm.keys.clear()
+    host.ssm.owners[ICON_MAP] = '{"tester": ":owl:"}'
+    assert deployctl.main(icon("--remove", *APPLY)) == 0 and host.ssm.puts[-1]["Value"] == "{}"
+    assert not any(read.get("WithDecryption") for read in host.ssm.reads) and host.ssm.deleted == []
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        icon("--icon", ":owl:", label="Tester"),
+        icon(),
+        icon("--icon", ":owl:", "--remove"),
+        icon("--icon", ":smiling_imp:"),
+        icon("--icon", "owl"),
+        icon("--icon", ":owl:", "--apply"),
+        icon("--icon", ":owl:", "--apply", "--target", "production"),
+    ],
+)
+def test_icon_checks_its_arguments_before_any_call(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], argv: list[str]
+) -> None:
+    host.ssm.keys.add(KEY)
+    assert deployctl.main(argv) == 2
+    assert capsys.readouterr().out == "" and host.sessions == [] and host.ssm.reads == []
+
+
+NOT_A_MAP = "is not a map of labels to distinct icons"
+INVALID_MAPS = {
+    "{": f"reading {ICON_MAP}: JSONDecodeError",
+    "[]": NOT_A_MAP,
+    '{"zed": ":smiling_imp:"}': NOT_A_MAP,
+    '{"zed": ":crab:", "amy": ":crab:"}': NOT_A_MAP,
+    '{"Zed": ":crab:"}': NOT_A_MAP,
+}
+
+
+@pytest.mark.parametrize(
+    ("key", "held", "said"),
+    [
+        (False, None, f"{KEY} does not exist: a new label takes issue"),
+        (True, '{"zed": ":owl:"}', ":owl: is the icon of zed"),
+        *((True, held, said) for held, said in INVALID_MAPS.items()),
+    ],
+)
+def test_icon_refuses_a_label_without_a_key_an_icon_held_by_another_and_an_invalid_map(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], key: bool, held: str | None, said: str
+) -> None:
+    host.ssm.keys |= {KEY} if key else set()
+    host.ssm.owners |= {ICON_MAP: held} if held else {}
+    assert deployctl.main(icon("--icon", ":owl:", *APPLY)) == 2
+    assert said in capsys.readouterr().err and host.ssm.puts == []
+
+
+@pytest.mark.parametrize(("held", "said"), INVALID_MAPS.items())
+def test_icon_remove_refuses_an_invalid_map_too(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], held: str, said: str
+) -> None:
+    host.ssm.owners[ICON_MAP] = held
+    assert deployctl.main(icon("--remove", *APPLY)) == 2
+    assert said in capsys.readouterr().err and host.ssm.puts == []
+
+
 def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_value() -> None:
     tree = ast.parse((ROOT / "deploy" / "deployctl.py").read_text())
     reads = [
@@ -884,7 +981,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 461
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 502
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 

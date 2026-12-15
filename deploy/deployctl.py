@@ -35,6 +35,7 @@ from packaging.utils import parse_wheel_filename
 from aztec_agent_mcp.config import REPO
 from aztec_agent_mcp.keys import LABEL
 from aztec_agent_mcp.owners import NAME_MAX, USER_ID
+from aztec_agent_mcp.slack import ICON_MAP, ICONS, icon_table
 
 ROOT, CACHE = Path(__file__).resolve().parent.parent, Path.home() / ".cache" / "aztec-agent-mcp-deployctl"
 URLS = {e: f"https://agents-mcp{s}.aztec.foundation/mcp" for e, s in (("production", ""), ("staging", "-staging"))}
@@ -339,14 +340,24 @@ def member(args: argparse.Namespace) -> tuple[str, str, str, dict[str, str] | No
     return label, key, owner, None if alone else {"name": name, "user_id": user}
 
 
-def holder(ssm: Any, owner: str) -> tuple[Any, bool]:
-    """The owner record at `owner`, a String read without decryption, and whether there is one."""
+def holder(ssm: Any, name: str) -> tuple[Any, bool]:
+    """The JSON in the String at `name`, read without decryption, and whether there is one."""
     try:
-        return json.loads(ssm.get_parameter(Name=owner, WithDecryption=False)["Parameter"]["Value"]), True
+        return json.loads(ssm.get_parameter(Name=name, WithDecryption=False)["Parameter"]["Value"]), True
     except Exception as error:
         if code(error) != "ParameterNotFound":
-            raise Refused(f"reading {owner}: {code(error)}") from None
+            raise Refused(f"reading {name}: {code(error)}") from None
         return None, False
+
+
+def exists(ssm: Any, key: str) -> bool:
+    """Whether the parameter `key` exists, looked up by name: its value is never read."""
+    named = [{"Key": "Name", "Option": "Equals", "Values": [key]}]
+    try:
+        pages = ssm.get_paginator("describe_parameters").paginate(ParameterFilters=named)
+        return any(parameter["Name"] == key for page in pages for parameter in page["Parameters"])
+    except Exception as error:
+        raise Refused(f"looking up {key}: {code(error)}") from None
 
 
 def issue(cfg: dict[str, Any], args: argparse.Namespace) -> int:
@@ -385,13 +396,7 @@ def own(cfg: dict[str, Any], args: argparse.Namespace) -> int:
         print(f"would write in {cfg['account']} {cfg['region']}: {owner} = {json.dumps(record)}, if {key} exists")
         return 0
     ssm = connect(cfg)
-    named = [{"Key": "Name", "Option": "Equals", "Values": [key]}]
-    try:
-        pages = ssm.get_paginator("describe_parameters").paginate(ParameterFilters=named)
-        found = any(parameter["Name"] == key for page in pages for parameter in page["Parameters"])
-    except Exception as error:
-        raise Refused(f"looking up {key}: {code(error)}") from None
-    if not found:
+    if not exists(ssm, key):
         raise Refused(f"{key} does not exist: a new label takes issue")
     current, held = holder(ssm, owner)
     if held and current != record:
@@ -408,9 +413,42 @@ def own(cfg: dict[str, Any], args: argparse.Namespace) -> int:
     return 0
 
 
+def icon(cfg: dict[str, Any], args: argparse.Namespace) -> int:
+    """Give a label whose key exists one of the server's icons, or take its icon away, rewriting the whole map."""
+    label, chosen = args.label or "", None if args.remove else args.icon
+    if not LABEL.fullmatch(label) or args.remove == (args.icon is not None) or chosen not in (None, *ICONS):
+        raise Refused(f"icon needs --label, then --remove or --icon with one of {' '.join(ICONS)}")
+    if args.apply and args.target != args.env:
+        raise Refused("--target must equal --env")
+    name, key = f"{PREFIX[args.env]}/owners/{ICON_MAP}", f"{PREFIX[args.env]}/client-keys/{label}"
+    change = f"{label} = {chosen}, if {key} exists and no other label holds it" if chosen else f"no icon for {label}"
+    if not args.apply:
+        print(f"would write in {cfg['account']} {cfg['region']}: {name} with {change}")
+        return 0
+    ssm = connect(cfg)
+    if chosen and not exists(ssm, key):
+        raise Refused(f"{key} does not exist: a new label takes issue")
+    current, held = holder(ssm, name)
+    if (table := icon_table(current) if held else {}) is None:
+        raise Refused(f"{name} is not a map of labels to distinct icons; nothing written")
+    if other := next((other for other, taken in table.items() if taken == chosen and other != label), None):
+        raise Refused(f"{chosen} is the icon of {other}")
+    after = {other: taken for other, taken in table.items() if other != label} | ({label: chosen} if chosen else {})
+    value = json.dumps(after, sort_keys=True)
+    if after == table:
+        print(f"{name} = {value}: already so; nothing written")
+        return 0
+    try:
+        ssm.put_parameter(Name=name, Type="String", Value=value, Overwrite=True)
+    except Exception as error:
+        raise Refused(f"writing {name}: {code(error)}") from None
+    print(f"{name} = {value}: written in {cfg['account']} {cfg['region']}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="deployctl", description=__doc__)
-    actions = ("build", "status", "size-probe", "setup", "deploy", "teardown", "restore-legacy", "issue", "own")
+    actions = ("build", "status", "size-probe", "setup", "deploy", "teardown", "restore-legacy", "issue", "own", "icon")
     p.add_argument("action", choices=actions)
     p.add_argument("--env", choices=list(PREFIX))
     p.add_argument("--target", choices=list(PREFIX), help="with --apply: must equal --env")
@@ -418,8 +456,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--apply", action="store_true", help="send the script instead of printing it")
     p.add_argument("--no-owner", action="store_true", help="issue: a key no member owns")
     p.add_argument("--restart", action="store_true", help="deploy: switch even to the release that runs")
+    p.add_argument("--remove", action="store_true", help="icon: the label keeps no icon of its own")
+    p.add_argument("--icon", help="icon: one of the server's icons, held by no other label")
+    uses = {"--commit": "build, size-probe, setup, deploy", "--label": "issue, own, icon"}
     for flag in ("--commit", "--label", "--name", "--user-id"):
-        p.add_argument(flag, help="build, size-probe, setup, deploy" if flag == "--commit" else "issue, own")
+        p.add_argument(flag, help=uses.get(flag, "issue, own"))
     args = p.parse_args(argv)
     try:
         if args.commit is None and args.action in ("build", "size-probe", "setup", "deploy"):
@@ -438,8 +479,8 @@ def main(argv: list[str] | None = None) -> int:
         if (args.env, args.action) in (("production", "teardown"), ("staging", "restore-legacy")):
             raise Refused(f"{args.action} does not take --env {args.env}")
         cfg = load_local(ROOT / "deploy" / "local.toml")
-        if args.action in ("issue", "own"):
-            return (issue if args.action == "issue" else own)(cfg, args)
+        if writer := {"issue": issue, "own": own, "icon": icon}.get(args.action):
+            return writer(cfg, args)
         body, notes = render(cfg, args)
         digest = sha((script := "\n".join(body) + "\n").encode())
         if not args.apply:

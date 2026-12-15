@@ -1,4 +1,4 @@
-"""Mirror agent key digests and the owner map from Parameter Store into the config dir. Runs as root under -I."""
+"""Mirror agent key digests, owners and the icon map from Parameter Store into the config dir. Runs as root under -I."""
 
 import argparse
 import hashlib
@@ -6,6 +6,7 @@ import importlib
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -15,6 +16,8 @@ from typing import Any
 LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 SECRET = re.compile(r"[A-Za-z0-9_-]{43}")
 USER_ID = re.compile(r"[UW][A-Z0-9]+")
+# Shape and the service's size cap, never the release's icons, which the kit cannot see; the dot is in no label.
+MAP, ICON, MAP_MAX = "icons.map", re.compile(r":[a-z0-9_+-]{1,32}:"), 4096
 
 
 def fetch(ssm: Any, path: str, decrypt: bool) -> dict[str, str]:
@@ -25,9 +28,14 @@ def fetch(ssm: Any, path: str, decrypt: bool) -> dict[str, str]:
 
 def write(path: Path, text: str) -> None:
     with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".", delete=False) as f:
-        f.write(text)
-        os.fchmod(f.fileno(), 0o644)
-    os.replace(f.name, path)
+        try:
+            f.write(text)
+            os.fchmod(f.fileno(), 0o644)
+            f.close()
+            os.replace(f.name, path)
+        except BaseException:
+            os.unlink(f.name)
+            raise
 
 
 def owner(text: str | bytes) -> dict[str, str] | None:
@@ -43,6 +51,20 @@ def owner(text: str | bytes) -> dict[str, str] | None:
     return record if ok and USER_ID.fullmatch(user_id) else None
 
 
+def icon_map(text: str) -> str | None:
+    """The canonical text of a map of at most 64 labels each to its own shortcode, within MAP_MAX, else None."""
+    try:
+        table = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(table, dict) or len(table) > 64 or not all(LABEL.fullmatch(label) for label in table):
+        return None
+    if len({icon for icon in table.values() if isinstance(icon, str) and ICON.fullmatch(icon)}) != len(table):
+        return None
+    canonical = json.dumps(table, sort_keys=True) + "\n"  # from checked values only: nothing nested reaches it
+    return canonical if len(canonical) <= MAP_MAX else None
+
+
 def refresh(ssm: Any, prefix: str, keys_dir: Path, owners_dir: Path) -> int:
     """Mirror both trees; on a failed read, return 1 with every file untouched."""
     try:
@@ -55,7 +77,7 @@ def refresh(ssm: Any, prefix: str, keys_dir: Path, owners_dir: Path) -> int:
     # Owners settle before keys, and their files are never deleted: a retired label's file records whom it belonged to.
     accepted: set[str] = set()
     fresh = {label: hashlib.sha256(v.partition(".")[2].encode()).hexdigest() + "\n" for label, v in keys.items()}
-    for label, value in owners.items():
+    for label, value in (item for item in owners.items() if item[0] != MAP):
         record = owner(value)
         if record is None or not LABEL.fullmatch(label):
             print(f"sync_keys: skipped invalid owner {label!r}", file=sys.stderr)
@@ -85,6 +107,18 @@ def refresh(ssm: Any, prefix: str, keys_dir: Path, owners_dir: Path) -> int:
     for path in keys_dir.iterdir():
         if LABEL.fullmatch(path.name) and path.name not in published:
             path.unlink(missing_ok=True)
+    try:  # last, and on its own: nothing here may change what was settled above, or the exit code
+        path, stored = owners_dir / MAP, owners.get(MAP)
+        if stored is None:
+            path.unlink(missing_ok=True)
+        elif (canonical := icon_map(stored)) is None:
+            print(f"sync_keys: skipped invalid {MAP}", file=sys.stderr)
+        else:  # only a regular file of the same size is read: a FIFO blocks, a symlink is not what the service reads
+            found, data = path.lstat() if os.path.lexists(path) else None, canonical.encode()
+            if not (found and stat.S_ISREG(found.st_mode) and found.st_size == len(data) and path.read_bytes() == data):
+                write(path, canonical)
+    except Exception as error:
+        print(f"sync_keys: {MAP} not mirrored: {type(error).__name__}", file=sys.stderr)
     return 0
 
 

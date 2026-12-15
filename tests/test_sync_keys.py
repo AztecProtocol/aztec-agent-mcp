@@ -7,7 +7,10 @@ import base64
 import hashlib
 import importlib.util
 import json
+import os
+import stat
 import sys
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +21,7 @@ import pytest
 
 from aztec_agent_mcp import keys as package
 from aztec_agent_mcp import owners as package_owners
+from aztec_agent_mcp import slack
 
 ROOT = Path(__file__).resolve().parent.parent
 PREFIX = "/aztec-agent-mcp-staging"
@@ -261,10 +265,143 @@ def test_a_retired_label_keeps_its_owner_file(host: Host) -> None:
     assert host.files() == {"owners/alpha.json": owner_file("Alpha", "UALPHA")}
 
 
+ICON_MAP = json.dumps({"bob": ":owl:", "alpha": ":crab:"}, indent=1)
+ICON_FILE = '{"alpha": ":crab:", "bob": ":owl:"}\n'
+# 64 labels, and a map whose canonical text is exactly the service's cap: the largest of each the kit mirrors.
+WIDEST = json.dumps({f"agent-{n}": f":i{n}:" for n in range(64)})
+LONGEST = json.dumps({f"{n:048d}": f":{n:032d}:" for n in range(45)} | {"zzz": f":{45:032d}:"})
+
+
+def refresh_at_once(host: Host, ssm: StubSSM) -> int:
+    done: list[int] = []
+    worker = threading.Thread(target=lambda: done.append(host.refresh(ssm)), daemon=True)
+    worker.start()
+    worker.join(5)
+    assert done, "refresh blocked"
+    return done[0]
+
+
+def test_the_icon_map_is_mirrored_in_canonical_form_only_when_it_changes_and_removed_when_gone(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    written: list[str] = []
+    write = sync_keys.write
+
+    def recorded(path: Path, text: str) -> None:
+        written.append(path.name)
+        write(path, text)
+
+    monkeypatch.setattr(sync_keys, "write", recorded)
+    for _ in range(2):
+        assert host.refresh(StubSSM(owners=[{"icons.map": ICON_MAP}])) == 0
+    assert host.files() == {"owners/icons.map": ICON_FILE} and written == ["icons.map"]
+    assert (host.owners / "icons.map").stat().st_mode & 0o777 == 0o644
+    assert host.refresh(StubSSM()) == 0
+    assert host.files() == {} and capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{",
+        "[]",
+        json.dumps({f"agent-{n}": f":i{n}:" for n in range(65)}),
+        LONGEST.replace('"zzz"', '"zzzz"'),
+        json.dumps({"Alpha": ":crab:"}),
+        json.dumps({"alpha": "crab"}),
+        json.dumps({"alpha": ":Crab:"}),
+        json.dumps({"alpha": 1}),
+        '{"alpha": ' + "[" * 2000 + "]" * 2000 + "}",
+        json.dumps({"alpha": ":crab:", "bob": ":crab:"}),
+    ],
+)
+def test_an_invalid_icon_map_keeps_the_mirrored_one(host: Host, capsys: pytest.CaptureFixture[str], text: str) -> None:
+    (host.owners / "icons.map").write_text(ICON_FILE)
+    assert host.refresh(StubSSM(owners=[{"icons.map": text}])) == 0
+    assert host.files() == {"owners/icons.map": ICON_FILE}
+    assert capsys.readouterr().err == "sync_keys: skipped invalid icons.map\n"
+
+
+@pytest.mark.parametrize("largest", [WIDEST, LONGEST])
+def test_the_icon_map_is_never_an_owner_or_a_key(host: Host, capsys: pytest.CaptureFixture[str], largest: str) -> None:
+    keys: list[Page] = [{"alpha": key("alpha"), "commission": key("commission")}]
+    owners = {"alpha": owner("Alpha", "UALPHA")}
+    assert host.refresh(StubSSM(keys=keys, owners=[owners])) == 0
+    without = host.files()
+    assert host.refresh(StubSSM(keys=keys, owners=[{**owners, "icons.map": largest}])) == 0
+    mirrored = json.dumps(json.loads(largest), sort_keys=True) + "\n"
+    assert host.files() == {**without, "owners/icons.map": mirrored} and len(mirrored) <= 4096
+    assert capsys.readouterr().err == ""
+
+
+def test_an_unowned_key_named_like_the_map_is_still_published(host: Host) -> None:
+    ssm = StubSSM(keys=[{"icons": key("icons")}], owners=[{"icons.map": ICON_MAP}])
+    for _ in range(2):  # the second finds the map on disk, which is no owner file of the label icons
+        assert host.refresh(ssm) == 0
+    assert host.files() == {"keys/icons": digest("icons"), "owners/icons.map": ICON_FILE}
+
+
+@pytest.mark.parametrize("planted", ["a FIFO", "a symlink"])
+def test_whatever_else_holds_the_icon_map_s_path_is_replaced_unread(host: Host, tmp_path: Path, planted: str) -> None:
+    path, target = host.owners / "icons.map", tmp_path / "target"
+    target.write_text(ICON_FILE)  # what the mirror would write: a symlink to it must still go
+    if planted == "a FIFO":
+        os.mkfifo(path)
+    else:
+        path.symlink_to(target)
+    assert refresh_at_once(host, StubSSM(owners=[{"icons.map": ICON_MAP}])) == 0
+    assert stat.S_ISREG(path.lstat().st_mode) and path.read_text() == ICON_FILE
+    assert stat.S_ISREG(target.lstat().st_mode) and target.read_text() == ICON_FILE
+
+
+def test_a_regular_file_at_the_icon_map_s_path_is_read_only_at_the_canonical_size(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path, ssm = host.owners / "icons.map", StubSSM(owners=[{"icons.map": ICON_MAP}])
+    path.write_text(ICON_FILE.replace("owl", "cat"))
+    assert host.refresh(ssm) == 0 and path.read_text() == ICON_FILE
+    path.write_text(ICON_FILE * 4096)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", lambda self: pytest.fail(f"read {self.name} whole"))
+        assert host.refresh(ssm) == 0
+    assert path.read_text() == ICON_FILE and capsys.readouterr().err == ""
+
+
+def test_a_directory_at_the_icon_map_s_path_leaves_no_temporary_file(
+    host: Host, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (host.owners / "icons.map").mkdir()
+    ssm = StubSSM(keys=[{"alpha": key("alpha")}], owners=[{"alpha": owner("Alpha", "UALPHA"), "icons.map": ICON_MAP}])
+    for _ in range(2):
+        assert host.refresh(ssm) == 0
+    assert sorted(p.name for p in host.owners.iterdir()) == ["alpha.json", "icons.map"]
+    assert (host.keys / "alpha").read_text() == digest("alpha")
+    assert capsys.readouterr().err == "sync_keys: icons.map not mirrored: IsADirectoryError\n" * 2
+
+
+def test_a_failed_icon_map_step_changes_no_key_owner_or_exit_code(
+    host: Host, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write = sync_keys.write
+
+    def full(path: Path, text: str) -> None:
+        if path.name == "icons.map":
+            raise OSError(28, "No space left on device")
+        write(path, text)
+
+    monkeypatch.setattr(sync_keys, "write", full)
+    ssm = StubSSM(keys=[{"alpha": key("alpha")}], owners=[{"alpha": owner("Alpha", "UALPHA"), "icons.map": ICON_MAP}])
+    assert host.refresh(ssm) == 0
+    assert host.files() == {"keys/alpha": digest("alpha"), "owners/alpha.json": owner_file("Alpha", "UALPHA")}
+    assert capsys.readouterr().err == "sync_keys: icons.map not mirrored: OSError\n"
+
+
 def test_patterns_match_the_package() -> None:
     assert sync_keys.LABEL.pattern == package.LABEL.pattern
     assert sync_keys.SECRET.pattern == package.SECRET.pattern
     assert sync_keys.USER_ID.pattern == package_owners.USER_ID.pattern and package_owners.NAME_MAX == 80
+    assert sync_keys.MAP == slack.ICON_MAP and all(sync_keys.ICON.fullmatch(icon) for icon in slack.ICONS)
+    assert sync_keys.MAP_MAX == slack.ICON_MAP_MAX
 
 
 @pytest.mark.parametrize(("env", "suffix"), [("production", ""), ("staging", "-staging")])
