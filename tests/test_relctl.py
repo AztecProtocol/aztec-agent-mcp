@@ -148,6 +148,7 @@ class Host:
         return subprocess.CompletedProcess(argv, code, out, "")
 
     def answer(self, argv: tuple[str, ...], stdin: Any) -> tuple[int, str]:
+        argv = argv[2:] if argv[0] == "timeout" else argv
         tool = Path(argv[0]).name
         if tool == "systemctl":
             return self.systemctl(argv[1], [a for a in argv[2:] if not a.startswith("-")], "--now" in argv)
@@ -1223,13 +1224,16 @@ def test_status_shows_the_service_s_numbers_and_its_last_70_count_lines_cut_to_2
     host.journal = "\n".join([*noise, *lines[::-1]]) + "\n"  # newest first, as -n with --grep prints
     result = host.act("status", "--env", env, lock=False)
     grep = ("-n", "70", "--grep", f"^{relctl.SLACK_CALLS}$", "-o", "cat")
-    assert ("journalctl", "-u", unit, "--since", "-70min", *grep) in host.calls
+    assert ("timeout", "5", "journalctl", "-u", unit, "--since", "-70min", *grep) in host.calls
+    assert ("timeout", "5", "systemctl", "show", "-p", "LimitNOFILESoft", "caddy.service") in host.calls
     assert result["service"] == {"MemoryCurrent": 52428800, "NRestarts": 2, "LimitNOFILESoft": 512, "open_fds": 7}
     assert result["caddy"] == {"LimitNOFILESoft": None}
     assert len(lines[-1]) > 200 > len(lines[-2])
     assert result["slack_calls"] == [line[:200] for line in lines[30:]]
     # Run Command keeps 24,000 characters of output: the rest is for the facts the script prints before RESULT.
     assert len(host.printed.splitlines()[-1]) < 16_000
+    host.journal = f"{lines[1]}\n{lines[0].rsplit(' ', 1)[0]}"  # its timeout cut the read after a whole group
+    assert host.act("status", "--env", env, lock=False)["slack_calls"] == [lines[1][:200]]
     host.shown, host.journal = {}, ""  # a unit systemd does not know, and an empty journal
     assert host.act("status", "--env", env, lock=False)["service"] == dict.fromkeys(result["service"])
 

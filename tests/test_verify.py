@@ -338,6 +338,7 @@ def test_secrets_never_reach_the_output(world: World, capsys: pytest.CaptureFixt
         (True, [ConnectionResetError(), 502, 400], "and to /mcp?wake 400"),  # Caddy through its restart
         (True, [429], "and to /mcp?wake 429"),
         (False, [400], "HTTP 400, expected 401"),
+        (False, [429], "HTTP 429, expected 401"),
         (True, [503, 401], "HTTP 401, expected 400 or 429"),
     ],
 )

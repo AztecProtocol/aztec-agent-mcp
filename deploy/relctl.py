@@ -747,7 +747,7 @@ def teardown(env: Env) -> str:
 
 def numbers(unit: str, *names: str) -> dict[str, int | None]:
     """systemd's values for `unit`, None where it shows no number (`[not set]`, `infinity`)."""
-    shown = sh("systemctl", "show", "-p", ",".join(names), unit, check=False).stdout.splitlines()
+    shown = sh("timeout", "5", "systemctl", "show", "-p", ",".join(names), unit, check=False).stdout.splitlines()
     values = dict(line.partition("=")[::2] for line in shown)
     return {n: int(v) if re.fullmatch("[0-9]{1,20}", v := values.get(n, "")) else None for n in names}
 
@@ -780,10 +780,11 @@ def status(env: Env) -> dict[str, Any]:
     pid, service["open_fds"] = service.pop("MainPID"), None
     with contextlib.suppress(OSError):  # the process may have ended since systemd named it
         service["open_fds"] = len(os.listdir(env.at(f"/proc/{pid}/fd"))) if pid else None
-    # -n with --grep reads back from the newest entry and stops at the 70th match, so a chatty service costs no more.
+    # -n with --grep reads back from the newest entry and stops at the 70th match. A read its timeout cut can end in
+    # part of a line, which [-2::-1] drops as it puts the lines oldest first.
     since = ("journalctl", "-u", f"{env.unit}.service", "--since", "-70min", "-n", "70", "--grep", f"^{SLACK_CALLS}$")
-    newest = sh(*since, "-o", "cat", check=False).stdout.splitlines()[::-1]
-    lines = [line[:200] for line in newest if re.fullmatch(SLACK_CALLS, line)]
+    read = sh("timeout", "5", *since, "-o", "cat", check=False).stdout.split("\n")[-2::-1]
+    lines = [line[:200] for line in read if re.fullmatch(SLACK_CALLS, line)]
     extra |= {"service": service, "caddy": numbers("caddy.service", "LimitNOFILESoft"), "slack_calls": lines[-70:]}
     kit_commit, sha = commit.read_text().strip() if commit.is_file() else None, hashlib.sha256(live).hexdigest()
     return extra | {"kit": kit, "kit_commit": kit_commit, "busy": busy, "caddyfile": shape, "caddyfile_sha256": sha}
