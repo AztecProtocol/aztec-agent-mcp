@@ -854,3 +854,17 @@ async def test_a_sweep_ends_once_no_head_it_was_for_is_watched(fake: FakeSlack, 
         (False, str(Decimal(deep) - 1)),
         (False, str(Decimal(near) - 1)),
     ]
+
+
+async def test_a_sweep_ends_when_the_poller_goes_idle(fake: FakeSlack, config: Config) -> None:
+    deep = head(fake, "alice")
+    chatter(fake, 450)
+    async with polling(fake, config) as (hub, virtual):
+        left = hub.admit((ticket(fake, deep),))
+        await hub.cycle()
+        left.future.cancel()
+        hub.waits.clear()
+        await hub._poll()
+        hub.admit((ticket(fake, deep),))
+        await hub.cycle()
+    assert ["cursor" in page for page in virtual.params("conversations.history")] == [False, False]

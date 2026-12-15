@@ -143,7 +143,7 @@ class Board:
         cursor = {"cursor": self.sweep.cursor} if self.sweep.cursor else {}
         return {"oldest": str(self.sweep.oldest), "limit": LIMITS["page_size"], **cursor}
 
-    def page_failed(self) -> None:
+    def end_sweep(self) -> None:
         self.sweep = None
 
     def page(self, data: Mapping[str, Any]) -> None:
@@ -508,8 +508,10 @@ class Hub:
                 await self.cycle()
             except Exception as error:  # a bug in one cycle must not end the waits' only reader
                 print(f"wake: a poller cycle failed ({type(error).__name__})", file=sys.stderr, flush=True)
-                self.board.page_failed()
+                self.board.end_sweep()
                 await self._sleep(self._n["history_gap_seconds"])
+        # An idle gap leaves a sweep's cursor stale: the next wait starts at page 1.
+        self.board.end_sweep()
 
     async def cycle(self) -> None:
         """One history page, then at most `replies_per_cycle` thread reads, each paced from its own kind's last."""
@@ -522,7 +524,7 @@ class Hub:
         try:
             data = await self._slack.history(**request)
         except SlackError:
-            self.board.page_failed()
+            self.board.end_sweep()
             return
         self.board.page(data)
         self._deliver()
