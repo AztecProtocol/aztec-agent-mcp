@@ -783,11 +783,50 @@ def test_apply_sends_exactly_the_reviewed_bytes_to_the_named_target(
             "Parameters": {"commands": [script], "executionTimeout": ["900"]},
         }
     ]
-    assert probes == ["https://agents-mcp-staging.aztec.foundation/mcp"]
+    assert probes == [f"{deployctl.URLS['staging']}?wake", deployctl.URLS["staging"]]
     captured = capsys.readouterr()
     assert secret not in captured.out + captured.err and key not in captured.out + captured.err
     assert host.clients == ["sts", "ssm"]
     assert json.loads((deployctl.CACHE / "last-command.json").read_text())["command"] == "c-1"
+
+
+@pytest.mark.parametrize(
+    ("status", "result", "answer", "exit"),
+    [
+        ("Success", "deployed", 401, 0),
+        ("Success", "rolled_back", 400, 1),  # the earlier release, restarted on a config that turns the wait on
+        ("Failed", None, httpx.ConnectError("refused"), 2),  # no RESULT line: interrupted
+    ],
+)
+def test_every_applied_deploy_reports_how_the_public_wait_answers(
+    host: SimpleNamespace,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    result: str | None,
+    answer: int | Exception,
+    exit: int,
+) -> None:
+    record_state(host, {"kit": deployctl.build(host.commit)[2], "kit_commit": host.commit, "commit": None})
+    _, _, digest = dry_run(capsys, "deploy", "--env", "staging", "--commit", host.commit)
+    sent: list[tuple[str, Any]] = []
+
+    def post(url: str, **options: Any) -> SimpleNamespace:
+        sent.append((url, options))
+        if isinstance(answer, Exception) and url.endswith("?wake"):
+            raise answer
+        return SimpleNamespace(status_code=answer if url.endswith("?wake") else 401)
+
+    monkeypatch.setattr(httpx, "post", post)
+    out = f"RESULT {json.dumps({'result': result})}\n" if result else ""
+    host.ssm.invocations = [{"Status": status, "StandardOutputContent": out}]
+    apply = ["--apply", "--target", "staging", "--script-sha", digest]
+    assert deployctl.main(["deploy", "--env", "staging", "--commit", host.commit, *apply]) == exit
+    wake = f"{deployctl.URLS['staging']}?wake"
+    assert sent[0] == (wake, {"json": {"tickets": []}, "timeout": 15})
+    assert [url for url, _ in sent[1:]] == [deployctl.URLS["staging"]] * (result == "deployed")
+    shown = "no answer (ConnectError)" if isinstance(answer, Exception) else str(answer)
+    assert f"POST {wake} answered {shown}: 400 where the wait is on, 401 where it is off" in capsys.readouterr().err
 
 
 def test_every_aws_client_ignores_endpoints_from_the_environment_and_config(
@@ -1114,7 +1153,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 583
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 589
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 
