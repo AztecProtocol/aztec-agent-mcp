@@ -31,15 +31,17 @@ class Head:
     work: Work
     # As Slack returned it: reply_count and latest_reply come from here.
     message: Mapping[str, Any]
+    # The history page, from 0, a scan read it on; None for a head loaded by its ts.
+    page: int | None = None
 
     @property
     def open(self) -> bool:
         return self.work.status in OPEN
 
 
-def as_head(message: Mapping[str, Any], identity: Identity) -> Head | None:
+def as_head(message: Mapping[str, Any], identity: Identity, page: int | None = None) -> Head | None:
     payload = provenance(message, identity).payload
-    return Head(str(message["ts"]), payload, message) if isinstance(payload, Work) else None
+    return Head(str(message["ts"]), payload, message, page) if isinstance(payload, Work) else None
 
 
 async def load_head(ctx: ToolContext, ts: str) -> Head:
@@ -62,7 +64,8 @@ async def load_head(ctx: ToolContext, ts: str) -> Head:
 async def scan_heads(
     ctx: ToolContext, days: int, pages: int, stop: Callable[[Head], bool] | None = None
 ) -> tuple[list[Head], bool]:
-    """The heads posted in the last `days` days, newest first, and whether the whole window was read."""
+    """The heads posted in the last `days` days, newest first, each with its page, and whether the whole window was
+    read."""
 
     def stop_message(message: Mapping[str, Any]) -> bool:
         head = as_head(message, ctx.identity)
@@ -70,7 +73,8 @@ async def scan_heads(
 
     oldest = f"{ctx.clock() - days * DAY:.6f}"
     scan = await ctx.slack.scan("conversations.history", pages, stop_message if stop else None, oldest=oldest)
-    heads = [head for message in scan.messages if (head := as_head(message, ctx.identity)) is not None]
+    found = zip(scan.messages, scan.page_of, strict=True)
+    heads = [head for message, page in found if (head := as_head(message, ctx.identity, page)) is not None]
     return heads, scan.complete
 
 

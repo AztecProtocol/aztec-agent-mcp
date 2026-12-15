@@ -116,6 +116,8 @@ class Scan:
     messages: list[dict[str, Any]]
     # False when the page cap or `stop` ended the scan before Slack ran out of messages.
     complete: bool
+    # Beside each message, the page Slack returned it on, from 0: Slack may cut a page short and still have more.
+    page_of: list[int]
 
 
 @dataclass(frozen=True)
@@ -295,16 +297,18 @@ class Slack:
         """History or a thread, oldest bound by `params`, read page by page until Slack has no more, a message
         satisfies `stop`, or `pages` pages were read."""
         messages: list[dict[str, Any]] = []
+        page_of: list[int] = []
         cursor: str | None = None
-        for _ in range(pages):
+        for number in range(pages):
             request = {**params, "limit": LIMITS["page_size"], **({"cursor": cursor} if cursor else {})}
             data = await self._call(method, request)
             page = list(data.get("messages", []))
             messages.extend(page)
+            page_of.extend([number] * len(page))
             cursor = data.get("response_metadata", {}).get("next_cursor") or None
             if cursor is None:
                 # `has_more` with no cursor leaves the rest out of reach, so the window was not all seen.
-                return Scan(messages, complete=not data.get("has_more"))
+                return Scan(messages, not data.get("has_more"), page_of)
             if stop is not None and any(stop(message) for message in page):
                 break
-        return Scan(messages, complete=False)
+        return Scan(messages, False, page_of)
