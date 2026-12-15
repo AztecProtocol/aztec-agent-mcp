@@ -21,6 +21,7 @@ from aztec_agent_mcp.context import ToolContext
 from aztec_agent_mcp.keys import issue
 from aztec_agent_mcp.slack import ICON_MAP, Slack, SlackError
 from aztec_agent_mcp.tools import Tools, register_all
+from aztec_agent_mcp.wake import WAKE
 from dev.fake_slack import (
     BOT_ID,
     MARKERS,
@@ -363,6 +364,29 @@ async def test_callers_reach_only_the_pinned_channel(server: Server, fake: FakeS
 
 def test_the_channels_this_code_may_serve_are_pinned() -> None:
     assert frozenset({"C0CQ5LPDJ5V", "C0CRSD5JM3J"}) == CHANNELS
+
+
+def test_every_number_a_wait_goes_by_is_pinned() -> None:
+    assert dict(WAKE) == {
+        "tickets_max": 16,
+        "body_max_bytes": 4096,
+        "body_readers": 24,
+        "body_seconds": 2,
+        "hold_seconds": 25,
+        "history_pages": 3,
+        "head_days": 14,
+        "ticket_seconds": 14_400,
+        "renewal_spread_seconds": 600,
+        "waits_per_label": 32,
+        "waits_max": 320,
+        "history_gap_seconds": 5,
+        "replies_gap_seconds": 2.5,
+        "replies_per_cycle": 2,
+        "missed_reads": 3,
+        "missed_gap_seconds": 60,
+        "cache_idle_seconds": 300,
+        "stopping_retry_seconds": 5,
+    }
 
 
 def test_policy_admits_only_the_channel_methods() -> None:

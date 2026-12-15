@@ -43,7 +43,14 @@ def toml(values: dict[str, Any]) -> str:
 
 def test_the_example_config_loads() -> None:
     config = load(Path(__file__).parent.parent / "deploy/config.example.toml")
-    assert config.port is None and config.send_message is False
+    assert config.port is None and config.send_message is False and config.wake is False
+
+
+def test_wake_is_off_unless_the_config_turns_it_on(tmp_path: Path) -> None:
+    (tmp_path / "config.toml").write_text(toml({**GOOD, "wake": True}))
+    assert load(tmp_path / "config.toml").wake is True
+    (tmp_path / "config.toml").write_text(toml(GOOD))
+    assert load(tmp_path / "config.toml").wake is False
 
 
 @pytest.mark.parametrize(
@@ -61,6 +68,8 @@ def test_the_example_config_loads() -> None:
         {"port": 65536},
         {"port": "8765"},
         {"send_message": "yes"},
+        {"wake": "true"},
+        {"wake": 1},
         {"channels": [CHANNEL]},
         {"repo": None},
     ],

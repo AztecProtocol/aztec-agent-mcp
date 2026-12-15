@@ -24,6 +24,8 @@ class Config:
     send_message: bool = False
     # Development only: without it the service serves the Unix socket systemd hands it, and nothing else.
     port: int | None = None
+    # Serves POST /mcp?wake and mints the watch tickets it takes; off, both are absent and every answer is as before.
+    wake: bool = False
 
     def __post_init__(self) -> None:
         if self.channel not in CHANNELS:
@@ -47,6 +49,7 @@ TYPES: dict[str, type] = {
     "owners_dir": str,
     "send_message": bool,
     "port": int,
+    "wake": bool,
 }
 
 
