@@ -37,14 +37,16 @@ INET = 'tcp LISTEN 0 4096 127.0.0.53%lo:53 0.0.0.0:* users:(("systemd-resolve",p
 
 class FakeMCP(socketserver.ThreadingUnixStreamServer):
     def __init__(self, path: Path, key: str, tools: set[str]) -> None:
-        self.key, self.tools, self.warmup = key, tools, 0
+        self.key, self.tools, self.warmup, self.wake = key, tools, 0, False
         self.seen: list[tuple[dict[str, str], dict[str, Any]]] = []
+        self.waits: list[tuple[dict[str, str], dict[str, Any]]] = []
         super().__init__(str(path), Handler)
         threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True).start()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    """503 while warming up, then 401 without the server's bearer; otherwise a stateless MCP server."""
+    """503 while warming up, then 401 without the server's bearer; otherwise a stateless MCP server. With `wake` on,
+    `/mcp?wake` refuses an empty ticket list from the public host with 400, as the app does, before any bearer."""
 
     server: FakeMCP
 
@@ -53,7 +55,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        self.server.seen.append((dict(self.headers), body))
+        if self.path == "/mcp?wake":
+            self.server.waits.append((dict(self.headers), body))
+            plain = self.headers["Host"] == HOSTNAME and self.headers["Content-Type"] == "application/json"
+            if self.server.wake:
+                return self.reply(400 if plain and "Origin" not in self.headers and body == {"tickets": []} else 418)
+        else:
+            self.server.seen.append((dict(self.headers), body))
         if self.server.warmup:
             self.server.warmup -= 1
             self.reply(503)
@@ -186,24 +194,39 @@ def commission(world: World, capsys: pytest.CaptureFixture[str], *argv: str) -> 
     return code, checks
 
 
+def serve_waits(world: World) -> None:
+    config = world.fs / "etc/aztec-agent-mcp-staging/config.toml"
+    config.write_text(config.read_text() + "wake = true\n")
+    world.staging.wake = True
+
+
+def serves_no_waits(world: World) -> None:
+    serve_waits(world)
+    world.staging.wake = False
+
+
 @pytest.mark.parametrize(
-    ("scopes", "names"),
+    ("scopes", "names", "wake"),
     [
-        ("chat:write,channels:history", "off"),
-        ("channels:history, chat:write", "off"),
-        ("chat:write.customize,channels:history,chat:write", "on"),
-        (["channels:history", "chat:write,\tchat:write.customize"], "on"),
+        ("chat:write,channels:history", "off", 401),
+        ("channels:history, chat:write", "off", 400),
+        ("chat:write.customize,channels:history,chat:write", "on", 401),
+        (["channels:history", "chat:write,\tchat:write.customize"], "on", 400),
     ],
 )
 def test_a_healthy_staging_release_passes_every_local_check(
-    world: World, capsys: pytest.CaptureFixture[str], scopes: str | list[str], names: str
+    world: World, capsys: pytest.CaptureFixture[str], scopes: str | list[str], names: str, wake: int
 ) -> None:
     world.scopes = scopes
+    if wake == 400:
+        serve_waits(world)
     for env in ("aztec-agent-mcp", "aztec-agent-mcp-staging"):  # a mirror's temporary file is never a digest
         (world.fs / "etc" / env / "keys/.tmp0").write_text("")
     code, checks = commission(world, capsys)
     assert code == 0, checks
     assert [check["name"] for check in checks] == ["ready", "mcp", "separation", "token"]
+    assert checks[0]["detail"].startswith(f"anonymous 401, wake {wake}; PID {PID} ")
+    assert [(headers.get("Authorization"), body) for headers, body in world.staging.waits] == [(None, {"tickets": []})]
     assert "['channels:history', 'chat:write'" in checks[-1]["detail"]
     assert f"sender names {names};" in checks[-1]["detail"]
     path = "/aztec-agent-mcp-staging/client-keys"
@@ -250,6 +273,10 @@ def repoint(world: World) -> None:
         pytest.param(lambda w: setattr(w, "history", {"ok": True}), "token", "answered ok", id="production-readable"),
         pytest.param(lambda w: setattr(w, "ss", SS.replace("pid=1,", "pid=2,", 1)), "ready", "PID 1", id="holders"),
         pytest.param(repoint, "ready", "does not run fedcba", id="current-moved-without-a-restart"),
+        pytest.param(
+            lambda w: setattr(w.staging, "wake", True), "ready", "HTTP 400, expected 401", id="waits-when-off"
+        ),
+        pytest.param(serves_no_waits, "ready", "HTTP 401, expected 400", id="no-waits-when-on"),
     ],
 )
 def test_a_broken_invariant_fails_its_check_and_stops_the_run(
@@ -288,15 +315,24 @@ def test_secrets_never_reach_the_output(world: World, capsys: pytest.CaptureFixt
     assert KEY not in world.output and TOKEN not in world.output
 
 
-def test_the_public_phase_wants_401_for_an_anonymous_post(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize(("config", "answer", "code"), [(401, 401, 0), (400, 400, 0), (401, 400, 1), (400, 401, 1)])
+def test_the_public_phase_wants_401_for_an_anonymous_post_and_the_wait_the_config_serves(
+    world: World, capsys: pytest.CaptureFixture[str], config: int, answer: int, code: int
+) -> None:
     sent: list[Request] = []
 
     def urlopen(request: Request, timeout: float) -> SimpleNamespace:
         sent.append(request)
+        if request.full_url.endswith("?wake"):
+            return SimpleNamespace(status=answer)
         return SimpleNamespace(status=401 if len(sent) > 1 else 502)  # Caddy before and after its certificate
 
+    if config == 400:
+        serve_waits(world)
     world.urlopen = urlopen  # type: ignore[method-assign]
-    code, checks = commission(world, capsys, "--phase", "public")
-    assert (code, [check["name"] for check in checks]) == (0, ["public"])
-    assert [request.full_url for request in sent] == [f"https://{HOSTNAME}/mcp"] * 2
-    assert not any(request.has_header("Authorization") for request in sent)
+    result, checks = commission(world, capsys, "--phase", "public")
+    assert (result, [(check["name"], check["ok"]) for check in checks]) == (code, [("public", code == 0)])
+    assert (f"HTTP {answer}, expected {config}" if code else f"and to /mcp?wake {config}") in checks[0]["detail"]
+    assert [request.full_url for request in sent] == [f"https://{HOSTNAME}/mcp"] * 2 + [f"https://{HOSTNAME}/mcp?wake"]
+    assert (sent[-1].data, sent[-1].get_header("Content-type")) == (b'{"tickets": []}', "application/json")
+    assert not any(request.has_header("Authorization") or request.has_header("Origin") for request in sent)

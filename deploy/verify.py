@@ -51,15 +51,20 @@ def checks(args: argparse.Namespace, host: Host) -> Iterator[str]:
     config = tomllib.loads((cfg / ("release.toml" if production else "config.toml")).read_text())  # legacy: config.toml
     end = time.monotonic() + 55  # CHECKS prints before 60 s
     hostname = config["public_origin"].removeprefix("https://")
+    # A wait with no ticket: refused as malformed where the config serves waits, unauthenticated where it does not.
+    wake, ticketless = (400 if config.get("wake") is True else 401), json.dumps({"tickets": []}).encode()
 
-    def rpc(method: str, params: Any, headers: dict[str, str], target: str = "", timeout: float = 20) -> Any:
+    def post(path: str, body: bytes, headers: dict[str, str], target: str = "", timeout: float = 20) -> Any:
         kind, _, where = (target or "unix:" + sock).partition(":")
         address = str(host.fs / where.lstrip("/")) if kind == "unix" else where
         conn = (UnixHTTP if kind == "unix" else http.client.HTTPConnection)(address, timeout=timeout)
-        body = {"jsonrpc": "2.0", "method": method} | ({} if params is None else {"id": 1, "params": params})
-        conn.request("POST", "/mcp", json.dumps(body).encode(), {"Host": hostname, **JSON, **headers})
+        conn.request("POST", path, body, {"Host": hostname, **JSON, **headers})
         response = conn.getresponse()  # never follows a redirect
         return response.status, response.headers, response.read(2**20)
+
+    def rpc(method: str, params: Any, headers: dict[str, str], target: str = "", timeout: float = 20) -> Any:
+        body = {"jsonrpc": "2.0", "method": method} | ({} if params is None else {"id": 1, "params": params})
+        return post("/mcp", json.dumps(body).encode(), headers, target, timeout)
 
     def call(method: str, params: Any = None) -> Any:
         status, headers, data = rpc(method, params, auth)
@@ -80,10 +85,13 @@ def checks(args: argparse.Namespace, host: Host) -> Iterator[str]:
     if args.phase == "public":  # anonymous only: no key ever crosses Caddy
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": INIT}).encode()
         until_401(lambda left: host.urlopen(Request(f"https://{hostname}/mcp", body, JSON), timeout=left).status)
-        yield f"anonymous POST to https://{hostname}/mcp got 401"
+        status = host.urlopen(Request(f"https://{hostname}/mcp?wake", ticketless, JSON), timeout=20).status
+        need(status == wake, f"POST /mcp?wake: HTTP {status}, expected {wake}")
+        yield f"anonymous POST to https://{hostname}/mcp got 401, and to /mcp?wake {wake}"
         return
     need(host.run(["/usr/bin/systemctl", "is-active", unit + ".socket"]).strip() == "active", f"{unit}.socket is down")
     until_401(lambda left: rpc("initialize", INIT, {}, timeout=left)[0])
+    need((status := post("/mcp?wake", ticketless, {})[0]) == wake, f"POST /mcp?wake: HTTP {status}, expected {wake}")
     pid = int(host.run(["/usr/bin/systemctl", "show", "-p", "MainPID", "--value", unit + ".service"]) or 0)
     unix = [line for line in host.run(["/usr/bin/ss", "-Hlxp"]).splitlines() if "LISTEN" in line.split()[:2]]
     ours = [line for line in unix if sock in line.split()]  # ss may name one holder twice
@@ -96,7 +104,7 @@ def checks(args: argparse.Namespace, host: Host) -> Iterator[str]:
     need((proc / "cmdline").read_bytes().split(b"\0")[0] == venv.encode(), f"PID {pid} was not started as {venv}")
     current = Path(root, "releases", (host.fs / root[1:] / "current").readlink().name)
     need((cwd := (proc / "cwd").readlink()) == current, f"PID {pid} does not run {current.name}, the current release")
-    yield f"anonymous 401; PID {pid} runs release {cwd.name} and shares {sock} with PID 1 alone"
+    yield f"anonymous 401, wake {wake}; PID {pid} runs release {cwd.name} and shares {sock} with PID 1 alone"
     yield "mcp"
     paginator = host.client("ssm", region_name="eu-west-2").get_paginator("get_parameters_by_path")
     pages = paginator.paginate(Path=f"/{stem}/client-keys", Recursive=False, WithDecryption=True)
