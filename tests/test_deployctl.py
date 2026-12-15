@@ -128,10 +128,11 @@ def write_local(root: Path, **override: str) -> None:
 class FakeError(Exception):
     """Shaped like botocore's ClientError, with a message that may echo a parameter value."""
 
-    def __init__(self, code: str, message: str = "", status: int = 400) -> None:
+    def __init__(self, code: str, message: str = "", status: int = 400, operation: str = "", retries: int = 0) -> None:
         super().__init__(message)
+        self.operation_name = operation
         self.response: dict[str, dict[str, Any]] = {"Error": {"Code": code, "Message": message}}
-        self.response["ResponseMetadata"] = {"HTTPStatusCode": status}
+        self.response["ResponseMetadata"] = {"HTTPStatusCode": status, "RetryAttempts": retries}
 
 
 class FakeSSM:
@@ -525,17 +526,20 @@ def test_an_applied_probe_tells_a_command_never_accepted_from_one_that_failed_an
     argv = ["size-probe", "--env", "staging", "--bytes", "65536"]
     script, _, digest = dry_run(capsys, *argv)
     apply = [*argv, "--apply", "--target", "staging", "--script-sha", digest]
-    host.ssm.fail_send = FakeError("ValidationException", script)
+    host.ssm.fail_send = FakeError("ValidationException", script, operation="SendCommand")
     assert deployctl.main(apply) == 2
     said = capsys.readouterr()
     assert said.err == "deployctl: Run Command refused the command: ValidationException\n" and said.out == ""
-    retried = FakeError("ThrottlingException")
-    retried.response["ResponseMetadata"]["RetryAttempts"] = 1
-    unknown = "deployctl: whether Run Command accepted the command is unknown: apply status\n"
-    for unanswered in (TimeoutError(), FakeError("InternalError", status=500), retried):
+    unknown = "deployctl: whether Run Command accepted the command is unknown: check its command history, then"
+    for unanswered in (
+        TimeoutError(),
+        FakeError("InternalError", status=500, operation="SendCommand"),
+        FakeError("ThrottlingException", operation="SendCommand", retries=1),
+        FakeError("AccessDenied", status=403, operation="AssumeRole"),  # a credential refresh before a resend
+    ):
         host.ssm.fail_send = unanswered
         assert deployctl.main(apply) == 1
-        assert capsys.readouterr().err == f"{unknown}deployctl: {deployctl.code(unanswered)}\n"
+        assert capsys.readouterr().err == f"{unknown} apply status\ndeployctl: {deployctl.code(unanswered)}\n"
     host.ssm.fail_send = None
     host.ssm.invocations = [{"Status": "Failed", "StandardErrorContent": "too large\n"}]
     assert deployctl.main(apply) == 2
@@ -1062,7 +1066,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 536
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 543
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 

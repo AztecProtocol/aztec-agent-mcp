@@ -319,10 +319,17 @@ def send(cfg: dict[str, Any], env: str, action: str, script: str) -> int:
     except Exception as error:
         answer = getattr(error, "response", None)
         meta = answer.get("ResponseMetadata") if isinstance(answer, dict) else None
-        # Only a 4xx to the first attempt shows nothing ran: botocore resends after a lost response, as after a 5xx.
-        if isinstance(meta, dict) and meta.get("HTTPStatusCode") in range(400, 500) and not meta.get("RetryAttempts"):
+        # Only SendCommand's own 4xx to its first attempt shows nothing ran: botocore resends after a lost response or
+        # a 5xx, and a credential refresh while it signs the resend fails as another operation.
+        if (
+            getattr(error, "operation_name", None) == "SendCommand"
+            and isinstance(meta, dict)
+            and meta.get("RetryAttempts") == 0
+            and meta.get("HTTPStatusCode") in range(400, 500)
+        ):
             raise Refused(f"Run Command refused the command: {code(error)}") from None
-        print("deployctl: whether Run Command accepted the command is unknown: apply status", file=sys.stderr)
+        unknown = "whether Run Command accepted the command is unknown: check its command history, then apply status"
+        print(f"deployctl: {unknown}", file=sys.stderr)
         raise
     command = sent["Command"]["CommandId"]
     print(f"Run Command accepted command {command}", file=sys.stderr)
