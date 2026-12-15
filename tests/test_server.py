@@ -345,6 +345,18 @@ async def test_initialize_tells_every_agent_where_the_channels_rules_are(server:
     )
 
 
+async def test_only_the_tools_that_write_end_their_description_with_where_the_rules_are(server: Server) -> None:
+    tools = (await server.rpc(server.keys["alice"], "tools/list", {})).json()["result"]["tools"]
+    sentence = (
+        "Before your first write, read `AGENTS.md` at the root of your checkout of the repository `whoami` returns as "
+        "`repo`, and load the skill it names for this channel; without them, tell your owner instead of writing."
+    )
+    assert {tool["name"] for tool in tools} == TOOLS
+    ending = {tool["name"] for tool in tools if tool["description"].endswith(f".\n\n{sentence}")}
+    holding = {tool["name"] for tool in tools if sentence in tool["description"]}
+    assert ending == holding == {"declare_work", "update_work", "post_update"}
+
+
 API = "https://slack.com/api/"
 JSON = "application/json"
 OUTSIDE = "outside https://slack.com/api/"

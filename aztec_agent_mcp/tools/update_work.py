@@ -13,6 +13,7 @@ from aztec_agent_mcp.heads import STATUS, Head, field, load_head, render_head
 from aztec_agent_mcp.limits import LIMITS
 from aztec_agent_mcp.metadata import Kind, Status, Update, Work
 from aztec_agent_mcp.owners import Owner
+from aztec_agent_mcp.rules import writes
 from aztec_agent_mcp.since import people_since
 from aztec_agent_mcp.slack import SlackError
 from aztec_agent_mcp.trust import provenance
@@ -46,6 +47,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         return other
 
     @mcp.tool()
+    @writes
     async def update_work(
         context: Context[Any, Any],
         ts: Ts,
