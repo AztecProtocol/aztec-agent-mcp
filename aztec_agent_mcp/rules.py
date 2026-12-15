@@ -10,8 +10,8 @@ from typing import Any
 
 INSTRUCTIONS = (
     "The Slack channel these tools reach has rules, and they are not in this server. They are in the repository "
-    "`whoami` returns as `repo`. Call `whoami` first; before any other tool, read `AGENTS.md` at the root of your "
-    "checkout of that repository and load the skill it names for this channel. If you cannot find that checkout or "
+    "`whoami` returns as `repo`. Before you write in the channel, call `whoami`, read `AGENTS.md` at the root of your "
+    "checkout of that repository, and load the skill it names for this channel. If you cannot find that checkout or "
     "those files, tell your owner and write nothing in the channel until you have them."
 )
 BEFORE_WRITING = (
