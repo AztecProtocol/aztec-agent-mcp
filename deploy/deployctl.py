@@ -45,6 +45,7 @@ KIT = ("kit_extract.py", "relctl.py", "sync_keys.py", "verify.py")
 # changing its member makes the mirror withhold this label's key and delete its digest, and commissioning stops.
 COMMISSION = "commission"
 OPT, MAX_BASE64 = "/opt/aztec-agent-mcp-host", 48 * 1024
+PROBE_MAX = 128 * 1024
 # The fetched main itself: a local branch or a fetched tag named origin/main would take precedence over it.
 MAIN = "refs/remotes/origin/main"
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -197,6 +198,22 @@ def frame(head: list[str], files: dict[str, bytes]) -> list[str]:
     return [*framed, f"""printf '%s  %s\\n' '{sha(payload)}' "$d/p.tgz" | sha256sum -c --quiet""", "umask 022"]
 
 
+def probe(head: list[str], size: int) -> list[str]:
+    """Lines whose script, as main joins it, is `size` bytes: filler the host checks arrived whole, then RESULT."""
+
+    def lines(filler: str) -> list[str]:
+        digest = sha(f"{filler}\n".encode())  # a heredoc's body keeps its last line's newline
+        failed = """{ echo 'RESULT {"result":"failed","reason":"the filler arrived altered"}'; exit 1; }"""
+        check = f"sha256sum <<'PAYLOAD' | grep -Fqx '{digest}  -' || {failed}"
+        return [*head, check, filler, "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""]
+
+    least = len("\n".join(lines("")).encode()) + 1
+    if not least <= size <= PROBE_MAX:
+        raise Refused(f"--bytes takes {least} (the smallest probe script for this target) to {PROBE_MAX}")
+    # Base64 of a fixed stream: shaped like a compressed payload, and the same for one size, as --script-sha needs.
+    return lines(base64.b64encode(hashlib.shake_256(b"size-probe").digest(size)).decode()[: size - least])
+
+
 def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], str]:
     """The lines of the script for one host action, and the notes reviewers read beside it."""
     env = args.env
@@ -218,6 +235,8 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
         ask += [f'  /usr/bin/python3 -IB "{kit}" status --env {env}', "else"]
         ask += ["""  echo 'RESULT {"result":"refused","reason":"kit pointer is invalid"}'""", "fi"]
         return [*head, *(line.replace("UNITS", units).replace("STEM", u) for line in STATUS), *ask], ""
+    if args.bytes is not None:
+        return probe(head, args.bytes), ""
     state = host_state(cfg, env)
     expect = ["--lock-fd", "9", "--expect-kit", state["kit"] or "none"]
     bound = [*expect, "--expect-current", state["commit"] or "none"]
@@ -295,8 +314,12 @@ def connect(cfg: dict[str, Any]) -> Any:
 def send(cfg: dict[str, Any], env: str, action: str, script: str) -> int:
     ssm, limit = connect(cfg), "30" if action in ("status", "size-probe") else "900"
     parameters = {"commands": [script], "executionTimeout": [limit]}
-    command = ssm.send_command(InstanceIds=[cfg["instance"]], DocumentName="AWS-RunShellScript", Parameters=parameters)
-    command = command["Command"]["CommandId"]
+    try:
+        sent = ssm.send_command(InstanceIds=[cfg["instance"]], DocumentName="AWS-RunShellScript", Parameters=parameters)
+        command = sent["Command"]["CommandId"]
+    except Exception as error:
+        raise Refused(f"Run Command returned no command id: {code(error)}") from None
+    print(f"Run Command accepted command {command}", file=sys.stderr)
     record = {"command": command, "instance": cfg["instance"], "env": env, "action": action}
     (CACHE / "last-command.json").write_text(json.dumps({**record, "script": sha(script.encode())}) + "\n")
     deadline, invocation = time.monotonic() + 20 * 60, {"Status": "Pending"}
@@ -458,12 +481,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--restart", action="store_true", help="deploy: switch even to the release that runs")
     p.add_argument("--remove", action="store_true", help="icon: the label keeps no icon of its own")
     p.add_argument("--icon", help="icon: one of the server's icons, held by no other label")
-    uses = {"--commit": "build, size-probe, setup, deploy", "--label": "issue, own, icon"}
+    p.add_argument("--bytes", type=int, help="size-probe, with no --commit: send a script of exactly this many bytes")
+    uses = {"--commit": "build, setup, deploy, size-probe without --bytes", "--label": "issue, own, icon"}
     for flag in ("--commit", "--label", "--name", "--user-id"):
         p.add_argument(flag, help=uses.get(flag, "issue, own"))
     args = p.parse_args(argv)
     try:
-        if args.commit is None and args.action in ("build", "size-probe", "setup", "deploy"):
+        if args.bytes is not None and (args.action != "size-probe" or args.commit is not None):
+            raise Refused("--bytes applies to size-probe only, without --commit")
+        if args.commit is None and args.bytes is None and args.action in ("build", "size-probe", "setup", "deploy"):
             raise Refused(f"{args.action} needs --commit")
         if args.restart and args.action != "deploy":
             raise Refused("--restart applies to deploy only")

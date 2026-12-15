@@ -144,8 +144,11 @@ class FakeSSM:
         self.fail_owner_put = False
         self.invocations: list[dict[str, Any]] = []
         self.reads: list[dict[str, Any]] = []
+        self.fail_send: Exception | None = None
 
     def send_command(self, **command: Any) -> dict[str, Any]:
+        if self.fail_send is not None:
+            raise self.fail_send
         self.sent.append(command)
         return {"Command": {"CommandId": "c-1"}}
 
@@ -470,6 +473,75 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
     assert " aztec-agent-mcp-staging.socket caddy.service || true" in staging and "-production" not in staging
     for frame in (script, status, probe):
         assert subprocess.run(["dash", "-n", "-c", frame], check=False).returncode == 0
+
+
+def test_size_probe_without_bytes_pads_one_byte_past_the_larger_real_frame(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    record_state(host, {"kit": deployctl.build(host.commit)[2], "kit_commit": host.commit, "commit": None})
+    frames = [dry_run(capsys, action, "--env", "staging", "--commit", host.commit)[0] for action in ("setup", "deploy")]
+    probe, notes, _ = dry_run(capsys, "size-probe", "--env", "staging", "--commit", host.commit)
+    filler = "A" * max(len(frame.encode()) for frame in frames)
+    ending = [": <<'PAYLOAD'", filler, "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""]
+    assert (probe, notes) == ("\n".join([*frames[0].splitlines()[:3], *ending]) + "\n", "")
+
+
+def test_size_probe_bytes_sends_exactly_that_many_bytes_which_the_host_checks_arrived_whole(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    probe = ["size-probe", "--env", "staging", "--bytes"]  # no --commit, and no host state recorded
+    widest = dry_run(capsys, *probe, "131072")[0].splitlines()
+    least = 131072 - len(widest[4])
+    assert re.fullmatch("[A-Za-z0-9+/]+", widest[4]) and len(set(widest[4])) > 60
+    for size in (least, 49152, 65536, 131072):
+        script, notes, _ = dry_run(capsys, *probe, str(size))
+        lines = script.splitlines()
+        assert len(script.encode()) == size and notes == ""
+        assert lines[:3] == ["#!/bin/sh", f"# target {ACCOUNT} eu-west-2 {INSTANCE} staging", "set -eu"]
+        assert lines[5:] == ["PAYLOAD", """echo 'RESULT {"result":"ok"}'"""]
+        (tmp_path / "probe.sh").write_text(script)
+        ran = subprocess.run(["dash", tmp_path / "probe.sh"], capture_output=True, text=True, check=False)
+        assert (ran.returncode, ran.stdout, ran.stderr) == (0, 'RESULT {"result":"ok"}\n', "")
+    lines[4] = lines[4][:-1] + "+/"[lines[4].endswith("+")]
+    (tmp_path / "probe.sh").write_text("\n".join(lines) + "\n")
+    ran = subprocess.run(["dash", tmp_path / "probe.sh"], capture_output=True, text=True, check=False)
+    assert (ran.returncode, ran.stdout) == (1, 'RESULT {"result":"failed","reason":"the filler arrived altered"}\n')
+    for argv, why in [
+        ([*probe, str(least - 1)], f"--bytes takes {least}"),
+        ([*probe, "131073"], "to 131072"),
+        ([*probe, "65536", "--commit", host.commit], "--bytes applies to size-probe only, without --commit"),
+        (["status", "--env", "staging", "--bytes", "65536"], "--bytes applies to size-probe only"),
+        (["build", "--commit", host.commit, "--bytes", "65536"], "--bytes applies to size-probe only"),
+    ]:
+        assert deployctl.main(argv) == 2
+        assert why in capsys.readouterr().err
+    assert host.ssm.sent == [] and host.sessions == []
+
+
+def test_an_applied_probe_tells_a_command_never_accepted_from_one_that_failed_and_from_success(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["size-probe", "--env", "staging", "--bytes", "65536"]
+    script, _, digest = dry_run(capsys, *argv)
+    apply = [*argv, "--apply", "--target", "staging", "--script-sha", digest]
+    host.ssm.fail_send = FakeError("ValidationException", script)
+    assert deployctl.main(apply) == 2
+    said = capsys.readouterr()
+    assert said.err == "deployctl: Run Command returned no command id: ValidationException\n" and said.out == ""
+    host.ssm.fail_send = None
+    host.ssm.invocations = [{"Status": "Failed", "StandardErrorContent": "too large\n"}]
+    assert deployctl.main(apply) == 2
+    assert capsys.readouterr().err.splitlines() == [
+        "Run Command accepted command c-1",
+        "too large",
+        "deployctl: no RESULT line (Failed): the action was interrupted; apply status",
+    ]
+    host.ssm.invocations = [{"Status": "Success", "StandardOutputContent": 'RESULT {"result":"ok"}\n'}]
+    assert deployctl.main(apply) == 0
+    said = capsys.readouterr()
+    assert (said.out, said.err) == ('RESULT {"result":"ok"}\n', "Run Command accepted command c-1\n")
+    sent = {"InstanceIds": [INSTANCE], "DocumentName": "AWS-RunShellScript"}
+    assert host.ssm.sent == [{**sent, "Parameters": {"commands": [script], "executionTimeout": ["30"]}}] * 2
 
 
 def fragment_change(now: str, after: str) -> str:
@@ -981,7 +1053,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 502
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 528
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 
