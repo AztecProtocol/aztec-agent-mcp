@@ -518,6 +518,17 @@ async def test_a_wait_is_refused_before_its_body_is_read(
         assert exchange.headers["allow"] == "POST"
 
 
+async def test_a_wait_that_carries_an_agent_key_is_refused_before_its_body_is_read(
+    woken: Server, fake: FakeSlack
+) -> None:
+    head(fake, "alice")
+    body = json.dumps({"tickets": list((await watch(woken)).values())}).encode()
+    exchange = Exchange(body)
+    request = scope(content_length=str(len(body)), authorization="Bearer an-agent-key")
+    await hub_of(woken).serve(request, exchange.receive, exchange.send)
+    assert (exchange.status, exchange.read, hub_of(woken).waits) == (400, 0, set())
+
+
 async def test_a_repeated_content_length_is_refused(woken: Server) -> None:
     exchange = Exchange(b"{}")
     request = scope()
