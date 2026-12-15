@@ -13,16 +13,24 @@ LABEL = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 SECRET = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
-def authenticated_label(header: str, directory: Path) -> str | None:
+def digest(directory: Path, label: str) -> str | None:
+    """The key digest on record for a label that already matched LABEL, read now; None when it has none."""
+    try:
+        return (directory / label).read_text().strip()
+    except FileNotFoundError:
+        return None
+
+
+def authenticated_label(header: str, directory: Path) -> tuple[str, str] | None:
+    """The label of a valid bearer key, and the digest on record it matched."""
     scheme, _, token = header.partition(" ")
     label, _, secret = token.partition(".")
     if scheme.lower() != "bearer" or not LABEL.fullmatch(label) or not SECRET.fullmatch(secret):
         return None
-    try:
-        expected = (directory / label).read_text().strip()
-    except FileNotFoundError:
+    expected = digest(directory, label)
+    if expected is None:
         return None
-    return label if hmac.compare_digest(hashlib.sha256(secret.encode()).hexdigest(), expected) else None
+    return (label, expected) if hmac.compare_digest(hashlib.sha256(secret.encode()).hexdigest(), expected) else None
 
 
 def issue(directory: Path, label: str) -> str:

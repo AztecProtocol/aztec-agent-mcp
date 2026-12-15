@@ -38,15 +38,16 @@ def create_app(config: Config, identity: Identity, slack: Slack, clock: Callable
             if scope["path"] != "/mcp":
                 return await PlainTextResponse("Not found", status_code=404)(scope, receive, send)
             headers = Headers(scope=scope)
-            label = authenticated_label(headers.get("authorization", ""), config.keys_dir)
-            if label is None:
+            authenticated = authenticated_label(headers.get("authorization", ""), config.keys_dir)
+            if authenticated is None:
                 denied = PlainTextResponse(
                     "Agent credential required",
                     status_code=401,
                     headers={"WWW-Authenticate": f'Bearer realm="{NAME}"', "Cache-Control": "no-store"},
                 )
                 return await denied(scope, receive, send)
-            scope.setdefault("state", {})["agent_label"] = label
+            state = scope.setdefault("state", {})
+            state["agent_label"], state["agent_digest"] = authenticated
         await transport(scope, receive, send)
 
     return app

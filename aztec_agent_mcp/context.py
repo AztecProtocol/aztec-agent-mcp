@@ -40,3 +40,12 @@ def caller(context: Context[Any, Any]) -> str:
         raise ToolError("Tools are served over HTTP only.")
     label: str = request.state.agent_label
     return label
+
+
+def caller_digest(context: Context[Any, Any]) -> str:
+    """The digest on record that the key of this request matched when it arrived."""
+    request = context.request_context.request
+    if request is None:
+        raise ToolError("Tools are served over HTTP only.")
+    digest: str = request.state.agent_digest
+    return digest
