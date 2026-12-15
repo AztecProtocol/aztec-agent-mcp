@@ -29,6 +29,7 @@ from mcp.types import TextContent
 
 import aztec_agent_mcp.tools
 from aztec_agent_mcp.keys import issue
+from aztec_agent_mcp.rules import INSTRUCTIONS
 from dev.serve import ORIGIN, VIOLATION_EXIT
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -97,6 +98,7 @@ async def exercise(url: str, keys: dict[str, str], child: subprocess.Popen[bytes
         for client in (alice, bob):
             names = {tool.name for tool in (await client.list_tools()).tools}
             check(names == TOOLS, f"unexpected tools: {sorted(names)}")
+            check(client.instructions == INSTRUCTIONS, f"initialize gave the instructions {client.instructions!r}")
         me = await call(bob, "whoami")
         check(me["label"] == "bob" and me["owner"]["user_id"] == "UBOB1", f"whoami answered {me!r}")
         post = await call(alice, "send_message", text="smoke: hello")

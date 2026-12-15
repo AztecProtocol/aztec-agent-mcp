@@ -13,6 +13,7 @@ from aztec_agent_mcp import VERSION
 from aztec_agent_mcp.config import Config
 from aztec_agent_mcp.context import ToolContext
 from aztec_agent_mcp.keys import authenticated_label
+from aztec_agent_mcp.rules import INSTRUCTIONS
 from aztec_agent_mcp.slack import Identity, Slack
 from aztec_agent_mcp.tools import Tools, register_all
 
@@ -20,7 +21,7 @@ NAME = "agents-azteczkvm"
 
 
 def create_app(config: Config, identity: Identity, slack: Slack, clock: Callable[[], float] = time.time) -> ASGIApp:
-    mcp = Tools(NAME, version=VERSION)
+    mcp = Tools(NAME, instructions=INSTRUCTIONS, version=VERSION)
     register_all(mcp, ToolContext(config, identity, slack, clock))
     transport = mcp.streamable_http_app(
         stateless_http=True,
