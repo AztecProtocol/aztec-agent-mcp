@@ -475,8 +475,8 @@ def deploy(env: Env, commit: str, payload: Path | None, restart: bool = False) -
         raise Refused("refused", "less than 400 MB free")
     if env.name == "production" and (error := slack(env)):  # before the service that runs is touched
         raise Refused("refused", f"slack: {error}; nothing changed")
-    if not sealed(release) and (mem := available()) < 400:
-        raise Refused("refused", f"{mem} MB of memory available; a build needs 400 and the host has no swap")
+    if not sealed(release) and (mem := lasting(400)) < 400:
+        raise Refused("refused", f"{mem} MB of memory at most for 10 s; a build needs 400 and the host has no swap")
     sh("systemctl", "start", f"{env.unit}-keys.service")
     if not (env.cfg / "keys/commission").is_file():
         raise Refused("refused", "no commission key digest for this environment; issue it first")
@@ -518,6 +518,16 @@ def slack(env: Env, token: str | None = None) -> str | None:
 def available() -> int:
     found = re.search(r"^MemAvailable:\s+(\d+) kB$", Path("/proc/meminfo").read_text(), re.M)
     return int(found[1]) // 1024 if found else 0
+
+
+def lasting(need: int, seconds: int = 10) -> int:
+    """The most MB available over `seconds`, read each second until `need` is met. Timers with the default accuracy
+    elapse in the same second, so both key mirrors hold memory together for about a second each minute."""
+    best = available()
+    while best < need and seconds:
+        time.sleep(1)
+        best, seconds = max(best, available()), seconds - 1
+    return best
 
 
 def adopt(env: Env, commit: str) -> str:

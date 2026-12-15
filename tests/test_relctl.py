@@ -64,6 +64,8 @@ class Host:
         self.active: set[str] = set()
         self.printed = ""
         self.memory = 2048
+        self.readings: list[int] = []  # what `available` reads before `memory`, one per read
+        self.clock = 0.0  # relctl's monotonic clock, moved only by its sleeps
         self.production = relctl.Env("production", root)
         self.enabled: set[str] = set()
         self.loaded: str | None = None  # production's upstream as Caddy last loaded it
@@ -248,6 +250,12 @@ class Host:
         self.asked.append(Path(env.cfg, "slack-bot-token").read_text().strip() if token is None else token)
         return "invalid_auth" if "slack" in self.fail else self.answers.get(self.asked[-1])
 
+    def available(self) -> int:
+        return self.readings.pop(0) if self.readings else self.memory
+
+    def sleep(self, seconds: float) -> None:
+        self.clock += seconds
+
     def restarts(self) -> int:
         return self.calls.count(("systemctl", "restart", "caddy.service"))
 
@@ -275,7 +283,8 @@ def stand_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "root"
     interpreter = tmp_path / "python3.12"
     interpreter.touch()
     seams: dict[str, Any] = {"sh": host.sh, "verify": host.verify, "probe": host.probe, "slack": host.slack}
-    seams |= {"socket": SimpleNamespace(socket=Closed), "available": lambda: host.memory}
+    seams |= {"socket": SimpleNamespace(socket=Closed), "available": host.available}
+    seams |= {"time": SimpleNamespace(monotonic=lambda: host.clock, sleep=host.sleep)}
     ssm = SimpleNamespace(client=lambda *_, **__: SimpleNamespace(get_parameter=host.get_parameter))
     seams |= {"importlib": SimpleNamespace(import_module=lambda _: ssm)}
     seams |= {"OWNER": (os.getuid(), os.getgid()), "INTERPRETER": os.path.realpath(interpreter)}
@@ -627,6 +636,16 @@ def test_a_production_deploy_refuses_before_writing_anything(host: Host, fault: 
         host.production.units.glob(f"{PRODUCTION}.*")
     )
     assert host.served() and host.loaded == "tcp"
+
+
+def test_a_build_waits_out_a_dip_in_memory_and_refuses_a_shortage_that_lasts_10_s(host: Host) -> None:
+    setup(host)
+    host.readings = [392, 395]  # both key mirrors running, as in the same second each minute
+    assert (ship(host, A)["result"], host.clock) == ("deployed", 2)
+    host.readings, host.memory = [380, 391], 385
+    refused = ship(host, B)
+    assert (refused["result"], refused["commit"], host.clock) == ("refused", A, 12)
+    assert refused["reason"].startswith("391 MB") and not (host.staging.rel / "releases" / B).exists()
 
 
 def test_a_deploy_adopts_while_caddy_routes_elsewhere_even_with_legacy_down(host: Host) -> None:
