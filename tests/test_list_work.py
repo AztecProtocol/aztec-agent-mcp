@@ -10,6 +10,7 @@ import pytest
 
 from aztec_agent_mcp.config import Config
 from aztec_agent_mcp.tickets import Ticket, Tickets
+from aztec_agent_mcp.wake import WAKE
 from dev.fake_slack import APP_ID, BOT_ID, BOT_USER, EPOCH, WORKSPACE, FakeSlack
 from tests.conftest import CHANNEL, ORIGIN, Server, serving
 from tests.support import REACH, head, ours, work
@@ -138,7 +139,7 @@ async def waking(fake: FakeSlack, config: Config, monkeypatch: pytest.MonkeyPatc
 
 
 def read(config: Config, watch: str) -> Ticket | None:
-    return Tickets(CHANNEL, config.keys_dir).verify(watch)
+    return Tickets(CHANNEL, config.keys_dir, int(WAKE["ticket_seconds"])).verify(watch)
 
 
 async def test_with_wake_each_own_open_head_carries_a_ticket_at_its_latest_reply(

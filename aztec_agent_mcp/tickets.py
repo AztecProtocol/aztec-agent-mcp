@@ -15,7 +15,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from aztec_agent_mcp import keys
-from aztec_agent_mcp.wake import WAKE
 
 VERSION = "w1"
 # [0-9], never \d: a digit of another script must not read as one.
@@ -35,10 +34,11 @@ class Ticket:
 
 
 class Tickets:
-    def __init__(self, channel: str, keys_dir: Path, wall: Callable[[], float] = time.time) -> None:
+    def __init__(self, channel: str, keys_dir: Path, lifetime: int, wall: Callable[[], float] = time.time) -> None:
         self._key = secrets.token_bytes(32)
         self._channel = channel
         self._keys_dir = keys_dir
+        self._lifetime = lifetime
         self._wall = wall
 
     def _mac(self, fields: tuple[str, ...], digest: str) -> str:
@@ -53,7 +53,7 @@ class Tickets:
                 return {}
         except (OSError, ValueError):
             return {}
-        expiry = str(int(self._wall()) + WAKE["ticket_seconds"])
+        expiry = str(int(self._wall()) + self._lifetime)
         tickets = {}
         for head, cursor in cursors.items():
             if TS.fullmatch(head) and TS.fullmatch(cursor):

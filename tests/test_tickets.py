@@ -38,7 +38,7 @@ def minted(tickets: Tickets, keys_dir: Path, label: str = "alice", cursor: str =
 
 
 def test_a_ticket_carries_its_fields_and_a_128_bit_mac(keys_dir: Path) -> None:
-    tickets = Tickets(CHANNEL, keys_dir, Wall())
+    tickets = Tickets(CHANNEL, keys_dir, LIFETIME, Wall())
     ticket = minted(tickets, keys_dir)
     assert ticket.startswith(f"w1:alice:{HEAD}:{REPLY}:{int(NOW) + LIFETIME}:")
     assert len(ticket.rpartition(":")[2]) == 22 and ticket.isascii()
@@ -46,7 +46,7 @@ def test_a_ticket_carries_its_fields_and_a_128_bit_mac(keys_dir: Path) -> None:
 
 
 def test_no_ticket_unless_the_key_file_still_holds_the_digest_that_authenticated(keys_dir: Path) -> None:
-    tickets = Tickets(CHANNEL, keys_dir, Wall())
+    tickets = Tickets(CHANNEL, keys_dir, LIFETIME, Wall())
     assert tickets.mint("alice", "0" * 64, {HEAD: REPLY}) == {}
     assert tickets.mint("carol", "0" * 64, {HEAD: REPLY}) == {}
     on_record = digest(keys_dir, "alice")
@@ -59,7 +59,7 @@ def test_no_ticket_unless_the_key_file_still_holds_the_digest_that_authenticated
 
 def test_a_ticket_expires_after_four_hours(keys_dir: Path) -> None:
     wall = Wall()
-    tickets = Tickets(CHANNEL, keys_dir, wall)
+    tickets = Tickets(CHANNEL, keys_dir, LIFETIME, wall)
     ticket = minted(tickets, keys_dir)
     wall.now += LIFETIME - 1
     assert tickets.verify(ticket) is not None
@@ -68,7 +68,7 @@ def test_a_ticket_expires_after_four_hours(keys_dir: Path) -> None:
 
 
 def test_a_rotated_or_removed_key_refuses_its_labels_tickets_and_no_other(keys_dir: Path) -> None:
-    tickets = Tickets(CHANNEL, keys_dir, Wall())
+    tickets = Tickets(CHANNEL, keys_dir, LIFETIME, Wall())
     alice, bob = minted(tickets, keys_dir), minted(tickets, keys_dir, "bob")
     (keys_dir / "alice").unlink()
     assert tickets.verify(alice) is None
@@ -81,12 +81,12 @@ def test_a_rotated_or_removed_key_refuses_its_labels_tickets_and_no_other(keys_d
 
 
 def test_a_ticket_binds_its_process_and_channel(keys_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    ticket = minted(Tickets(CHANNEL, keys_dir, Wall()), keys_dir)
-    assert Tickets(CHANNEL, keys_dir, Wall()).verify(ticket) is None
+    ticket = minted(Tickets(CHANNEL, keys_dir, LIFETIME, Wall()), keys_dir)
+    assert Tickets(CHANNEL, keys_dir, LIFETIME, Wall()).verify(ticket) is None
     monkeypatch.setattr(secrets, "token_bytes", lambda n: b"k" * n)
-    shared = minted(Tickets(CHANNEL, keys_dir, Wall()), keys_dir)
-    assert Tickets(CHANNEL, keys_dir, Wall()).verify(shared) is not None
-    assert Tickets("C0CRSD5JM3J", keys_dir, Wall()).verify(shared) is None
+    shared = minted(Tickets(CHANNEL, keys_dir, LIFETIME, Wall()), keys_dir)
+    assert Tickets(CHANNEL, keys_dir, LIFETIME, Wall()).verify(shared) is not None
+    assert Tickets("C0CRSD5JM3J", keys_dir, LIFETIME, Wall()).verify(shared) is None
 
 
 def altered(ticket: str) -> list[str]:
@@ -118,7 +118,7 @@ def altered(ticket: str) -> list[str]:
 
 
 def test_a_forged_or_altered_ticket_is_refused(keys_dir: Path) -> None:
-    tickets = Tickets(CHANNEL, keys_dir, Wall())
+    tickets = Tickets(CHANNEL, keys_dir, LIFETIME, Wall())
     ticket = minted(tickets, keys_dir)
     for forged in [*altered(ticket), ticket + "\n", " " + ticket, ticket.replace(":", "\u2236")]:
         assert tickets.verify(forged) is None, forged
@@ -126,4 +126,4 @@ def test_a_forged_or_altered_ticket_is_refused(keys_dir: Path) -> None:
 
 @pytest.mark.parametrize("value", [HOSTILE, *NOT_ONE_LINE, "", None, 1, ["w1"], {"w1": 1}, b"w1:alice", 1.5, True])
 def test_anything_but_a_minted_ticket_is_refused(keys_dir: Path, value: object) -> None:
-    assert Tickets(CHANNEL, keys_dir, Wall()).verify(value) is None
+    assert Tickets(CHANNEL, keys_dir, LIFETIME, Wall()).verify(value) is None
