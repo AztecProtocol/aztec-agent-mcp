@@ -1,0 +1,638 @@
+"""The waiter, run as its own process the way an owner's machine runs it: against the real app on loopback, or a
+scripted server, with a fake `codex` on PATH and the interpreter `WAITER_PYTHON` names (CI runs this file on 3.9)."""
+
+import asyncio
+import contextlib
+import dataclasses
+import fcntl
+import hashlib
+import itertools
+import json
+import os
+import re
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import uvicorn
+
+from aztec_agent_mcp.app import Server as Uvicorn
+from aztec_agent_mcp.app import create_app
+from aztec_agent_mcp.config import Config
+from aztec_agent_mcp.keys import issue
+from aztec_agent_mcp.slack import ICON_MAP, Slack, identify
+from aztec_agent_mcp.wake import WAKE, Hub
+from dev import serve
+from dev.fake_slack import FakeSlack
+from tests.conftest import CHANNEL, TOKEN, Server
+from tests.support import HOSTILE, NOT_ONE_LINE, OWNERS, head, write_owners
+
+pytestmark = pytest.mark.anyio
+ROOT = Path(__file__).resolve().parent.parent
+WAITER = ROOT / "waiter"
+PYTHON = os.environ.get("WAITER_PYTHON", sys.executable)
+SESSION = "3f2b8c1e-5d4a-4e6f-9a7b-1c2d3e4f5a6b"
+OTHER_SESSION = "9e8d7c6b-5a49-4382-a1b0-c9d8e7f6a5b4"
+QUEUE = [
+    "queue",
+    "--thread",
+    SESSION,
+    "--message",
+    "Your news waiter ended: a card you voice may have news, or the waiter stopped. "
+    "Call list_work now and follow the wake rule.",
+]
+# The waiter's own numbers, which the program's description states; the server's are WAKE.
+PINNED = {
+    "TICKETS_MAX": 16,
+    "ANSWER_MAX_BYTES": 4096,
+    "REQUEST_SECONDS": 35.0,
+    "REFUSED_SPREAD_SECONDS": 600.0,
+    "RENEW_MARGIN_SECONDS": 60.0,
+    "RENEW_SPREAD_SECONDS": 600.0,
+    "OUTAGE_SECONDS": 600.0,
+    "BACKOFF_MIN_SECONDS": 2.0,
+    "BACKOFF_MAX_SECONDS": 60.0,
+    "RETRY_AFTER_MAX_SECONDS": 60.0,
+    "STOPPING_SECONDS": 5.0,
+    "QUEUE_SECONDS": 15.0,
+}
+# The same rules on a clock tests can wait out.
+FAST = {
+    "REQUEST_GAP_SECONDS": 0.05,
+    "BACKOFF_MIN_SECONDS": 0.05,
+    "BACKOFF_MAX_SECONDS": 0.2,
+    "JITTER_SECONDS": 0.05,
+    "STOPPING_SECONDS": 0.1,
+    "REFUSED_SPREAD_SECONDS": 0.3,
+    "OUTAGE_SECONDS": 5.0,
+    "QUEUE_SECONDS": 5.0,
+}
+QUICK = {"hold_seconds": 0.5, "history_gap_seconds": 0.05, "replies_gap_seconds": 0.05}
+# Runs the waiter with module constants replaced; "fraction" fixes where every random draw lands in its range.
+SHIM = """
+import json, sys
+sys.path.insert(0, sys.argv.pop(1))
+import wait_news
+changes = json.loads(sys.argv.pop(1))
+fraction = changes.pop("fraction", None)
+if fraction is not None:
+    wait_news.uniform = lambda low, high: low + (high - low) * fraction
+for name, value in changes.items():
+    assert hasattr(wait_news, name), name
+    setattr(wait_news, name, value)
+sys.exit(wait_news.main())
+"""
+CODEX = """#!{python} -I
+import json, os, pathlib, sys, time
+home = pathlib.Path(os.environ["FAKE_CODEX"])
+with open(home / "calls", "a") as calls:
+    calls.write(json.dumps(sys.argv[1:]) + "\\n")
+(home / "started").touch()
+while not (home / "release").exists():
+    time.sleep(0.01)
+sys.exit(int((home / "status").read_text()))
+"""
+LOG_LINE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{12}\+00:00 [a-z]+( [a-z0-9]+)*")
+
+
+async def until(condition: Callable[[], bool], seconds: float = 5) -> None:
+    async with asyncio.timeout(seconds):
+        while not condition():  # noqa: ASYNC110 - a process and a lock file have no event to wait on
+            await asyncio.sleep(0.01)
+
+
+@dataclass
+class Run:
+    process: asyncio.subprocess.Process
+
+    @property
+    def running(self) -> bool:
+        return self.process.returncode is None
+
+    async def done(self, seconds: float = 10) -> tuple[int | None, list[str]]:
+        """Its exit and output; stdin stays as the test left it."""
+        assert self.process.stdout is not None and self.process.stderr is not None
+        reading = asyncio.gather(self.process.stdout.read(), self.process.stderr.read(), self.process.wait())
+        out, err, _ = await asyncio.wait_for(reading, seconds)
+        assert err == b""
+        return self.process.returncode, out.decode().splitlines()
+
+
+@dataclass
+class Machine:
+    """An owner's machine: its own temp dir, a fake `codex` on PATH, and every waiter it started."""
+
+    root: Path
+    processes: list[asyncio.subprocess.Process] = field(default_factory=list)
+
+    @property
+    def temp(self) -> Path:
+        return self.root / "tmp"
+
+    @property
+    def codex(self) -> Path:
+        return self.root / "codex"
+
+    @property
+    def locks(self) -> Path:
+        return self.temp / f"aztec-agents-wake-{os.getuid()}"
+
+    def calls(self) -> list[list[str]]:
+        calls = self.codex / "calls"
+        return [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+
+    async def spawn(
+        self,
+        url: str,
+        tickets: Iterable[str],
+        *,
+        session: str = SESSION,
+        codex: bool = False,
+        args: Iterable[str] = (),
+        stdin: bytes | None = None,
+        keep_stdin: bool = False,
+        **changes: float,
+    ) -> Run:
+        command = [PYTHON, "-I", str(self.root / "shim.py"), str(WAITER), json.dumps({**FAST, **changes})]
+        command += ["--url", url, "--session", session, *(["--codex-thread", session] if codex else []), *args]
+        env = {"PATH": f"{self.root / 'bin'}:{os.environ['PATH']}", "TMPDIR": str(self.temp)}
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={**env, "FAKE_CODEX": str(self.codex)},
+            start_new_session=True,
+        )
+        self.processes.append(process)
+        assert process.stdin is not None
+        process.stdin.write(stdin if stdin is not None else "".join(f"{t}\n" for t in tickets).encode())
+        await process.stdin.drain()
+        if not keep_stdin:
+            process.stdin.close()
+        return Run(process)
+
+    def lock_file(self, url: str, ts: str, label: str = "alice", session: str = SESSION) -> Path:
+        key = "\0".join((url, session, label, ts))
+        return self.locks / (hashlib.sha256(key.encode()).hexdigest() + ".lock")
+
+    def held(self, url: str, ts: str) -> bool:
+        """Whether a waiter holds that card's lock: taking it ourselves fails."""
+        path = self.lock_file(url, ts)
+        if not path.exists():
+            return False
+        with self.holding(url, ts, wait=False) as taken:
+            return not taken
+
+    def released(self, url: str, ts: str) -> bool:
+        """Whether a waiter took that card's lock, which alone creates its file, and has let it go."""
+        return self.lock_file(url, ts).exists() and not self.held(url, ts)
+
+    @contextlib.contextmanager
+    def holding(self, url: str, ts: str, wait: bool = True) -> Iterator[bool]:
+        fd = os.open(self.lock_file(url, ts), os.O_RDWR)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            except BlockingIOError:
+                yield False
+                return
+            yield True
+        finally:
+            os.close(fd)
+
+
+@pytest.fixture
+async def machine(anyio_backend: str, tmp_path: Path) -> AsyncIterator[Machine]:
+    machine = Machine(tmp_path)
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "codex").write_text(CODEX.format(python=sys.executable))
+    (tmp_path / "bin" / "codex").chmod(0o755)
+    machine.codex.mkdir()
+    (machine.codex / "status").write_text("0")
+    (machine.codex / "release").touch()
+    machine.temp.mkdir(mode=0o700)
+    (tmp_path / "shim.py").write_text(SHIM)
+    try:
+        yield machine
+    finally:
+        for process in machine.processes:
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                await process.wait()
+
+
+@dataclass
+class Live:
+    server: Server
+    hub: Hub | None
+    url: str
+
+
+@asynccontextmanager
+async def live(fake: FakeSlack, config: Config, wake: bool = True, **numbers: float) -> AsyncIterator[Live]:
+    """The real app on a loopback port of its own, presenting that port's Host as the public one, as Caddy does."""
+    config = dataclasses.replace(config, wake=wake, public_origin=serve.ORIGIN)
+    keys = {label: issue(config.keys_dir, label) for label in ("alice", "bob")}
+    write_owners(config.owners_dir, OWNERS)
+    async with httpx.AsyncClient(transport=fake.transport) as upstream:
+        identity = await identify(TOKEN, upstream)
+        slack = Slack(TOKEN, CHANNEL, upstream, named=identity.named, icons=config.owners_dir / ICON_MAP)
+        hub = Hub(config, identity, slack, numbers={**WAKE, **QUICK, **numbers}) if wake else None
+        app = create_app(config, identity, slack, clock=fake.now, hub=hub)
+        with socket.create_server(("127.0.0.1", 0)) as sock:
+            port = sock.getsockname()[1]
+            shimmed = serve.loopback_host_shim(app, port)
+            server = Uvicorn(uvicorn.Config(shimmed, log_level="warning", timeout_graceful_shutdown=1), hub)
+            serving = asyncio.ensure_future(server.serve(sockets=[sock]))
+            try:
+                await until(lambda: server.started)
+                async with httpx.AsyncClient(base_url=serve.ORIGIN, transport=httpx.ASGITransport(app=app)) as http:
+                    yield Live(Server(http, config.keys_dir, keys, hub), hub, f"http://127.0.0.1:{port}/mcp?wake")
+            finally:
+                server.should_exit = True
+                await asyncio.wait_for(serving, 5)
+
+
+def waits(running: Live) -> int:
+    assert running.hub is not None
+    return len(running.hub.waits)
+
+
+async def watch(running: Live) -> list[str]:
+    """The tickets list_work gives alice now."""
+    heads = (await running.server.call("alice", "list_work"))["heads"]
+    return [item["watch"] for item in heads if "watch" in item]
+
+
+def person(fake: FakeSlack, thread: str) -> None:
+    fake.add("a person's reply", user="UBOB1", thread_ts=thread)
+
+
+def close(fake: FakeSlack, ts: str) -> None:
+    fake.messages[ts]["metadata"]["event_payload"]["status"] = "cancelled"
+
+
+def forged(ts: str, label: str = "alice", expiry: int = 4_102_444_800) -> str:
+    """Shaped like a ticket, which is all the waiter can check; no server takes it."""
+    return f"w1:{label}:{ts}:{ts}:{expiry}:{'A' * 22}"
+
+
+TICKET = forged("1796746001.000001")
+
+
+async def outcomes(runs: dict[str, Run]) -> dict[str, tuple[int | None, list[str]]]:
+    return dict(zip(runs, await asyncio.gather(*(run.done() for run in runs.values())), strict=True))
+
+
+Reply = bytes | Callable[[asyncio.StreamWriter], Awaitable[None]]
+
+
+def response(status: int, body: bytes = b"", reason: str = "OK", **headers: str) -> bytes:
+    lines = [f"HTTP/1.1 {status} {reason}", f"Content-Length: {len(body)}", "Connection: close"]
+    lines += [f"{name.replace('_', '-')}: {value}" for name, value in headers.items()]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+
+
+def answer(news: list[str], gone: tuple[str, ...] = ()) -> bytes:
+    return response(200, json.dumps({"news": news, "gone": list(gone)}).encode())
+
+
+async def hang(writer: asyncio.StreamWriter) -> None:
+    await asyncio.sleep(3600)
+
+
+async def dribble(writer: asyncio.StreamWriter) -> None:
+    writer.write(b"HTTP/1.1 200 OK\r\n")
+    while True:
+        writer.write(b"X")
+        await writer.drain()
+        await asyncio.sleep(0.05)
+
+
+async def hang_up(writer: asyncio.StreamWriter) -> None:
+    return None
+
+
+@asynccontextmanager
+async def scripted(*replies: Reply) -> AsyncIterator[tuple[str, list[tuple[float, bytes]]]]:
+    """A server that answers each request with the next reply, the last one repeating; its URL and what it got."""
+    script = list(replies)
+    got: list[tuple[float, bytes]] = []
+    tasks: set[asyncio.Task[Any]] = set()
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        tasks.add(task)
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            length = re.search(rb"(?i)\r\ncontent-length: *([0-9]+)", head)
+            body = await reader.readexactly(int(length.group(1))) if length else b""
+            got.append((time.monotonic(), body))
+            reply = script.pop(0) if len(script) > 1 else script[0]
+            if isinstance(reply, bytes):
+                writer.write(reply)
+                await writer.drain()
+            else:
+                await reply(writer)
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    try:
+        yield f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/mcp?wake", got
+    finally:
+        server.close()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+# Against the real app.
+
+
+async def test_news_ends_it_with_only_the_news_lines_and_its_log_holds_times_and_codes(
+    machine: Machine, fake: FakeSlack, config: Config
+) -> None:
+    mine = head(fake, "alice")
+    head(fake, "alice")
+    log = machine.root / "wake.log"
+    async with live(fake, config) as running:
+        run = await machine.spawn(running.url, await watch(running), args=["--log", str(log)])
+        await until(lambda: waits(running) == 1)
+        person(fake, mine)
+        assert await run.done() == (0, [f"news {mine}", "exit 0 news"])
+    # Without --codex-thread it never queues.
+    assert machine.calls() == []
+    lines = log.read_text().splitlines()
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600
+    assert all(LOG_LINE.fullmatch(line) for line in lines) and mine.split(".")[0] not in log.read_text()
+    events = [line.split(" ", 1)[1] for line in lines]
+    assert (events[0], events[-3:]) == ("start 2 2", ["status 200", "answer 1 0", "exit 0"])
+
+
+async def test_with_a_codex_thread_it_lets_go_of_its_cards_then_queues_once(
+    machine: Machine, fake: FakeSlack, config: Config
+) -> None:
+    mine = head(fake, "alice")
+    (machine.codex / "release").unlink()
+    async with live(fake, config) as running:
+        first = await machine.spawn(running.url, await watch(running), codex=True)
+        await until(lambda: waits(running) == 1)
+        person(fake, mine)
+        await until((machine.codex / "started").exists)
+        # A replacement of the same session, armed while the queue call runs, takes the card and waits.
+        replacement = await machine.spawn(running.url, await watch(running), codex=True)
+        await until(lambda: waits(running) == 1)
+        assert first.running and machine.held(running.url, mine)
+        (machine.codex / "release").touch()
+        assert await first.done() == (0, [f"news {mine}", "exit 0 news"])
+        assert replacement.running and machine.calls() == [QUEUE]
+
+
+async def test_a_gone_card_is_dropped_and_let_go_and_every_card_gone_ends_it_without_a_queue(
+    machine: Machine, fake: FakeSlack, config: Config
+) -> None:
+    first, second = head(fake, "alice"), head(fake, "alice")
+    async with live(fake, config) as running:
+        run = await machine.spawn(running.url, await watch(running), codex=True)
+        await until(lambda: waits(running) == 1)
+        close(fake, first)
+        await until(lambda: machine.released(running.url, first))
+        assert run.running and machine.held(running.url, second)
+        close(fake, second)
+        assert await run.done() == (2, [f"gone {first}", f"gone {second}", "exit 2 gone"])
+    assert machine.calls() == []
+
+
+async def test_a_second_waiter_of_the_session_exits_3_while_another_sessions_waits_too(
+    machine: Machine, fake: FakeSlack, config: Config
+) -> None:
+    mine = head(fake, "alice")
+    async with live(fake, config) as running:
+        tickets = await watch(running)
+        await machine.spawn(running.url, tickets, codex=True)
+        await until(lambda: waits(running) == 1)
+        second = await machine.spawn(running.url, tickets, codex=True)
+        assert await second.done() == (3, [f"watched {mine}", "exit 3 watched"])
+        await machine.spawn(running.url, tickets, session=OTHER_SESSION)
+        await until(lambda: waits(running) == 2)
+    assert machine.calls() == []
+
+
+@pytest.mark.parametrize("cause", ["rotated key", "wake off"])
+async def test_a_refused_waiter_lets_go_before_its_spread_then_exits_4_and_queues(
+    machine: Machine, fake: FakeSlack, config: Config, cause: str
+) -> None:
+    mine = head(fake, "alice")
+    async with live(fake, config, wake=cause != "wake off") as running:
+        tickets = await watch(running) if running.hub is not None else [forged(mine)]
+        run = await machine.spawn(running.url, tickets, codex=True, REFUSED_SPREAD_SECONDS=0.5, fraction=1.0)
+        if running.hub is not None:
+            await until(lambda: waits(running) == 1)
+            (running.server.keys_dir / "alice").write_text("0" * 64 + "\n")
+        await until(lambda: machine.released(running.url, mine))
+        assert run.running
+        assert await run.done() == (4, ["exit 4 refused"])
+    assert machine.calls() == [QUEUE]
+
+
+async def test_a_refused_waiter_whose_session_took_every_card_meanwhile_exits_3_without_a_queue(
+    machine: Machine, fake: FakeSlack, config: Config
+) -> None:
+    mine = head(fake, "alice")
+    async with live(fake, config, wake=False) as running:
+        run = await machine.spawn(running.url, [forged(mine)], codex=True, REFUSED_SPREAD_SECONDS=0.5, fraction=1.0)
+        await until(lambda: machine.released(running.url, mine))
+        assert run.running
+        with machine.holding(running.url, mine):
+            assert await run.done() == (3, ["exit 3 watched"])
+    assert machine.calls() == []
+
+
+async def test_it_ends_for_renewal_before_its_earliest_ticket_expires(
+    machine: Machine, fake: FakeSlack, config: Config
+) -> None:
+    head(fake, "alice")
+    (machine.codex / "status").write_text("1")
+    async with live(fake, config, ticket_seconds=3, hold_seconds=10) as running:
+        tickets = await watch(running)
+        run = await machine.spawn(running.url, tickets, codex=True, RENEW_MARGIN_SECONDS=1.0, RENEW_SPREAD_SECONDS=1.0)
+        # The hold outlasts the renewal: the request in flight is cut short.
+        assert await run.done() == (6, ["queue-failed", "exit 6 renew"])
+        ended = time.time()
+    expiry = int(tickets[0].split(":")[4])
+    assert expiry - 2.1 <= ended <= expiry - 0.5
+    assert machine.calls() == [QUEUE]
+
+
+# Against a scripted server.
+
+
+async def test_rate_limits_restarts_and_failures_are_retried_after_their_delay_and_jitter(machine: Machine) -> None:
+    ts = "1796746001.000001"
+    replies: list[Reply] = [
+        response(429, retry_after="99999"),
+        response(503, retry_after="1"),
+        response(502),
+        hang_up,
+        answer([ts]),
+    ]
+    async with scripted(*replies) as (url, got):
+        tickets = [forged(f"17967460{n:02}.000001") for n in range(1, 18)]
+        run = await machine.spawn(url, tickets, RETRY_AFTER_MAX_SECONDS=0.5, JITTER_SECONDS=0.2, fraction=1.0)
+        assert await run.done() == (0, [f"news {ts}", "exit 0 news"])
+    gaps = [later - earlier for (earlier, _), (later, _) in itertools.pairwise(got)]
+    # Retry-After capped, plus jitter; the restart delay plus jitter; then a backoff that grows.
+    expected = [0.5 + 0.2, 0.1 + 0.2, 0.05, 0.1]
+    assert all(want <= gap < want + 0.5 for gap, want in zip(gaps, expected, strict=True)), gaps
+    # At most sixteen tickets go out; the rest stay on the agent's slow timer.
+    assert {len(json.loads(body)["tickets"]) for _, body in got} == {16}
+
+
+async def test_no_answer_for_its_outage_limit_ends_it_with_a_queue(machine: Machine) -> None:
+    async with (
+        scripted(hang_up) as (hangs_up, first),
+        scripted(hang) as (never_answers, second),
+        scripted(dribble) as (dribbles, third),
+    ):
+        started = time.monotonic()
+        silent = {"hangs up": hangs_up, "never answers": never_answers, "dribbles": dribbles}
+        ticket = [forged("1796746001.000001")]
+        runs = {
+            why: await machine.spawn(url, ticket, codex=True, OUTAGE_SECONDS=1.0, REQUEST_SECONDS=0.3)
+            for why, url in silent.items()
+        }
+        assert await outcomes(runs) == dict.fromkeys(silent, (5, ["exit 5 outage"]))
+        assert time.monotonic() - started < 2.5 and min(len(first), len(second), len(third)) >= 2
+    assert machine.calls() == [QUEUE] * 3
+
+
+UNTRUSTED = {
+    "a redirect": (response(302, location="http://127.0.0.1:9/mcp?wake"), "redirect"),
+    "a hostile redirect": (response(301, reason=HOSTILE, location="https://evil.example/"), "redirect"),
+    "news of a head it did not send": (answer(["1796746999.000001"]), "answer"),
+    "a head twice": (answer([], ("1796746001.000001", "1796746001.000001")), "answer"),
+    "news and gone at once": (answer(["1796746001.000001"], ("1796746001.000001",)), "answer"),
+    "another key": (response(200, b'{"news": [], "gone": [], "text": "x"}'), "answer"),
+    "a key twice": (response(200, b'{"news": [], "news": ["1796746001.000001"], "gone": []}'), "answer"),
+    "text": (response(200, HOSTILE.encode()), "answer"),
+    "deep nesting": (response(200, b"[" * 5000), "answer"),
+    "too long": (response(200, json.dumps({"news": [], "gone": [" " * 4096]}).encode()), "answer"),
+    "another status": (response(418, HOSTILE.encode(), reason=HOSTILE), "status"),
+}
+
+
+async def test_an_answer_it_will_not_trust_ends_it_with_fixed_words(machine: Machine) -> None:
+    async with contextlib.AsyncExitStack() as stack:
+        servers = {why: await stack.enter_async_context(scripted(reply)) for why, (reply, _) in UNTRUSTED.items()}
+        runs = {why: await machine.spawn(url, [TICKET], codex=True) for why, (url, _) in servers.items()}
+        assert await outcomes(runs) == {
+            why: (1, [f"error {word}", "exit 1 error"]) for why, (_, word) in UNTRUSTED.items()
+        }
+        assert {why: len(got) for why, (_, got) in servers.items()} == dict.fromkeys(UNTRUSTED, 1)
+    assert machine.calls() == []
+
+
+# Before any request.
+
+
+async def test_a_url_it_must_not_post_to_ends_it_at_once(machine: Machine) -> None:
+    urls = [
+        "http://mcp.invalid/mcp?wake",
+        "http://10.0.0.1/mcp?wake",
+        "https://mcp.invalid/other?wake",
+        "https://mcp.invalid/mcp?wake=1",
+        "https://mcp.invalid/mcp",
+        "https://user:secret@mcp.invalid/mcp?wake",
+        "https://mcp.invalid/mcp?wake#x",
+        "https://mcp.invalid:99999/mcp?wake",
+        "ftp://mcp.invalid/mcp?wake",
+        HOSTILE,
+        *NOT_ONE_LINE,
+    ]
+    runs = {url: await machine.spawn(url, [TICKET]) for url in urls}
+    assert await outcomes(runs) == dict.fromkeys(urls, (1, ["error url", "exit 1 error"]))
+
+
+async def test_bad_tickets_or_arguments_end_it_with_fixed_words(machine: Machine) -> None:
+    tickets = [
+        b"",
+        TICKET[:-1].encode(),
+        f"{TICKET}\n{forged('1796746002.000001', 'bob')}".encode(),
+        f"{TICKET}\n{TICKET[:-1]}B".encode(),
+        TICKET.replace("17967", "\u0661\u0667967").encode(),
+        HOSTILE.encode(),
+        *(TICKET.replace("alice", f"al{bad}ice").encode() for bad in NOT_ONE_LINE),
+    ]
+    arguments = [
+        ["--session", HOSTILE],
+        *(["--session", bad] for bad in NOT_ONE_LINE),
+        ["--codex-thread", "not-a-uuid"],
+        ["--codex-thread", OTHER_SESSION],
+        ["--max-hours", "4"],
+        ["--url"],
+    ]
+    async with scripted(hang) as (url, got):
+        runs = {repr(stdin): await machine.spawn(url, [], stdin=stdin) for stdin in tickets}
+        runs |= {repr(args): await machine.spawn(url, [TICKET], args=args) for args in arguments}
+        runs["stdin left open"] = await machine.spawn(url, [TICKET], keep_stdin=True, STDIN_SECONDS=0.3)
+        expected = {repr(stdin): (1, ["error tickets", "exit 1 error"]) for stdin in tickets}
+        expected["stdin left open"] = (1, ["error tickets", "exit 1 error"])
+        expected |= {repr(args): (1, ["error arguments", "exit 1 error"]) for args in arguments}
+        assert await outcomes(runs) == expected
+        assert got == []
+
+
+@pytest.mark.parametrize("unsafe", ["a link", "open to others", "a link to the log", "a pipe for the log"])
+async def test_an_unsafe_lock_directory_or_log_ends_it(machine: Machine, unsafe: str) -> None:
+    log = machine.root / "wake.log"
+    if unsafe == "a link":
+        (machine.root / "elsewhere").mkdir(mode=0o700)
+        machine.locks.symlink_to(machine.root / "elsewhere")
+    elif unsafe == "open to others":
+        machine.locks.mkdir()
+        machine.locks.chmod(0o755)
+    elif unsafe == "a link to the log":
+        log.symlink_to(machine.root / "elsewhere.log")
+    else:
+        os.mkfifo(log)
+    async with scripted(hang) as (url, got):
+        run = await machine.spawn(url, [TICKET], args=["--log", str(log)])
+        word = "locks" if unsafe in ("a link", "open to others") else "log"
+        assert await run.done() == (1, [f"error {word}", "exit 1 error"])
+        assert got == []
+
+
+async def test_its_numbers_and_a_cohorts_renewals_between_660_and_60_s_before_the_earliest_expiry() -> None:
+    expiry = 4_000_000_000
+    code = (
+        "import json, sys; sys.path.insert(0, sys.argv[1]); import wait_news as w; "
+        f"print(json.dumps({{'at': [w.renew_at([{expiry + 100}, {expiry}]) for _ in range(500)], "
+        f"'numbers': {{name: getattr(w, name) for name in {sorted(PINNED)!r}}}}}))"
+    )
+    process = await asyncio.create_subprocess_exec(PYTHON, "-I", "-c", code, str(WAITER), stdout=subprocess.PIPE)
+    out, _ = await asyncio.wait_for(process.communicate(), 30)
+    assert process.returncode == 0
+    result = json.loads(out)
+    assert result["numbers"] == PINNED
+    at = result["at"]
+    assert all(expiry - 660 <= each <= expiry - 60 for each in at)
+    assert max(at) - min(at) > 400 and len(set(at)) == len(at)
+    assert PINNED["TICKETS_MAX"] == WAKE["tickets_max"]
+    assert PINNED["REQUEST_SECONDS"] > WAKE["hold_seconds"]
+    assert PINNED["REFUSED_SPREAD_SECONDS"] == WAKE["renewal_spread_seconds"]
