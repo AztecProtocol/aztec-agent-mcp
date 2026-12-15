@@ -54,6 +54,8 @@ REQUEST_GAP_SECONDS = 1.0
 REFUSED_SPREAD_SECONDS = 600.0
 RENEW_MARGIN_SECONDS = 60.0
 RENEW_SPREAD_SECONDS = 600.0
+# The server's ticket lifetime: a waiter never runs longer, whatever expiry a ticket claims.
+TICKET_SECONDS = 14400
 OUTAGE_SECONDS = 600.0
 BACKOFF_MIN_SECONDS = 2.0
 BACKOFF_MAX_SECONDS = 60.0
@@ -67,6 +69,8 @@ QUEUE_MESSAGE = (
 )
 WORDS = {0: "news", 1: "error", 2: "gone", 3: "watched", 4: "refused", 5: "outage", 6: "renew"}
 QUEUED = frozenset({0, 4, 5, 6})
+# Statuses logged as themselves; any other is logged by its class only, so the log holds no number the server chose.
+STATUSES = frozenset({200, 401, 403, 408, 429, 503})
 LOOPBACK = frozenset({"127.0.0.1", "::1"})
 # The shape the server mints: w1:<label>:<head ts>:<cursor ts>:<expiry>:<mac>.
 TICKET = re.compile(
@@ -118,7 +122,9 @@ def late(signum: int, frame: Any) -> None:
 
 @contextlib.contextmanager
 def deadline(seconds: float) -> Iterator[None]:
-    """Raises Late in the block once `seconds` pass, whatever it waits on: a socket timeout bounds only one read."""
+    """Raises Late in the block once `seconds` pass, interrupting any read or connect (a socket timeout bounds one read
+    only); a name lookup in progress ends when the resolver gives up."""
+    # Zero would disarm the timer instead of firing it.
     signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.001))
     try:
         yield
@@ -128,7 +134,8 @@ def deadline(seconds: float) -> Iterator[None]:
 
 def renew_at(expiries: list[int]) -> float:
     """When to end for renewal, by the wall clock, spread so a cohort armed together does not renew together."""
-    return min(expiries) - RENEW_MARGIN_SECONDS - uniform(0, RENEW_SPREAD_SECONDS)
+    earliest = min(min(expiries), time.time() + TICKET_SECONDS)
+    return earliest - RENEW_MARGIN_SECONDS - uniform(0, RENEW_SPREAD_SECONDS)
 
 
 def read_tickets(data: bytes) -> list[Card]:
@@ -157,7 +164,7 @@ def read_tickets(data: bytes) -> list[Card]:
     return list(cards.values())[:TICKETS_MAX]
 
 
-def target(url: str) -> tuple[bool, str, int | None]:
+def target(url: str) -> tuple[bool, str, int]:
     """Whether the URL is https, its host and port; only `/mcp?wake`, and plain http only on loopback."""
     if not (url.isascii() and url.isprintable()) or " " in url or "#" in url:
         raise Failure("url")
@@ -169,11 +176,12 @@ def target(url: str) -> tuple[bool, str, int | None]:
     except ValueError:
         raise Failure("url") from None
     secure = parts.scheme == "https"
-    if not host or parts.username is not None or parts.password is not None:
+    if not host or port == 0 or parts.username is not None or parts.password is not None:
         raise Failure("url")
     if parts.path != "/mcp" or parts.query != "wake" or not (secure or (parts.scheme == "http" and host in LOOPBACK)):
         raise Failure("url")
-    return secure, host, port
+    # Always explicit: given no port, http.client splits an IPv6 host at its last colon.
+    return secure, host, port or (443 if secure else 80)
 
 
 def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -184,8 +192,6 @@ def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def answer(data: bytes, sent: set[str]) -> tuple[set[str], set[str]]:
     """The heads with news and the heads gone; any other shape, or a head this waiter did not send, is refused."""
-    if len(data) > ANSWER_MAX_BYTES:
-        raise Failure("answer")
     try:
         value = json.loads(data.decode("ascii"), object_pairs_hook=unique)
     except (ValueError, RecursionError):
@@ -206,6 +212,21 @@ def answer(data: bytes, sent: set[str]) -> tuple[set[str], set[str]]:
     return news, gone
 
 
+def read_answer(response: http.client.HTTPResponse) -> bytes:
+    """A 200's body, framed by exactly one Content-Length within the cap: http.client reads a chunked body without
+    bound (a negative chunk size reads to the end of the stream)."""
+    lengths = response.headers.get_all("Content-Length") or []
+    length = response.length
+    if response.getheader("Transfer-Encoding") is not None or len(lengths) != 1 or length is None:
+        raise Failure("answer")
+    if length > ANSWER_MAX_BYTES:
+        raise Failure("answer")
+    data = response.read(length)
+    if len(data) != length:
+        raise Transport("connection")
+    return data
+
+
 def seconds(value: str | None, ceiling: float) -> float:
     return min(float(value), ceiling) if value is not None and value.isascii() and value.isdigit() else ceiling
 
@@ -222,7 +243,7 @@ class Log:
         except OSError:
             raise Failure("log") from None
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             os.close(fd)
             raise Failure("log")
         self.fd = fd
@@ -236,7 +257,8 @@ class Log:
 
 
 def lock_directory() -> int:
-    """Our own 0700 directory in the temp dir, opened without following a link, so nobody else places a lock in it."""
+    """Our own 0700 directory in the temp dir, opened without following a link and checked through that descriptor.
+    Another uid that takes the name first in a shared temp dir makes every waiter of ours refuse to start."""
     try:
         path = os.path.join(tempfile.gettempdir(), f"aztec-agents-wake-{os.getuid()}")
         with contextlib.suppress(FileExistsError):
@@ -304,7 +326,10 @@ class Waiter:
         self.log = Log(args.log)
         self.cards: list[Card] = []
         self.directory = -1
-        self.context: ssl.SSLContext | None = None
+        # Not create_default_context: it writes TLS session secrets wherever SSLKEYLOGFILE points.
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.context.load_default_certs()
         self.end = 0.0
         self.answered = 0.0
 
@@ -360,7 +385,7 @@ class Waiter:
                 self.pause(uniform(BACKOFF_MIN_SECONDS, self.backoff(failures)))
                 failures += 1
                 continue
-            self.log("status", status)
+            self.log("status", status if status in STATUSES else f"{status // 100}xx")
             if status == 200:
                 news, gone = answer(data, {card.head for card in self.cards})
                 self.answered, failures = time.monotonic(), 0
@@ -378,10 +403,13 @@ class Waiter:
                     return 2
             elif status in (401, 403):
                 return self.refused()
-            elif status in (429, 503):
+            elif status == 429:
+                # A server holding its caps is up: this counts as an answer, so the waiter retries until renewal.
                 self.answered, failures = time.monotonic(), 0
-                delay = seconds(retry_after, RETRY_AFTER_MAX_SECONDS) if status == 429 else STOPPING_SECONDS
-                self.pause(delay + uniform(0, JITTER_SECONDS))
+                self.pause(seconds(retry_after, RETRY_AFTER_MAX_SECONDS) + uniform(0, JITTER_SECONDS))
+            elif status == 503:
+                # Sent while the server stops: a restart follows, so nothing but 503s for the outage limit is an outage.
+                self.pause(STOPPING_SECONDS + uniform(0, JITTER_SECONDS))
             elif status == 408 or 500 <= status < 600:
                 self.pause(uniform(BACKOFF_MIN_SECONDS, self.backoff(failures)))
                 failures += 1
@@ -402,21 +430,25 @@ class Waiter:
         return float(min(BACKOFF_MAX_SECONDS, BACKOFF_MIN_SECONDS * 2 ** min(failures, 16)))
 
     def post(self, budget: float) -> tuple[int, str | None, bytes]:
+        """Status, Retry-After and, for a 200 only, the body: no other answer's body is read."""
         body = json.dumps({"tickets": [card.ticket for card in self.cards]}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json", "Connection": "close"}
-        connection: http.client.HTTPConnection
-        if self.secure:
-            self.context = self.context or ssl.create_default_context()
-            connection = http.client.HTTPSConnection(
-                self.host, self.port, timeout=REQUEST_SECONDS, context=self.context
-            )
-        else:
-            connection = http.client.HTTPConnection(self.host, self.port, timeout=REQUEST_SECONDS)
+        connection: http.client.HTTPConnection | None = None
         try:
             with deadline(budget):
+                if self.secure:
+                    connection = http.client.HTTPSConnection(
+                        self.host, self.port, timeout=REQUEST_SECONDS, context=self.context
+                    )
+                else:
+                    connection = http.client.HTTPConnection(self.host, self.port, timeout=REQUEST_SECONDS)
                 connection.request("POST", "/mcp?wake", body, headers)
                 response = connection.getresponse()
-                return response.status, response.getheader("Retry-After"), response.read(ANSWER_MAX_BYTES + 1)
+                try:
+                    data = read_answer(response) if response.status == 200 else b""
+                    return response.status, response.getheader("Retry-After"), data
+                finally:
+                    response.close()
         except Late:
             raise Transport("timeout") from None
         except ssl.SSLError:
@@ -424,18 +456,20 @@ class Waiter:
         except (OSError, http.client.HTTPException):
             raise Transport("connection") from None
         finally:
-            connection.close()
+            if connection is not None:
+                connection.close()
 
     def refused(self) -> int:
         """Let go, wait out a random spread, then exit 3 if a waiter of this session took every card meanwhile."""
         held = list(self.cards)
         self.release(held)
         time.sleep(uniform(0, REFUSED_SPREAD_SECONDS))
-        taken = [lock(self.directory, self.name(card)) for card in held]
-        for fd in taken:
+        for card in held:
+            fd = lock(self.directory, self.name(card))
             if fd is not None:
                 os.close(fd)
-        return 3 if all(fd is None for fd in taken) else 4
+                return 4
+        return 3
 
     def finish(self, code: int) -> int:
         self.release(self.cards)

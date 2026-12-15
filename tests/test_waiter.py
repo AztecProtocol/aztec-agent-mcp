@@ -65,6 +65,7 @@ PINNED = {
     "RETRY_AFTER_MAX_SECONDS": 60.0,
     "STOPPING_SECONDS": 5.0,
     "QUEUE_SECONDS": 15.0,
+    "TICKET_SECONDS": 14400,
 }
 # The same rules on a clock tests can wait out.
 FAST = {
@@ -80,7 +81,25 @@ FAST = {
 QUICK = {"hold_seconds": 0.5, "history_gap_seconds": 0.05, "replies_gap_seconds": 0.05}
 # Runs the waiter with module constants replaced; "fraction" fixes where every random draw lands in its range.
 SHIM = """
-import json, sys
+import ipaddress, json, os, socket, sys
+
+# Nothing a waiter does in a test leaves loopback; an attempt shows on stderr, which every test requires empty.
+def local(host):
+    try:
+        return ipaddress.ip_address(str(host).split("%")[0]).is_loopback
+    except ValueError:
+        return False
+
+def refuse(what):
+    os.write(2, ("blocked " + what + "\\n").encode())
+    raise OSError("blocked")
+
+lookup, connect = socket.getaddrinfo, socket.socket.connect
+socket.getaddrinfo = lambda host, *rest, **named: lookup(host, *rest, **named) if local(host) else refuse("lookup")
+socket.socket.connect = lambda sock, address: (
+    connect(sock, address) if sock.family not in (socket.AF_INET, socket.AF_INET6) or local(address[0])
+    else refuse("connect")
+)
 sys.path.insert(0, sys.argv.pop(1))
 import wait_news
 changes = json.loads(sys.argv.pop(1))
@@ -292,6 +311,18 @@ def forged(ts: str, label: str = "alice", expiry: int = 4_102_444_800) -> str:
 TICKET = forged("1796746001.000001")
 
 
+async def snippet(code: str, isolated: bool = True, env: dict[str, str] | None = None) -> Any:
+    """What `code` prints as JSON, run on the waiter's interpreter with `json` imported and the waiter as `w`."""
+    prelude = "import json, sys; sys.path.insert(0, sys.argv[1]); import wait_news as w\n"
+    flags = ["-I"] if isolated else ["-s"]
+    process = await asyncio.create_subprocess_exec(
+        PYTHON, *flags, "-c", prelude + code, str(WAITER), stdout=subprocess.PIPE, env=env
+    )
+    out, _ = await asyncio.wait_for(process.communicate(), 30)
+    assert process.returncode == 0
+    return json.loads(out)
+
+
 async def outcomes(runs: dict[str, Run]) -> dict[str, tuple[int | None, list[str]]]:
     return dict(zip(runs, await asyncio.gather(*(run.done() for run in runs.values())), strict=True))
 
@@ -325,8 +356,19 @@ async def hang_up(writer: asyncio.StreamWriter) -> None:
     return None
 
 
+def holding(head: bytes) -> Callable[[asyncio.StreamWriter], Awaitable[None]]:
+    """Sends a status and headers, then never the body they announce."""
+
+    async def reply(writer: asyncio.StreamWriter) -> None:
+        writer.write(head)
+        await writer.drain()
+        await asyncio.sleep(3600)
+
+    return reply
+
+
 @asynccontextmanager
-async def scripted(*replies: Reply) -> AsyncIterator[tuple[str, list[tuple[float, bytes]]]]:
+async def scripted(*replies: Reply, host: str = "127.0.0.1") -> AsyncIterator[tuple[str, list[tuple[float, bytes]]]]:
     """A server that answers each request with the next reply, the last one repeating; its URL and what it got."""
     script = list(replies)
     got: list[tuple[float, bytes]] = []
@@ -352,9 +394,10 @@ async def scripted(*replies: Reply) -> AsyncIterator[tuple[str, list[tuple[float
         finally:
             writer.close()
 
-    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    server = await asyncio.start_server(handle, host, 0)
+    netloc = f"[{host}]" if ":" in host else host
     try:
-        yield f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/mcp?wake", got
+        yield f"http://{netloc}:{server.sockets[0].getsockname()[1]}/mcp?wake", got
     finally:
         server.close()
         for task in tasks:
@@ -376,7 +419,6 @@ async def test_news_ends_it_with_only_the_news_lines_and_its_log_holds_times_and
         await until(lambda: waits(running) == 1)
         person(fake, mine)
         assert await run.done() == (0, [f"news {mine}", "exit 0 news"])
-    # Without --codex-thread it never queues.
     assert machine.calls() == []
     lines = log.read_text().splitlines()
     assert stat.S_IMODE(log.stat().st_mode) == 0o600
@@ -504,48 +546,104 @@ async def test_rate_limits_restarts_and_failures_are_retried_after_their_delay_a
     assert {len(json.loads(body)["tickets"]) for _, body in got} == {16}
 
 
-async def test_no_answer_for_its_outage_limit_ends_it_with_a_queue(machine: Machine) -> None:
-    async with (
-        scripted(hang_up) as (hangs_up, first),
-        scripted(hang) as (never_answers, second),
-        scripted(dribble) as (dribbles, third),
-    ):
-        started = time.monotonic()
-        silent = {"hangs up": hangs_up, "never answers": never_answers, "dribbles": dribbles}
-        ticket = [forged("1796746001.000001")]
-        runs = {
-            why: await machine.spawn(url, ticket, codex=True, OUTAGE_SECONDS=1.0, REQUEST_SECONDS=0.3)
-            for why, url in silent.items()
-        }
-        assert await outcomes(runs) == dict.fromkeys(silent, (5, ["exit 5 outage"]))
-        assert time.monotonic() - started < 2.5 and min(len(first), len(second), len(third)) >= 2
-    assert machine.calls() == [QUEUE] * 3
-
-
-UNTRUSTED = {
-    "a redirect": (response(302, location="http://127.0.0.1:9/mcp?wake"), "redirect"),
-    "a hostile redirect": (response(301, reason=HOSTILE, location="https://evil.example/"), "redirect"),
-    "news of a head it did not send": (answer(["1796746999.000001"]), "answer"),
-    "a head twice": (answer([], ("1796746001.000001", "1796746001.000001")), "answer"),
-    "news and gone at once": (answer(["1796746001.000001"], ("1796746001.000001",)), "answer"),
-    "another key": (response(200, b'{"news": [], "gone": [], "text": "x"}'), "answer"),
-    "a key twice": (response(200, b'{"news": [], "news": ["1796746001.000001"], "gone": []}'), "answer"),
-    "text": (response(200, HOSTILE.encode()), "answer"),
-    "deep nesting": (response(200, b"[" * 5000), "answer"),
-    "too long": (response(200, json.dumps({"news": [], "gone": [" " * 4096]}).encode()), "answer"),
-    "another status": (response(418, HOSTILE.encode(), reason=HOSTILE), "status"),
+SILENT: dict[str, Reply] = {
+    "hangs up": hang_up,
+    "never answers": hang,
+    "dribbles": dribble,
+    "cuts its answer short": answer([])[:-3],
+    "only says it is stopping": response(503, retry_after="0"),
 }
+
+
+async def test_no_useful_answer_for_its_outage_limit_ends_it_with_a_queue(machine: Machine) -> None:
+    async with contextlib.AsyncExitStack() as stack:
+        started = time.monotonic()
+        servers = {why: await stack.enter_async_context(scripted(reply)) for why, reply in SILENT.items()}
+        runs = {
+            why: await machine.spawn(url, [TICKET], codex=True, OUTAGE_SECONDS=1.0, REQUEST_SECONDS=0.3)
+            for why, (url, _) in servers.items()
+        }
+        assert await outcomes(runs) == dict.fromkeys(SILENT, (5, ["exit 5 outage"]))
+        assert time.monotonic() - started < 2.5 and all(len(got) >= 2 for _, got in servers.values())
+    assert machine.calls() == [QUEUE] * len(SILENT)
+
+
+async def test_a_refusal_is_acted_on_without_waiting_for_the_body_it_announces(machine: Machine) -> None:
+    async with scripted(holding(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\n")) as (url, got):
+        run = await machine.spawn(url, [TICKET], codex=True, REQUEST_SECONDS=5.0)
+        assert await asyncio.wait_for(run.done(), 2) == (4, ["exit 4 refused"])
+    assert len(got) == 1 and machine.calls() == [QUEUE]
+
+
+def untrusted(elsewhere: str) -> dict[str, tuple[Reply, str]]:
+    ts = "1796746001.000001"
+    redirect = f"HTTP/1.1 307 Temporary Redirect\r\nLocation: {elsewhere}\r\nContent-Length: 9\r\n\r\n".encode()
+    chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n-1\r\n" + b"x" * 65536
+    return {
+        "a redirect": (response(302, location=elsewhere), "redirect"),
+        "a hostile redirect": (response(301, reason=HOSTILE, location="https://evil.example/"), "redirect"),
+        "a redirect that holds its body": (holding(redirect), "redirect"),
+        "news of a head it did not send": (answer(["1796746999.000001"]), "answer"),
+        "a head twice": (answer([], (ts, ts)), "answer"),
+        "news and gone at once": (answer([ts], (ts,)), "answer"),
+        "another key": (response(200, b'{"news": [], "gone": [], "text": "x"}'), "answer"),
+        "a key twice": (response(200, f'{{"news": [], "news": ["{ts}"], "gone": []}}'.encode()), "answer"),
+        "text": (response(200, HOSTILE.encode()), "answer"),
+        "deep nesting": (response(200, b"[" * 4000), "answer"),
+        "too long": (response(200, json.dumps({"news": [], "gone": [" " * 4096]}).encode()), "answer"),
+        "chunked, with a negative size": (chunked, "answer"),
+        "two lengths": (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}", "answer"),
+        "no length": (b'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{"news": [], "gone": []}', "answer"),
+        "another status": (response(418, HOSTILE.encode(), reason=HOSTILE), "status"),
+    }
 
 
 async def test_an_answer_it_will_not_trust_ends_it_with_fixed_words(machine: Machine) -> None:
     async with contextlib.AsyncExitStack() as stack:
-        servers = {why: await stack.enter_async_context(scripted(reply)) for why, (reply, _) in UNTRUSTED.items()}
-        runs = {why: await machine.spawn(url, [TICKET], codex=True) for why, (url, _) in servers.items()}
-        assert await outcomes(runs) == {
-            why: (1, [f"error {word}", "exit 1 error"]) for why, (_, word) in UNTRUSTED.items()
+        elsewhere, followed = await stack.enter_async_context(scripted(answer([])))
+        cases = untrusted(elsewhere)
+        servers = {why: await stack.enter_async_context(scripted(reply)) for why, (reply, _) in cases.items()}
+        logs = {why: machine.root / f"{n}.log" for n, why in enumerate(cases)}
+        runs = {
+            why: await machine.spawn(url, [TICKET], codex=True, args=["--log", str(logs[why])])
+            for why, (url, _) in servers.items()
         }
-        assert {why: len(got) for why, (_, got) in servers.items()} == dict.fromkeys(UNTRUSTED, 1)
+        assert await outcomes(runs) == {why: (1, [f"error {word}", "exit 1 error"]) for why, (_, word) in cases.items()}
+        assert {why: len(got) for why, (_, got) in servers.items()} == dict.fromkeys(cases, 1) and followed == []
     assert machine.calls() == []
+    lines = [line for log in logs.values() for line in log.read_text().splitlines()]
+    assert all(LOG_LINE.fullmatch(line) for line in lines)
+    assert "status 4xx" in logs["another status"].read_text() and "418" not in "".join(lines)
+
+
+async def test_an_ipv6_url_keeps_its_host_whole_and_its_default_port(machine: Machine) -> None:
+    urls = {
+        "https://[::1]/mcp?wake": [True, "::1", 443],
+        "http://[::1]/mcp?wake": [False, "::1", 80],
+        "https://[2001:db8::abcd]/mcp?wake": [True, "2001:db8::abcd", 443],
+        "https://mcp.invalid/mcp?wake": [True, "mcp.invalid", 443],
+        "https://mcp.invalid:0/mcp?wake": "url",
+        "http://127.0.0.1:0/mcp?wake": "url",
+    }
+    code = (
+        "def parsed(url):\n"
+        "    try:\n"
+        "        return list(w.target(url))\n"
+        "    except w.Failure as failure:\n"
+        "        return failure.word\n"
+        f"print(json.dumps({{url: parsed(url) for url in {sorted(urls)!r}}}))"
+    )
+    assert await snippet(code) == urls
+    try:
+        server = scripted(answer(["1796746001.000001"]), host="::1")
+        url, _ = await server.__aenter__()
+    except OSError:
+        pytest.skip("no IPv6 loopback here")
+    try:
+        run = await machine.spawn(url, [TICKET])
+        assert await run.done() == (0, ["news 1796746001.000001", "exit 0 news"])
+    finally:
+        await server.__aexit__(None, None, None)
 
 
 # Before any request.
@@ -598,7 +696,9 @@ async def test_bad_tickets_or_arguments_end_it_with_fixed_words(machine: Machine
         assert got == []
 
 
-@pytest.mark.parametrize("unsafe", ["a link", "open to others", "a link to the log", "a pipe for the log"])
+@pytest.mark.parametrize(
+    "unsafe", ["a link", "open to others", "a link to the log", "a pipe for the log", "a log others can read"]
+)
 async def test_an_unsafe_lock_directory_or_log_ends_it(machine: Machine, unsafe: str) -> None:
     log = machine.root / "wake.log"
     if unsafe == "a link":
@@ -609,8 +709,11 @@ async def test_an_unsafe_lock_directory_or_log_ends_it(machine: Machine, unsafe:
         machine.locks.chmod(0o755)
     elif unsafe == "a link to the log":
         log.symlink_to(machine.root / "elsewhere.log")
-    else:
+    elif unsafe == "a pipe for the log":
         os.mkfifo(log)
+    else:
+        log.write_text("")
+        log.chmod(0o644)
     async with scripted(hang) as (url, got):
         run = await machine.spawn(url, [TICKET], args=["--log", str(log)])
         word = "locks" if unsafe in ("a link", "open to others") else "log"
@@ -618,21 +721,26 @@ async def test_an_unsafe_lock_directory_or_log_ends_it(machine: Machine, unsafe:
         assert got == []
 
 
-async def test_its_numbers_and_a_cohorts_renewals_between_660_and_60_s_before_the_earliest_expiry() -> None:
-    expiry = 4_000_000_000
+async def test_its_numbers_and_a_cohorts_renewals_between_660_and_60_s_before_the_earliest_expiry(
+    tmp_path: Path,
+) -> None:
     code = (
-        "import json, sys; sys.path.insert(0, sys.argv[1]); import wait_news as w; "
-        f"print(json.dumps({{'at': [w.renew_at([{expiry + 100}, {expiry}]) for _ in range(500)], "
-        f"'numbers': {{name: getattr(w, name) for name in {sorted(PINNED)!r}}}}}))"
+        "import time; now = int(time.time())\n"
+        "print(json.dumps({'now': now, 'cohort': [w.renew_at([now + 3700, now + 3600]) for _ in range(500)], "
+        f"'forged': w.renew_at([now + 10**9]), 'numbers': {{name: getattr(w, name) for name in {sorted(PINNED)!r}}}}}))"
     )
-    process = await asyncio.create_subprocess_exec(PYTHON, "-I", "-c", code, str(WAITER), stdout=subprocess.PIPE)
-    out, _ = await asyncio.wait_for(process.communicate(), 30)
-    assert process.returncode == 0
-    result = json.loads(out)
+    result = await snippet(code)
     assert result["numbers"] == PINNED
-    at = result["at"]
-    assert all(expiry - 660 <= each <= expiry - 60 for each in at)
-    assert max(at) - min(at) > 400 and len(set(at)) == len(at)
-    assert PINNED["TICKETS_MAX"] == WAKE["tickets_max"]
+    expiry, cohort = result["now"] + 3600, result["cohort"]
+    assert all(expiry - 660 <= at <= expiry - 60 for at in cohort)
+    assert max(cohort) - min(cohort) > 400 and len(set(cohort)) == len(cohort)
+    # An expiry later than the server ever mints ends it no later than a real ticket would.
+    assert result["forged"] <= result["now"] + 1 + PINNED["TICKET_SECONDS"] - 60
+    assert PINNED["TICKETS_MAX"] == WAKE["tickets_max"] and PINNED["TICKET_SECONDS"] == WAKE["ticket_seconds"]
     assert PINNED["REQUEST_SECONDS"] > WAKE["hold_seconds"]
     assert PINNED["REFUSED_SPREAD_SECONDS"] == WAKE["renewal_spread_seconds"]
+    # Its TLS context never writes session secrets where SSLKEYLOGFILE points.
+    env = {"SSLKEYLOGFILE": str(tmp_path / "secrets.log"), "PATH": os.environ["PATH"]}
+    waiter = "w.Waiter(['--url', 'https://mcp.invalid/mcp?wake', '--session', 's'])"
+    code = f"print(json.dumps({waiter}.context.keylog_filename))"
+    assert await snippet(code, isolated=False, env=env) is None
