@@ -1,6 +1,7 @@
 """Commission one environment's running release, as root under `python3 -I`; the last line is `CHECKS <json>`."""
 
 import argparse
+import contextlib
 import functools
 import http.client
 import importlib
@@ -34,8 +35,10 @@ def need(ok: object, detail: str) -> None:  # a detail never holds a value that 
 
 
 def wait_answer(status: int, headers: Any, body: bytes) -> int:
-    """`status`, refused when it is a 400 or 429 without the wait's body and `Cache-Control: no-store`."""
-    own = status not in WORDS or (body == WORDS[status] and headers.get("Cache-Control") == "no-store")
+    """`status`, refused when it is a 400 or 429 without the wait's whole body and `Cache-Control: no-store`; a read
+    that ends early returns what arrived, so the body is held to the length the headers declare."""
+    whole = headers.get("Content-Length") in (None, str(len(body)))
+    own = status not in WORDS or (body == WORDS[status] and whole and headers.get("Cache-Control") == "no-store")
     need(own, f"POST /mcp?wake: HTTP {status} not in the wait's own words")
     return status
 
@@ -99,9 +102,11 @@ def checks(args: argparse.Namespace, host: Host) -> Iterator[str]:
         raise Failed(f"{what}: no {' or '.join(map(str, want))} before the deadline; last answer {last}")
 
     def wait(attempt: Callable[[float], Any]) -> int:  # `attempt` returns an http.client or urllib answer
-        def ask(left: float) -> int:
-            answer = attempt(left)
-            return wait_answer(answer.status, answer.headers, answer.read(64))
+        def ask(left: float) -> int:  # the body is read only where it can pass the check
+            with contextlib.closing(attempt(left)) as answer:
+                if answer.status in wake and answer.status in WORDS:
+                    return wait_answer(answer.status, answer.headers, answer.read(64))
+                return int(answer.status)
 
         return until(wake, ask, "POST /mcp?wake", WAITS)
 

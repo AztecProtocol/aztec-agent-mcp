@@ -6,6 +6,7 @@ import http.server
 import json
 import shutil
 import socketserver
+import sys
 import tempfile
 import threading
 from collections.abc import Callable, Iterator
@@ -51,6 +52,10 @@ class FakeMCP(socketserver.ThreadingUnixStreamServer):
         self.waits: list[tuple[dict[str, str], dict[str, Any]]] = []
         super().__init__(str(path), Handler)
         threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True).start()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:  # a client may hang up once it has the headers
+        if not isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            super().handle_error(request, client_address)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -372,34 +377,44 @@ def test_secrets_never_reach_the_output(world: World, capsys: pytest.CaptureFixt
         (True, [(400, b"", "no-store")], "HTTP 400 not in the wait's own words"),  # a gateway's own 400
         (True, [(429, verify.WORDS[429] + b" ", "no-store")], "HTTP 429 not in the wait's own words"),
         (True, [(429, verify.WORDS[429], "")], "HTTP 429 not in the wait's own words"),
+        (True, [(400, verify.WORDS[400], "no-store", "17")], "HTTP 400 not in the wait's own words"),  # cut short
     ],
 )
 def test_the_public_phase_wants_401_for_an_anonymous_post_and_the_wait_the_config_serves(
     world: World,
     capsys: pytest.CaptureFixture[str],
     on: bool,
-    answers: list[int | Exception | tuple[int, bytes, str]],
+    answers: list[int | Exception | tuple[int, bytes, str] | tuple[int, bytes, str, str]],
     shown: str,
 ) -> None:
     sent: list[Request] = []
+    closed: list[int] = []
 
     def urlopen(request: Request, timeout: float) -> SimpleNamespace:
         sent.append(request)
         if request.full_url.endswith("?wake"):
             if isinstance(answer := answers.pop(0), Exception):
                 raise answer
-            status, words, store = (
-                answer if isinstance(answer, tuple) else (answer, verify.WORDS.get(answer), "no-store")
+            status, words, store, *length = (
+                answer if isinstance(answer, tuple) else (answer, verify.WORDS.get(answer, b""), "no-store")
             )
-            return SimpleNamespace(status=status, headers={"Cache-Control": store}, read=lambda n: (words or b"")[:n])
+
+            def read(n: int) -> bytes:  # a body is read only where it can pass the check
+                assert on and status in verify.WORDS, f"HTTP {status} read"
+                return words[:n]
+
+            headers = {"Cache-Control": store, "Content-Length": length[0] if length else str(len(words))}
+            return SimpleNamespace(status=status, headers=headers, read=read, close=lambda: closed.append(status))
         return SimpleNamespace(status=401 if len(sent) > 1 else 502)  # Caddy before and after its certificate
 
     if on:
         serve_waits(world)
     tries, ok = len(answers), shown.startswith("and to")
+    answered = sum(not isinstance(answer, Exception) for answer in answers)
     world.urlopen = urlopen  # type: ignore[method-assign]
     result, checks = commission(world, capsys, "--phase", "public")
     assert (result, [(check["name"], check["ok"]) for check in checks], answers) == (1 - ok, [("public", ok)], [])
+    assert len(closed) == answered
     assert shown in checks[0]["detail"]
     assert [request.full_url for request in sent] == [f"https://{HOSTNAME}/mcp"] * 2 + [
         f"{sent[0].full_url}?wake"
