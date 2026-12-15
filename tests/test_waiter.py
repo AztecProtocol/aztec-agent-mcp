@@ -265,13 +265,13 @@ async def live(
     config: Config,
     wake: bool = True,
     listener: socket.socket | None = None,
-    issued: bool = True,
+    issue_keys: bool = True,
     **numbers: float,
 ) -> AsyncIterator[Live]:
     """The real app on a loopback port of its own, presenting that port's Host as the public one, as Caddy does.
     Given a listener, it serves a duplicate, so the port stays bound after it stops, for a server that follows."""
     config = dataclasses.replace(config, wake=wake, public_origin=serve.ORIGIN)
-    keys = {label: issue(config.keys_dir, label) for label in ("alice", "bob")} if issued else {}
+    keys = {label: issue(config.keys_dir, label) for label in ("alice", "bob")} if issue_keys else {}
     write_owners(config.owners_dir, OWNERS)
     async with httpx.AsyncClient(transport=fake.transport) as upstream:
         identity = await identify(TOKEN, upstream)
@@ -509,15 +509,17 @@ async def test_a_stop_then_a_server_with_a_new_ticket_key_on_the_port_ends_it_re
     head(fake, "alice")
     log = machine.root / "wake.log"
     with socket.create_server(("127.0.0.1", 0)) as listener:
-        async with live(fake, config, listener=listener) as running:
+        # A hold longer than the stop takes, so only the stop can end it.
+        async with live(fake, config, listener=listener, hold_seconds=10) as running:
             args = ["--log", str(log)]
             run = await machine.spawn(running.url, await watch(running), codex=True, args=args, fraction=1.0)
             await until(lambda: waits(running) == 1)
-        async with live(fake, config, listener=listener, issued=False):
+        async with live(fake, config, listener=listener, issue_keys=False):
             assert await run.done() == (4, ["exit 4 refused"])
     assert machine.calls() == [QUEUE]
     events = [line.split(" ", 1)[1] for line in log.read_text().splitlines()]
     assert events[:2] == ["start 1 1", "status 503"] and events[-3:] == ["status 403", "queue ok", "exit 4"]
+    assert set(events[2:-3]) <= {"status 503"}
 
 
 async def test_a_refused_waiter_whose_session_took_every_card_meanwhile_exits_3_without_a_queue(
