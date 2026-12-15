@@ -1,10 +1,14 @@
 """The only path to Slack: five methods, always on the configured channel, with markup and previews pinned off."""
 
+import asyncio
 import hashlib
 import json
 import os
 import re
 import stat
+import sys
+import time
+from collections import defaultdict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -90,11 +94,21 @@ def icon(label: str, assigned: Mapping[str, str]) -> str:
 
 
 class SlackError(ToolError):
-    """A failed Slack call; `error` is Slack's error code when it answered with one."""
+    """A failed Slack call; `error` is Slack's error code when it answered with one, and `retry_after` the seconds a
+    rate-limit answer names (60 when it names none that reads as whole seconds), None on any other failure."""
 
-    def __init__(self, message: str, error: str | None = None) -> None:
+    def __init__(self, message: str, error: str | None = None, retry_after: float | None = None) -> None:
         super().__init__(message)
         self.error = error
+        self.retry_after = retry_after
+
+
+def _retry_after(headers: httpx.Headers) -> float:
+    value = headers.get("Retry-After", "")
+    try:
+        return float(int(value)) if value.isascii() and value.isdigit() else 60.0
+    except (ValueError, OverflowError):  # past int's digit limit, or past a float
+        return 60.0
 
 
 @dataclass(frozen=True)
@@ -102,6 +116,8 @@ class Scan:
     messages: list[dict[str, Any]]
     # False when the page cap or `stop` ended the scan before Slack ran out of messages.
     complete: bool
+    # Beside each message, the page Slack returned it on, from 0: Slack may cut a page short and still have more.
+    page_of: list[int]
 
 
 @dataclass(frozen=True)
@@ -131,13 +147,16 @@ async def _send(
         raise SlackError(f"Slack did not respond.{detail}") from None
     if response.status_code == 429:
         delay = response.headers.get("Retry-After", "60")
-        raise SlackError(f"Slack rate limit. Retry after {delay} seconds.", "ratelimited")
+        raise SlackError(
+            f"Slack rate limit. Retry after {delay} seconds.", "ratelimited", _retry_after(response.headers)
+        )
     if not response.is_success:
         raise SlackError(f"Slack returned HTTP {response.status_code}.{detail}")
     data: dict[str, Any] = response.json()
     if not data.get("ok"):
         error = str(data.get("error", "unknown_error"))
-        raise SlackError(f"Slack rejected the request ({error}).", error)
+        delay = _retry_after(response.headers) if error == "ratelimited" else None
+        raise SlackError(f"Slack rejected the request ({error}).", error, delay)
     return data, response.headers
 
 
@@ -156,8 +175,76 @@ async def identify(token: str, client: httpx.AsyncClient) -> Identity:
     return Identity(bot_id, user_id, url.rstrip("/"), CUSTOMIZE in scopes)
 
 
+class Tally:
+    """Slack calls, counted as they start, and rate-limit answers, as they arrive, by method. Once a minute in which
+    either happened, one line to stderr: per method that minute's calls, its rate-limit answers and the most calls any
+    60 s ending in it started. Counts only."""
+
+    def __init__(self, monotonic: Callable[[], float], wall: Callable[[], float]) -> None:
+        self._monotonic = monotonic
+        self._wall = wall
+        self._recent: defaultdict[str, deque[float]] = defaultdict(deque)
+        self._minute: int | None = None
+        # method -> [calls, rate-limited, rolling peak]
+        self._counts: dict[str, list[int]] = {}
+        self._timer: asyncio.TimerHandle | None = None
+
+    def started(self, method: str) -> None:
+        now, counts = self._monotonic(), self._now(method)
+        recent = self._recent[method]
+        recent.append(now)
+        while recent[0] <= now - 60:
+            recent.popleft()
+        counts[0] += 1
+        counts[2] = max(counts[2], len(recent))
+
+    def limited(self, method: str) -> None:
+        self._now(method)[1] += 1
+
+    def _now(self, method: str) -> list[int]:
+        """The current minute's counts for `method`, writing the last minute's line first when it has ended."""
+        minute = int(self._wall() // 60)
+        if minute != self._minute:
+            self._flush()
+            self._minute = minute
+            self._arm(minute)
+        return self._counts.setdefault(method, [0, 0, 0])
+
+    def _arm(self, minute: int) -> None:
+        delay = max(0.0, (minute + 1) * 60 - self._wall())
+        self._timer = asyncio.get_running_loop().call_later(delay, self._end_minute)
+
+    def _end_minute(self) -> None:
+        # The loop's clock and the wall clock may disagree by a hair: a minute ends only once the wall says so.
+        if self._minute is not None and int(self._wall() // 60) <= self._minute:
+            self._arm(self._minute)
+        else:
+            self._flush()
+
+    def _flush(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if self._minute is not None and self._counts:
+            stamp = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(self._minute * 60))
+            counts = " ".join(f"{method}={'/'.join(map(str, n))}" for method, n in sorted(self._counts.items()))
+            print(f"slack-calls {stamp} {counts}", file=sys.stderr, flush=True)
+        self._minute = None
+        self._counts = {}
+
+
 class Slack:
-    def __init__(self, token: str, channel: str, client: httpx.AsyncClient, *, named: bool, icons: Path) -> None:
+    def __init__(
+        self,
+        token: str,
+        channel: str,
+        client: httpx.AsyncClient,
+        *,
+        named: bool,
+        icons: Path,
+        monotonic: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
+    ) -> None:
         if not token.startswith("xoxb-"):
             raise ValueError("A dedicated Slack bot token is required.")
         self._token = token
@@ -166,12 +253,23 @@ class Slack:
         self._named = named
         # The host's icon map, read on every named post like owners and keys, so a change needs no restart.
         self._icons = icons
+        self._monotonic = monotonic
+        # On `monotonic`: the end of the latest delay a rate-limit answer to any call named. Only the hub waits for it.
+        self.quiet_until = float("-inf")
+        self._tally = Tally(monotonic, wall)
 
     async def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         params = {**params, **PINNED.get(method, {}), "channel": self._channel}
         if method not in WRITES:
             params["include_all_metadata"] = "true"
-        data, _ = await _send(self._client, self._token, method, params)
+        self._tally.started(method)
+        try:
+            data, _ = await _send(self._client, self._token, method, params)
+        except SlackError as error:
+            if error.retry_after is not None:
+                self._tally.limited(method)
+                self.quiet_until = max(self.quiet_until, self._monotonic() + error.retry_after)
+            raise
         # Slack accepts a post whose metadata it refuses, answers ok, and says so only in a warning; such a post
         # reads as legacy and can never be edited as work.
         warnings = [str(data.get("warning", "")), *data.get("response_metadata", {}).get("warnings", [])]
@@ -206,16 +304,18 @@ class Slack:
         """History or a thread, oldest bound by `params`, read page by page until Slack has no more, a message
         satisfies `stop`, or `pages` pages were read."""
         messages: list[dict[str, Any]] = []
+        page_of: list[int] = []
         cursor: str | None = None
-        for _ in range(pages):
+        for number in range(pages):
             request = {**params, "limit": LIMITS["page_size"], **({"cursor": cursor} if cursor else {})}
             data = await self._call(method, request)
             page = list(data.get("messages", []))
             messages.extend(page)
+            page_of.extend([number] * len(page))
             cursor = data.get("response_metadata", {}).get("next_cursor") or None
             if cursor is None:
                 # `has_more` with no cursor leaves the rest out of reach, so the window was not all seen.
-                return Scan(messages, complete=not data.get("has_more"))
+                return Scan(messages, not data.get("has_more"), page_of)
             if stop is not None and any(stop(message) for message in page):
                 break
-        return Scan(messages, complete=False)
+        return Scan(messages, False, page_of)

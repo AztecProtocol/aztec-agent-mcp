@@ -1,11 +1,18 @@
 """list_work: the trusted heads of a bounded window, filtered by owner and status, and never a silent partial list."""
 
+import dataclasses
+import secrets
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
 
+from aztec_agent_mcp.config import Config
+from aztec_agent_mcp.tickets import Ticket, Tickets
+from aztec_agent_mcp.wake import WAKE
 from dev.fake_slack import APP_ID, BOT_ID, BOT_USER, EPOCH, WORKSPACE, FakeSlack
-from tests.conftest import CHANNEL, Server
+from tests.conftest import CHANNEL, ORIGIN, Server, serving
 from tests.support import REACH, head, ours, work
 
 pytestmark = pytest.mark.anyio
@@ -32,7 +39,7 @@ async def test_open_heads_by_default_all_on_request_and_only_yours_with_mine(ser
 
     answer = await server.call("bob", "list_work", **REACH)
     assert [item["ts"] for item in answer["heads"]] == [needs_person, pr_open, working]
-    assert answer["truncated"] is False
+    assert answer["truncated"] is False and set(answer) == {"heads", "truncated"}
     assert answer["heads"][1] == {
         "ts": pr_open,
         "permalink": f"{WORKSPACE}/archives/{CHANNEL}/p{pr_open.replace('.', '')}",
@@ -100,3 +107,100 @@ async def test_invalid_arguments_never_reach_slack(
 ) -> None:
     assert error in await server.error("bob", "list_work", **arguments)
     assert fake.calls == []
+
+
+DESCRIBED = (
+    "The channel's work heads from the last `days` days, newest first: everyone's or only yours, open ones\n        "
+    "(working, pr_open, needs_person) or all, closed ones (merged, done, cancelled) included. `truncated` is true\n"
+    "        when the read cap left older posts of the window unread, so heads may be missing."
+)
+WATCH = (
+    " Each of your own open heads among the newest posts also carries `watch`, a ticket to post to `wake.url`, at most "
+    "`wake.tickets_max` at a time, for a wait that answers when someone else replies in that head's thread."
+)
+
+
+async def description(server: Server) -> str:
+    tools = (await server.rpc(server.keys["alice"], "tools/list", {})).json()["result"]["tools"]
+    text: str = next(tool["description"] for tool in tools if tool["name"] == "list_work")
+    return text
+
+
+async def test_without_wake_the_description_is_as_it_was(server: Server) -> None:
+    assert await description(server) == DESCRIBED
+
+
+@asynccontextmanager
+async def waking(fake: FakeSlack, config: Config, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Server]:
+    """The server with wake on, under a ticket key a test can rebuild to read back what it minted."""
+    monkeypatch.setattr(secrets, "token_bytes", lambda n: b"k" * n)
+    async with serving(fake, dataclasses.replace(config, wake=True)) as server:
+        yield server
+
+
+def read(config: Config, watch: str) -> Ticket | None:
+    return Tickets(CHANNEL, config.keys_dir, int(WAKE["ticket_seconds"])).verify(watch)
+
+
+async def test_with_wake_each_own_open_head_carries_a_ticket_at_its_latest_reply(
+    fake: FakeSlack, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = ours(fake, work("alice"), "[alice] old", ts=f"{EPOCH - 20 * DAY}.000000")
+    quiet = head(fake, "alice")
+    answered = head(fake, "alice", "needs_person")
+    reply = str(fake.add("a person's reply", user="UBOB1", thread_ts=answered)["ts"])
+    merged = head(fake, "alice", "merged")
+    bobs = head(fake, "bob")
+    async with waking(fake, config, monkeypatch) as server:
+        assert await description(server) == DESCRIBED + WATCH
+        answer = await server.call("alice", "list_work", status="all", days=30, **REACH)
+        assert answer["wake"] == {"url": f"{ORIGIN}/mcp?wake", "tickets_max": 16}
+        watches = {item["ts"]: item.get("watch") for item in answer["heads"]}
+        assert {ts for ts, watch in watches.items() if watch} == {quiet, answered}
+        assert [watches[ts] for ts in (old, merged, bobs)] == [None, None, None]
+        quiet_ticket, answered_ticket = (read(config, watches[ts]) for ts in (quiet, answered))
+        assert quiet_ticket is not None and answered_ticket is not None
+        assert (quiet_ticket.label, quiet_ticket.head, quiet_ticket.cursor) == ("alice", quiet, quiet)
+        assert (answered_ticket.label, answered_ticket.head, answered_ticket.cursor) == ("alice", answered, reply)
+        mine = await server.call("alice", "list_work", scope="mine")
+        assert [item["ts"] for item in mine["heads"] if "watch" in item] == [answered, quiet]
+        bob = (await server.call("bob", "list_work"))["heads"]
+        assert [(item["ts"], "watch" in item) for item in bob] == [(bobs, True), (answered, False), (quiet, False)]
+
+
+async def test_tickets_go_only_to_heads_on_the_first_three_pages_slack_returned(
+    fake: FakeSlack, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    heads = [head(fake, "alice") for _ in range(5)]
+    history = fake._handlers["conversations.history"]
+    # Slack may cut a page short and still have more: here one message a page.
+    monkeypatch.setitem(fake._handlers, "conversations.history", lambda params: history({**params, "limit": "1"}))
+    async with waking(fake, config, monkeypatch) as server:
+        answer = await server.call("alice", "list_work")
+    assert [("watch" in item, item["ts"]) for item in answer["heads"]] == [
+        (True, heads[4]),
+        (True, heads[3]),
+        (True, heads[2]),
+        (False, heads[1]),
+        (False, heads[0]),
+    ]
+
+
+@pytest.mark.parametrize("rotate", [True, False])
+async def test_a_key_rotated_or_removed_during_the_read_gets_no_ticket(
+    fake: FakeSlack, config: Config, monkeypatch: pytest.MonkeyPatch, rotate: bool
+) -> None:
+    mine = head(fake, "alice")
+    history = fake._handlers["conversations.history"]
+
+    def rotating(params: dict[str, Any]) -> dict[str, Any]:
+        (config.keys_dir / "alice").unlink(missing_ok=True)
+        if rotate:  # as the host's key mirror writes a new digest
+            (config.keys_dir / "alice").write_text("0" * 64 + "\n")
+        return history(params)
+
+    async with waking(fake, config, monkeypatch) as server:
+        monkeypatch.setitem(fake._handlers, "conversations.history", rotating)
+        answer = await server.call("alice", "list_work")
+    assert [item["ts"] for item in answer["heads"]] == [mine] and "watch" not in answer["heads"][0]
+    assert answer["wake"] == {"url": f"{ORIGIN}/mcp?wake", "tickets_max": 16}

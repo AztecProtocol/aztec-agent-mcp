@@ -1,5 +1,7 @@
 """Heads: found only where this app wrote one, scanned over a window, rendered as the spec shows them."""
 
+from typing import Any
+
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -50,11 +52,27 @@ async def test_scanning_reads_the_window_and_says_whether_it_saw_all_of_it(
         fake.add(f"chatter {n}")
     newer = [head(fake, label) for label in ("bob", "carol")]
     heads, complete = await scan_heads(context, days=14, pages=5)
-    assert [h.ts for h in heads] == [*newer[::-1], older] and complete
+    assert [(h.ts, h.page) for h in heads] == [(newer[1], 0), (newer[0], 0), (older, 1)] and complete
     assert not (await scan_heads(context, days=14, pages=1))[1]
     fake.calls.clear()
     found, complete = await scan_heads(context, days=14, pages=5, stop=lambda h: h.work.label == "bob")
     assert [h.work.label for h in found] == ["carol", "bob"] and not complete and len(fake.calls) == 1
+
+
+async def test_a_head_keeps_the_page_slack_returned_it_on_however_short(
+    context: ToolContext, fake: FakeSlack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    heads = [head(fake, label) for label in ("alice", "bob", "carol")]
+    history = fake._handlers["conversations.history"]
+
+    def short(params: dict[str, Any]) -> dict[str, Any]:
+        # Slack may answer with fewer messages than asked for and still a cursor: here one a page.
+        return history({**params, "limit": "1"})
+
+    monkeypatch.setitem(fake._handlers, "conversations.history", short)
+    found, complete = await scan_heads(context, days=14, pages=5)
+    assert [(h.ts, h.page) for h in found] == [(heads[2], 0), (heads[1], 1), (heads[0], 2)] and complete
+    assert (await load_head(context, heads[0])).page is None
 
 
 async def test_a_heads_field_labels_are_bold_and_its_values_and_fallback_stay_plain(
