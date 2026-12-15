@@ -859,7 +859,7 @@ async def test_a_sweep_ends_once_no_head_it_was_for_is_watched(fake: FakeSlack, 
     ]
 
 
-async def test_a_sweep_ends_when_the_poller_goes_idle(fake: FakeSlack, config: Config) -> None:
+async def test_a_sweep_ends_with_its_last_wait_though_the_poller_sleeps_on(fake: FakeSlack, config: Config) -> None:
     deep = head(fake, "alice")
     chatter(fake, 450)
     async with polling(fake, config) as (hub, virtual):
@@ -867,7 +867,7 @@ async def test_a_sweep_ends_when_the_poller_goes_idle(fake: FakeSlack, config: C
         await hub.cycle()
         left.future.cancel()
         hub.waits.clear()
-        await hub._poll()
+        virtual.now += 110
         hub.admit((ticket(fake, deep),))
         await hub.cycle()
     assert ["cursor" in page for page in virtual.params("conversations.history")] == [False, False]
@@ -921,3 +921,28 @@ async def test_an_unreadable_thread_holds_back_neither_the_sweep_nor_other_threa
             polling_task.cancel()
             await asyncio.gather(polling_task, return_exceptions=True)
         assert answer(heard) == ([deep], []) and answer(stuck) is None
+
+
+async def test_a_thread_read_with_a_malformed_row_covers_nothing(
+    fake: FakeSlack, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mine = head(fake, "alice")
+    asked = person(fake, mine)
+    ours(fake, update("alice", "answer", mine), thread_ts=mine)
+    replies = fake._handlers["conversations.replies"]
+
+    def malformed(params: dict[str, Any]) -> dict[str, Any]:
+        data = replies(params)
+        return {
+            **data,
+            "messages": [{k: v for k, v in m.items() if m["ts"] != asked or k != "ts"} for m in data["messages"]],
+        }
+
+    async with polling(fake, config) as (hub, _):
+        wait = hub.admit((ticket(fake, mine, cursor=mine),))
+        monkeypatch.setitem(fake._handlers, "conversations.replies", malformed)
+        await cycles(hub, 1)
+        assert answer(wait) is None
+        monkeypatch.setitem(fake._handlers, "conversations.replies", replies)
+        await cycles(hub, 1)
+        assert answer(wait) == ([mine], [])

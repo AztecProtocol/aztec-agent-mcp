@@ -248,11 +248,13 @@ class Board:
         if entry is None:
             return
         self._served(entry, now)
+        # A row that cannot be placed could be news: such a read covers nothing.
+        if not all(isinstance(m, dict) and stamp(m.get("ts")) is not None for m in messages):
+            return
         replies = [
             (ts, message)
             for message in messages
-            if isinstance(message, dict)
-            and message.get("thread_ts") == read.head
+            if message.get("thread_ts") == read.head
             and (ts := stamp(message.get("ts"))) is not None
             and ts > read.after
             and message.get("ts") != read.head
@@ -485,6 +487,9 @@ class Hub:
         wait = Wait(tickets[0].label, tickets, asyncio.get_running_loop().create_future())
         # Evict first: what no wait used for the idle limit must not answer this one.
         self.board.evict(self.waits, self._clock())
+        if not any(other.open for other in self.waits):
+            # A cursor kept through a gap with no wait open is of any age: the first wait after one starts at page 1.
+            self.board.end_sweep()
         self.waits.add(wait)
         self.board.watch(wait, self._clock())
         self._deliver()
@@ -513,8 +518,6 @@ class Hub:
             except Exception as error:  # a bug in one cycle must not end the waits' only reader
                 print(f"wake: a poller cycle failed ({type(error).__name__})", file=sys.stderr, flush=True)
                 await self._sleep(self._n["history_gap_seconds"])
-        # An idle gap leaves a sweep's cursor stale: the next wait starts at page 1.
-        self.board.end_sweep()
 
     async def cycle(self) -> None:
         """One history page, then at most `replies_per_cycle` thread reads, each paced from its own kind's last."""
