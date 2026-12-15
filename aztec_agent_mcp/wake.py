@@ -404,7 +404,8 @@ class Hub:
             return respond(421, {"error": "host"})
         if "origin" in headers:
             return respond(403, {"error": "origin"})
-        if "authorization" in headers:
+        # By raw name in any case, since a server need not lowercase it.
+        if any(name.lower() == b"authorization" for name, _ in scope["headers"]):
             return respond(400, {"error": "authorization"})
         if headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
             return respond(415, {"error": "content-type"})
