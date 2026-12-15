@@ -41,8 +41,9 @@ LEGACY = "aztec-agent-mcp"  # production's units before releases
 PROBE = (f"https://{ENVS['production']['host']}/mcp", "POST", 401, 60)  # production answers anonymous calls 401
 SLACK_ERRORS = {"invalid_auth", "not_authed", "account_inactive", "token_revoked", "ratelimited", "not_in_channel"}
 REQUIRED, ALLOWED = {"channels:history", "chat:write"}, {"channels:history", "chat:write", "chat:write.customize"}
-# The service's Slack count line as it writes it, counts only: status shows no other journal line.
-SLACK_CALLS = r"slack-calls [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z( [A-Za-z.]+=[0-9]+/[0-9]+/[0-9]+)+"
+# The service's Slack count line as it writes it, over its five methods: status shows no other journal text.
+SLACK_CALLS = r"slack-calls [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z( (?:auth\.test|chat\.(?:postMessage|update)"
+SLACK_CALLS += r"|conversations\.(?:history|replies))=[0-9]{1,9}/[0-9]{1,9}/[0-9]{1,9}){1,5}"
 MAIN_CADDYFILE = "{\n    admin off\n    auto_https disable_redirects\n}\nimport aztec-agent-mcp*.caddy\n"
 DROPIN = "[Service]\nOOMScoreAdjust=-500\n"
 INTERPRETER = "/usr/bin/python3.12"
@@ -119,7 +120,7 @@ class Env:
 
 
 def sh(*argv: str, stdin: Any = None, check: bool = True) -> subprocess.CompletedProcess[str]:
-    done = subprocess.run(argv, stdin=stdin, capture_output=True, text=True, check=False)  # noqa: S603
+    done = subprocess.run(argv, stdin=stdin, capture_output=True, errors="replace", check=False)  # noqa: S603
     if check and done.returncode:
         raise Refused("failed", f"{Path(argv[0]).name} {argv[1] if len(argv) > 1 else ''} exited {done.returncode}")
     return done
@@ -779,8 +780,10 @@ def status(env: Env) -> dict[str, Any]:
     pid, service["open_fds"] = service.pop("MainPID"), None
     with contextlib.suppress(OSError):  # the process may have ended since systemd named it
         service["open_fds"] = len(os.listdir(env.at(f"/proc/{pid}/fd"))) if pid else None
-    since = ("journalctl", "-u", f"{env.unit}.service", "--since", "-70min", "--grep", f"^{SLACK_CALLS}$", "-o", "cat")
-    lines = [line[:200] for line in sh(*since, check=False).stdout.splitlines() if re.fullmatch(SLACK_CALLS, line)]
+    # -n with --grep reads back from the newest entry and stops at the 70th match, so a chatty service costs no more.
+    since = ("journalctl", "-u", f"{env.unit}.service", "--since", "-70min", "-n", "70", "--grep", f"^{SLACK_CALLS}$")
+    newest = sh(*since, "-o", "cat", check=False).stdout.splitlines()[::-1]
+    lines = [line[:200] for line in newest if re.fullmatch(SLACK_CALLS, line)]
     extra |= {"service": service, "caddy": numbers("caddy.service", "LimitNOFILESoft"), "slack_calls": lines[-70:]}
     kit_commit, sha = commit.read_text().strip() if commit.is_file() else None, hashlib.sha256(live).hexdigest()
     return extra | {"kit": kit, "kit_commit": kit_commit, "busy": busy, "caddyfile": shape, "caddyfile_sha256": sha}

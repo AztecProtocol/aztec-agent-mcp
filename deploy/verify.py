@@ -19,6 +19,7 @@ REQUIRED = {"channels:history", "chat:write"}  # the staging token holds all of 
 ALLOWED = REQUIRED | {"chat:write.customize"}  # the last lets the service name each post's sender after its label
 INIT = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "commissioning", "version": "1"}}
 JSON = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+WAITS = (400, 401, 429)  # the answers to an empty ticket list that tell whether the wait is served
 
 
 class Failed(Exception): ...
@@ -51,8 +52,9 @@ def checks(args: argparse.Namespace, host: Host) -> Iterator[str]:
     config = tomllib.loads((cfg / ("release.toml" if production else "config.toml")).read_text())  # legacy: config.toml
     end = time.monotonic() + 55  # CHECKS prints before 60 s
     hostname = config["public_origin"].removeprefix("https://")
-    # A wait with no ticket: refused as malformed where the config serves waits, unauthenticated where it does not.
-    wake, ticketless = (400 if config.get("wake") is True else 401), json.dumps({"tickets": []}).encode()
+    # An empty ticket list: where the config turns wake on, the wait refuses it (400, or 429 while its body readers are
+    # full); elsewhere it is an MCP call without a key (401). Any other answer is passing trouble, tried again.
+    wake, ticketless = ((400, 429) if config.get("wake") is True else (401,)), json.dumps({"tickets": []}).encode()
 
     def post(path: str, body: bytes, headers: dict[str, str], target: str = "", timeout: float = 20) -> Any:
         kind, _, where = (target or "unix:" + sock).partition(":")
@@ -72,26 +74,31 @@ def checks(args: argparse.Namespace, host: Host) -> Iterator[str]:
         auth.update({"Mcp-Session-Id": headers["mcp-session-id"]} if "mcp-session-id" in headers else {})
         return None if params is None else json.loads(data)["result"]
 
-    def until_401(attempt: Callable[[float], int], last: object = "none") -> None:  # through a restart or new cert
+    def until(want: tuple[int, ...], attempt: Callable[[float], int], what: str, settled: tuple[int, ...] = ()) -> int:
+        """Through a restart or a new certificate, until an answer in `want`; one in `settled` ends it at once."""
+        last: object = "none"
         while (left := end - time.monotonic()) > 0:
             try:
-                if (last := attempt(left)) == 401:
-                    return
+                last = status = attempt(left)
+                if status in want:
+                    return status
+                need(status not in settled, f"{what}: HTTP {status}, expected {' or '.join(map(str, want))}")
             except (OSError, http.client.HTTPException) as exc:
                 last = type(exc).__name__
             time.sleep(min(0.5, left))
-        raise Failed(f"no anonymous 401 before the deadline; last answer {last}")
+        raise Failed(f"{what}: no {' or '.join(map(str, want))} before the deadline; last answer {last}")
 
     if args.phase == "public":  # anonymous only: no key ever crosses Caddy
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": INIT}).encode()
-        until_401(lambda left: host.urlopen(Request(f"https://{hostname}/mcp", body, JSON), timeout=left).status)
-        status = host.urlopen(Request(f"https://{hostname}/mcp?wake", ticketless, JSON), timeout=20).status
-        need(status == wake, f"POST /mcp?wake: HTTP {status}, expected {wake}")
-        yield f"anonymous POST to https://{hostname}/mcp got 401, and to /mcp?wake {wake}"
+        url = f"https://{hostname}/mcp"
+        anonymous, wait = Request(url, body, JSON), Request(url + "?wake", ticketless, JSON)
+        until((401,), lambda left: host.urlopen(anonymous, timeout=left).status, "anonymous POST /mcp")
+        got = until(wake, lambda left: host.urlopen(wait, timeout=left).status, "POST /mcp?wake", WAITS)
+        yield f"anonymous POST to https://{hostname}/mcp got 401, and to /mcp?wake {got}"
         return
     need(host.run(["/usr/bin/systemctl", "is-active", unit + ".socket"]).strip() == "active", f"{unit}.socket is down")
-    until_401(lambda left: rpc("initialize", INIT, {}, timeout=left)[0])
-    need((status := post("/mcp?wake", ticketless, {})[0]) == wake, f"POST /mcp?wake: HTTP {status}, expected {wake}")
+    until((401,), lambda left: rpc("initialize", INIT, {}, timeout=left)[0], "anonymous POST /mcp")
+    got = until(wake, lambda left: post("/mcp?wake", ticketless, {}, timeout=left)[0], "POST /mcp?wake", WAITS)
     pid = int(host.run(["/usr/bin/systemctl", "show", "-p", "MainPID", "--value", unit + ".service"]) or 0)
     unix = [line for line in host.run(["/usr/bin/ss", "-Hlxp"]).splitlines() if "LISTEN" in line.split()[:2]]
     ours = [line for line in unix if sock in line.split()]  # ss may name one holder twice
@@ -104,7 +111,7 @@ def checks(args: argparse.Namespace, host: Host) -> Iterator[str]:
     need((proc / "cmdline").read_bytes().split(b"\0")[0] == venv.encode(), f"PID {pid} was not started as {venv}")
     current = Path(root, "releases", (host.fs / root[1:] / "current").readlink().name)
     need((cwd := (proc / "cwd").readlink()) == current, f"PID {pid} does not run {current.name}, the current release")
-    yield f"anonymous 401, wake {wake}; PID {pid} runs release {cwd.name} and shares {sock} with PID 1 alone"
+    yield f"anonymous 401, wait {got}; PID {pid} runs release {cwd.name} and shares {sock} with PID 1 alone"
     yield "mcp"
     paginator = host.client("ssm", region_name="eu-west-2").get_paginator("get_parameters_by_path")
     pages = paginator.paginate(Path=f"/{stem}/client-keys", Recursive=False, WithDecryption=True)

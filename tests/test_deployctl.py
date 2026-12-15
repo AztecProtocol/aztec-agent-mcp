@@ -494,7 +494,7 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
     setup, _, _ = dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit)
     assert len(probe) > max(len(setup), len(deployed))
     assert status.splitlines()[3:] == [
-        "id caddy || true; ss -Hltn || true; sha256sum /etc/caddy/Caddyfile || true",
+        "id caddy || true; ss -Hltn | head -n 32; sha256sum /etc/caddy/Caddyfile || true",
         """awk '$1=="nameserver"{print "nameserver",$2}' /etc/resolv.conf || echo 'resolver: unavailable'""",
         "systemctl show -p Id,LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths"
         " aztec-agent-mcp.service aztec-agent-mcp-keys.service aztec-agent-mcp-keys.timer caddy.service"
@@ -1153,7 +1153,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 589
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 590
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 

@@ -1189,7 +1189,7 @@ def test_production_renders_as_before_and_staging_gains_only_the_wait_and_its_de
     kit = Path("/opt/aztec-agent-mcp-host/kits") / ("0" * 64)
     for name, before in BEFORE.items():
         files = {str(path): text for path, text in relctl.rendered(relctl.Env(name), REPO, kit).items()}
-        if name == "staging":  # undo exactly the two lines the wait adds
+        if name == "staging":
             config, unit = (f"/etc/{STAGING}/config.toml", f"/etc/systemd/system/{STAGING}.service")
             assert files[config].endswith("send_message = false\nwake = true\n")
             assert files[unit].count("\nLimitNOFILE=512\n") == 1
@@ -1200,9 +1200,11 @@ def test_production_renders_as_before_and_staging_gains_only_the_wait_and_its_de
     assert sha(legacy) == "a4c482bdbdc03216506695bb3e2958a8c80736586f14fc87af409112547dfe95"
 
 
-def count_line(minute: int, methods: int) -> str:
-    calls = " ".join(f"m{chr(97 + i)}.{'x' * 20}={minute}/0/{minute}" for i in range(methods))
-    return f"slack-calls 2026-12-15T{minute // 60:02d}:{minute % 60:02d}Z {calls}"
+def count_line(minute: int, calls: int) -> str:
+    methods = ("chat.postMessage", "chat.update", "conversations.history", "conversations.replies")
+    return f"slack-calls 2026-12-15T{minute // 60:02d}:{minute % 60:02d}Z " + " ".join(
+        f"{method}={calls}/{calls // 1000}/{calls}" for method in methods
+    )
 
 
 @pytest.mark.parametrize("env", ["staging", "production"])
@@ -1215,13 +1217,13 @@ def test_status_shows_the_service_s_numbers_and_its_last_70_count_lines_cut_to_2
     (fds := host.root / "proc/4242/fd").mkdir(parents=True)
     for fd in range(7):
         (fds / str(fd)).touch()
-    lines = [count_line(minute, 4 + 3 * (minute % 2)) for minute in range(100)]  # odd minutes run past 200
-    noise = ["Started the service.", f"{lines[-1]} and text", "slack-calls 2026-12-15T01:40Z text=hello"]
-    noise += [lines[-1].replace("2026-", "202\u0666-")]  # a digit outside ASCII
-    host.journal = "\n".join(lines[:-1] + noise + lines[-1:]) + "\n"
+    lines = [count_line(minute, 123456789 if minute % 2 else minute) for minute in range(100)]  # odd ones past 200
+    noise = ["Started the service.", f"{lines[-1]} and text", "slack-calls 2026-12-15T01:40Z text=1/0/1"]
+    noise += [lines[-1].replace("2026-", "202\u0666-"), lines[-1].replace("chat.update", "chat.delete")]
+    host.journal = "\n".join([*noise, *lines[::-1]]) + "\n"  # newest first, as -n with --grep prints
     result = host.act("status", "--env", env, lock=False)
-    grep = ("--grep", f"^{relctl.SLACK_CALLS}$")
-    assert ("journalctl", "-u", unit, "--since", "-70min", *grep, "-o", "cat") in host.calls
+    grep = ("-n", "70", "--grep", f"^{relctl.SLACK_CALLS}$", "-o", "cat")
+    assert ("journalctl", "-u", unit, "--since", "-70min", *grep) in host.calls
     assert result["service"] == {"MemoryCurrent": 52428800, "NRestarts": 2, "LimitNOFILESoft": 512, "open_fds": 7}
     assert result["caddy"] == {"LimitNOFILESoft": None}
     assert len(lines[-1]) > 200 > len(lines[-2])
@@ -1230,6 +1232,10 @@ def test_status_shows_the_service_s_numbers_and_its_last_70_count_lines_cut_to_2
     assert len(host.printed.splitlines()[-1]) < 16_000
     host.shown, host.journal = {}, ""  # a unit systemd does not know, and an empty journal
     assert host.act("status", "--env", env, lock=False)["service"] == dict.fromkeys(result["service"])
+
+
+def test_output_that_is_not_utf_8_never_stops_an_action() -> None:
+    assert relctl.sh(sys.executable, "-c", "import os; os.write(1, b'ok\\xff')").stdout == "ok\ufffd"
 
 
 @pytest.mark.parametrize("fault", ["denied", "user-token"])

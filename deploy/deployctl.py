@@ -73,9 +73,10 @@ SECRET_SHAPES = re.compile(r"xox[a-z]-[A-Za-z0-9-]+|\.[A-Za-z0-9_-]{43,}")
 # Appending never truncates whatever the lock's name resolves to.
 LOCK = ["exec 9>>/run/aztec-agent-mcp-host.lock", """flock -n 9 || { echo 'RESULT {"result":"busy"}'; exit 75; }"""]
 INCOMING = "/var/lib/aztec-agent-mcp-host/incoming"
-# Facts only, never file or unit text, which can carry values nobody reviewed; no failure hides the rest.
+# Facts only, never file or unit text, which can carry values nobody reviewed; no failure hides the rest. Run Command
+# keeps the first 24,000 characters of output and RESULT comes last, so the one listing a host can grow is cut.
 STATUS = [
-    "id caddy || true; ss -Hltn || true; sha256sum /etc/caddy/Caddyfile || true",
+    "id caddy || true; ss -Hltn | head -n 32; sha256sum /etc/caddy/Caddyfile || true",
     """awk '$1=="nameserver"{print "nameserver",$2}' /etc/resolv.conf || echo 'resolver: unavailable'""",
     "systemctl show -p Id,LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths UNITS || true",
     "if [ -e /run/STEM ]; then echo '/run/STEM: present'; else echo '/run/STEM: absent'; fi",
