@@ -14,10 +14,12 @@ import io
 import ipaddress
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
 import tarfile
+import time
 from http.client import HTTPMessage
 from itertools import count
 from pathlib import Path
@@ -26,6 +28,8 @@ from typing import Any, ClassVar
 
 import pytest
 
+from aztec_agent_mcp.config import load as load_config
+from aztec_agent_mcp.slack import Tally
 from deploy import verify as checker
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1199,6 +1203,26 @@ def test_production_renders_as_before_and_staging_gains_only_the_wait_and_its_de
         assert {path: sha(text) for path, text in files.items()} == before
     legacy = relctl.LEGACY_CADDYFILE + relctl.fragment(relctl.Env("production"), False)
     assert sha(legacy) == "a4c482bdbdc03216506695bb3e2958a8c80736586f14fc87af409112547dfe95"
+
+
+@pytest.mark.parametrize(("env", "wake"), [("staging", True), ("production", False)])
+def test_the_config_the_kit_writes_is_one_the_service_loads_with_its_wait(tmp_path: Path, env: str, wake: bool) -> None:
+    (path := tmp_path / "config.toml").write_text(relctl.config_toml(relctl.Env(env), REPO))
+    assert load_config(path).wake is wake
+
+
+async def test_the_count_line_the_service_writes_is_one_status_shows(
+    anyio_backend: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wall = [29_945_766 * 60.0]
+    tally = Tally(time.monotonic, lambda: wall[0])
+    for method in ("auth.test", "chat.postMessage", "chat.update", "conversations.history", "conversations.replies"):
+        tally.started(method)
+        tally.limited(method)
+    wall[0] += 60
+    tally.started("conversations.history")  # the next minute's first call writes the last one's line
+    line = capsys.readouterr().err.removesuffix("\n")
+    assert re.fullmatch(relctl.SLACK_CALLS, line) and line.count("=") == 5
 
 
 def count_line(minute: int, calls: int) -> str:
