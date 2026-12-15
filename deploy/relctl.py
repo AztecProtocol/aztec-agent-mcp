@@ -31,8 +31,8 @@ from typing import Any
 KIT = Path(__file__).resolve().parent
 # What each environment serves. Paths derive from the name, so a release never supplies them.
 ENVS: dict[str, dict[str, Any]] = {
-    "production": {"host": "agents-mcp.aztec.foundation", "channel": "C0CQ5LPDJ5V", "send": False},
-    "staging": {"host": "agents-mcp-staging.aztec.foundation", "channel": "C0CRSD5JM3J", "send": False},
+    "production": {"host": "agents-mcp.aztec.foundation", "channel": "C0CQ5LPDJ5V", "send": False, "wake": False},
+    "staging": {"host": "agents-mcp-staging.aztec.foundation", "channel": "C0CRSD5JM3J", "send": False, "wake": True},
 }
 # GitHub owner/name for links; private, so it reaches the host only as `setup --repo`, never from this repository.
 REPO = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}"  # exactly what the service accepts as `repo`
@@ -41,6 +41,8 @@ LEGACY = "aztec-agent-mcp"  # production's units before releases
 PROBE = (f"https://{ENVS['production']['host']}/mcp", "POST", 401, 60)  # production answers anonymous calls 401
 SLACK_ERRORS = {"invalid_auth", "not_authed", "account_inactive", "token_revoked", "ratelimited", "not_in_channel"}
 REQUIRED, ALLOWED = {"channels:history", "chat:write"}, {"channels:history", "chat:write", "chat:write.customize"}
+# The service's Slack count line as it writes it, counts only: status shows no other journal line.
+SLACK_CALLS = r"slack-calls [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z( [A-Za-z.]+=[0-9]+/[0-9]+/[0-9]+)+"
 MAIN_CADDYFILE = "{\n    admin off\n    auto_https disable_redirects\n}\nimport aztec-agent-mcp*.caddy\n"
 DROPIN = "[Service]\nOOMScoreAdjust=-500\n"
 INTERPRETER = "/usr/bin/python3.12"
@@ -76,7 +78,7 @@ CPUQuota=50%
 CPUWeight=20
 IOWeight=20
 TasksMax=64
-LimitNOFILE=256
+LimitNOFILE=512
 OOMScoreAdjust=500
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=200
@@ -164,10 +166,10 @@ LEGACY_CADDYFILE = "{\n    auto_https disable_redirects\n}\n" + site(ENVS["produ
 
 def config_toml(env: Env, repo: str) -> str:
     e = ENVS[env.name]
-    return (
+    return (  # `wake` only when on: a release older than the key refuses any config that names it
         f'channel = "{e["channel"]}"\nrepo = "{repo}"\npublic_origin = "https://{e["host"]}"\n'
         f'keys_dir = "{env.cfg}/keys"\nowners_dir = "{env.cfg}/owners"\nsend_message = {str(e["send"]).lower()}\n'
-    )
+    ) + "wake = true\n" * (e["wake"] is True)
 
 
 def service_unit(env: Env) -> str:
@@ -742,6 +744,13 @@ def teardown(env: Env) -> str:
     return "ok"
 
 
+def numbers(unit: str, *names: str) -> dict[str, int | None]:
+    """systemd's values for `unit`, None where it shows no number (`[not set]`, `infinity`)."""
+    shown = sh("systemctl", "show", "-p", ",".join(names), unit, check=False).stdout.splitlines()
+    values = dict(line.partition("=")[::2] for line in shown)
+    return {n: int(v) if re.fullmatch("[0-9]{1,20}", v := values.get(n, "")) else None for n in names}
+
+
 def status(env: Env) -> dict[str, Any]:
     """Read-only: creates no file; a non-blocking shared probe of the host lock tells whether an action is running."""
     kit = kit_of(env)
@@ -766,6 +775,13 @@ def status(env: Env) -> dict[str, Any]:
         mode = "both" if on[0] and on[1] else modes.get(on, "unknown")
         absent = not list(env.units.glob(f"{env.unit}.*")) and not env.sock.parent.exists()
         extra = {"mode": mode, "fragment": on[2], "legacy": legacy, "release_absent": absent}
+    service = numbers(f"{env.unit}.service", "MemoryCurrent", "NRestarts", "LimitNOFILESoft", "MainPID")
+    pid, service["open_fds"] = service.pop("MainPID"), None
+    with contextlib.suppress(OSError):  # the process may have ended since systemd named it
+        service["open_fds"] = len(os.listdir(env.at(f"/proc/{pid}/fd"))) if pid else None
+    since = ("journalctl", "-u", f"{env.unit}.service", "--since", "-70min", "--grep", f"^{SLACK_CALLS}$", "-o", "cat")
+    lines = [line[:200] for line in sh(*since, check=False).stdout.splitlines() if re.fullmatch(SLACK_CALLS, line)]
+    extra |= {"service": service, "caddy": numbers("caddy.service", "LimitNOFILESoft"), "slack_calls": lines[-70:]}
     kit_commit, sha = commit.read_text().strip() if commit.is_file() else None, hashlib.sha256(live).hexdigest()
     return extra | {"kit": kit, "kit_commit": kit_commit, "busy": busy, "caddyfile": shape, "caddyfile_sha256": sha}
 
