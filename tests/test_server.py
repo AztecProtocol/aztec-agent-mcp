@@ -343,6 +343,18 @@ async def test_requests_off_the_endpoint_or_misaddressed_are_refused(server: Ser
     assert oversized.status_code == 413
 
 
+# The GET is the shape the SDK would answer with an event stream that never ends.
+@pytest.mark.parametrize(("method", "headers"), [("GET", {"Accept": "text/event-stream"}), ("DELETE", {}), ("PUT", {})])
+async def test_a_keyed_request_is_a_post(server: Server, method: str, headers: dict[str, str]) -> None:
+    async with asyncio.timeout(5):
+        response = await server.http.request(
+            method, "/mcp", headers={"Authorization": "Bearer " + server.keys["alice"], **headers}
+        )
+    assert response.status_code == 405
+    assert (response.headers["allow"], response.headers["connection"]) == ("POST", "close")
+    assert (await server.http.get("/mcp")).status_code == 401
+
+
 @pytest.mark.parametrize("label", ["", "Alice", "-alice", "a" * 49, "../alice", "alice.bob"])
 def test_issue_refuses_invalid_labels(tmp_path: Path, label: str) -> None:
     with pytest.raises(ValueError):

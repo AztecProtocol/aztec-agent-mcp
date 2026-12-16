@@ -1,5 +1,5 @@
-"""The ASGI app: one endpoint, `/mcp`, open only to a request bearing an issued agent key, and, when the config turns
-it on, `POST /mcp?wake`, open only to watch tickets that `list_work` minted."""
+"""The ASGI app: one endpoint, `/mcp`, open only to a POST bearing an issued agent key, and, when the config turns it
+on, `POST /mcp?wake`, open only to watch tickets that `list_work` minted."""
 
 import socket
 import time
@@ -22,6 +22,14 @@ from aztec_agent_mcp.tools import Tools, register_all
 from aztec_agent_mcp.wake import Hub
 
 NAME = "agents-azteczkvm"
+
+
+def refusal(text: str, status: int, **headers: str) -> PlainTextResponse:
+    """An answer given before the whole body is read. It closes the connection: uvicorn's h11 protocol otherwise keeps
+    it while the client goes on sending, since each byte it receives cancels the keep-alive timer."""
+    return PlainTextResponse(
+        text, status_code=status, headers={"Connection": "close", "Cache-Control": "no-store", **headers}
+    )
 
 
 def create_app(
@@ -60,6 +68,9 @@ def create_app(
                     headers={"WWW-Authenticate": f'Bearer realm="{NAME}"', "Cache-Control": "no-store"},
                 )
                 return await denied(scope, receive, send)
+            # Only a POST ends on its own: the SDK answers a GET with an event stream that stays open.
+            if scope["method"] != "POST":
+                return await refusal("Method not allowed", 405, Allow="POST")(scope, receive, send)
             state = scope.setdefault("state", {})
             state["agent_label"], state["agent_digest"] = authenticated
         elif scope["type"] == "lifespan" and hub is not None:
