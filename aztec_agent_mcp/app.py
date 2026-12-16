@@ -44,7 +44,7 @@ def create_app(
         raise ValueError("a hub serves waits only where the config turns wake on")
     if config.wake and hub is None:
         hub = Hub(config, identity, slack)
-    mcp = Tools(NAME, instructions=INSTRUCTIONS, version=VERSION)
+    mcp = Tools(NAME, instructions=INSTRUCTIONS, version=VERSION, subscriptions=False)
     register_all(mcp, ToolContext(config, identity, slack, clock, None if hub is None else hub.tickets))
     transport = mcp.streamable_http_app(
         stateless_http=True,

@@ -41,6 +41,7 @@ from tests.support import HEADERS, HOSTILE, REACH, head, last_post, ours, texts,
 pytestmark = pytest.mark.anyio
 TOOLS = {module.name for module in pkgutil.iter_modules(aztec_agent_mcp.tools.__path__)}
 INIT = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+MODERN = "2026-07-28"
 
 
 async def tool_names(server: Server, label: str) -> set[str]:
@@ -377,6 +378,25 @@ async def test_a_keyed_body_that_stops_arriving_is_refused_in_time(
             "/mcp", content=parts(b'{"jsonrpc": ', stall=True), headers=posting(server.keys["alice"])
         )
     assert (stalled.status_code, stalled.headers["connection"]) == (408, "close")
+
+
+async def modern(server: Server, method: str, params: dict[str, Any]) -> httpx.Response:
+    """A request in the 2026-07-28 protocol, whose envelope travels with each request instead of a handshake."""
+    meta = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}}
+    routing = {"MCP-Protocol-Version": MODERN, "Mcp-Method": method}
+    return await server.rpc(server.keys["alice"], method, {**params, "_meta": meta}, **routing)
+
+
+async def test_the_server_serves_no_subscription_stream(server: Server) -> None:
+    async with asyncio.timeout(5):
+        listen = await modern(server, "subscriptions/listen", {"notifications": {"toolsListChanged": True}})
+    assert (listen.status_code, listen.json()["error"]["code"]) == (404, -32601)
+    capabilities = (await modern(server, "server/discover", {})).json()["result"]["capabilities"]
+    assert capabilities == {
+        "prompts": {"listChanged": False},
+        "resources": {"listChanged": False, "subscribe": False},
+        "tools": {"listChanged": False},
+    }
 
 
 async def test_a_keyed_body_is_read_whole_whatever_its_framing(server: Server) -> None:
