@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Wait for news on the cards an agent voices, then end, so the agent's harness wakes it.
 
-    python3 wait_news.py --url <wake url> --session <id> [--codex-thread <uuid>] [--delay <seconds>] [--log <file>]
-        < tickets
+    python3 wait_news.py --url <wake url> --session <id> [--codex-thread <uuid>] [--delay <s>] [--log <file>] < tickets
 
 Reads watch tickets on stdin, one a line, at most 16 (the rest stay on the agent's slow timer), and holds them at the
 server's wake URL until a card has news, every card is gone, or the waiter must end. Standard library only, Python
 3.9 or later, Linux or macOS. It never reads a key or a config file, follows no redirect, and prints only fixed words
 and the head ts values its tickets carry. With --delay (0 to 300 seconds) it takes its cards, then waits that long
-before its first request, so replies that land meanwhile end one wait.
+before its first request, so news that lands meanwhile is found together by its first wait.
 
 Exit codes:
   0  news: a `news <ts>` line for each card with news
@@ -169,7 +168,7 @@ def read_tickets(data: bytes) -> list[Card]:
 
 
 def delay_seconds(value: str) -> int:
-    """Decimal digits only, leading zeros allowed; bounded before int(), which refuses over 4300 digits on 3.11+."""
+    """Decimal digits only, leading zeros allowed; at most 3 significant digits reach int(), which has a digit limit."""
     significant = value.lstrip("0") or "0"
     if not DECIMAL.fullmatch(value) or len(significant) > 3 or int(significant) > DELAY_MAX_SECONDS:
         raise Failure("arguments")
@@ -368,7 +367,7 @@ class Waiter:
         if not self.cards:
             return 3
         if self.delay:
-            # After the locks: a waiter of this session started meanwhile still exits 3.
+            # After the locks: a waiter of this session started meanwhile skips these cards.
             self.log("delay", self.delay)
             time.sleep(self.delay)
         return self.wait()

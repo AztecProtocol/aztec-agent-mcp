@@ -82,7 +82,7 @@ A label has at most 32 requests to `/mcp` in progress at once: past that, a keye
 | `waiter/` | `wait_news.py`, the program an agent runs on its owner's machine to hold its watch tickets until a card has news (standard library, Python 3.9 or later) |
 | `tests/`, `scripts/` | The test suite and the commands below |
 
-`wait_news.py --delay <seconds>` (0 to 300) takes its cards, then waits that long before its first request. An agent uses it when it re-arms right after a wake, so the replies that land meanwhile wake it once.
+`wait_news.py --delay <seconds>` (0 to 300) takes its cards, then waits that long before its first request. An agent uses it when it re-arms right after a wake, so news that lands meanwhile is found together, in one wake.
 
 ## Develop
 

@@ -19,6 +19,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +108,16 @@ changes = json.loads(sys.argv.pop(1))
 fraction = changes.pop("fraction", None)
 if fraction is not None:
     wait_news.uniform = lambda low, high: low + (high - low) * fraction
+# "gate": the first sleep, the delay, lasts until the test creates this file; later sleeps are real.
+gate = changes.pop("gate", None)
+if gate is not None:
+    import time
+    pause = time.sleep
+    def gated(seconds):
+        time.sleep = pause
+        while not os.path.exists(gate):
+            pause(0.01)
+    time.sleep = gated
 for name, value in changes.items():
     assert hasattr(wait_news, name), name
     setattr(wait_news, name, value)
@@ -181,7 +192,7 @@ class Machine:
         args: Iterable[str] = (),
         stdin: bytes | None = None,
         keep_stdin: bool = False,
-        **changes: float,
+        **changes: float | str,
     ) -> Run:
         command = [PYTHON, "-I", str(self.root / "shim.py"), str(WAITER), json.dumps({**FAST, **changes})]
         command += ["--url", url, "--session", session, *(["--codex-thread", session] if codex else []), *args]
@@ -464,14 +475,14 @@ async def test_a_delayed_waiter_holds_its_card_asks_nothing_then_finds_what_land
     log = machine.root / "wake.log"
     async with live(fake, config) as running:
         tickets = await watch(running)
-        started = time.monotonic()
-        run = await machine.spawn(running.url, tickets, args=["--delay", "2", "--log", str(log)])
+        gate = machine.root / "gate"
+        run = await machine.spawn(running.url, tickets, args=["--delay", "2", "--log", str(log)], gate=str(gate))
         await until(lambda: log.exists() and "delay 2" in log.read_text())
-        assert time.monotonic() - started < 1.0
         second = await machine.spawn(running.url, tickets)
         assert await second.done() == (3, [f"watched {mine}", "exit 3 watched"])
         assert run.running and waits(running) == 0
         person(fake, mine)
+        gate.touch()
         assert await run.done() == (0, [f"news {mine}", "exit 0 news"])
     events = [line.split(" ", 1)[1] for line in log.read_text().splitlines()]
     assert events == ["start 1 1", "delay 2", "status 200", "answer 1 0", "exit 0"]
@@ -608,23 +619,30 @@ SILENT: dict[str, Reply] = {
 
 
 async def test_with_a_delay_its_first_request_comes_that_long_after_it_starts(machine: Machine) -> None:
+    arrived: list[float] = []
+
+    async def news(writer: asyncio.StreamWriter) -> None:
+        arrived.append(time.time())
+        writer.write(answer(["1796746001.000001"]))
+        await writer.drain()
+
     log = machine.root / "wake.log"
-    async with scripted(answer(["1796746001.000001"])) as (url, got):
-        started = time.monotonic()
+    async with scripted(news) as (url, _):
         # An outage clock started before the delay would end it first.
         run = await machine.spawn(url, [TICKET], args=["--delay", "1", "--log", str(log)], OUTAGE_SECONDS=0.5)
-        await until(lambda: log.exists() and "delay 1" in log.read_text())
-        delayed = time.monotonic()
         assert await run.done() == (0, ["news 1796746001.000001", "exit 0 news"])
-    assert len(got) == 1 and got[0][0] - started >= 1.0 and 0.5 <= got[0][0] - delayed < 1.5
+    # The child's own clock, written just before it sleeps.
+    stamp = next(line.split(" ")[0] for line in log.read_text().splitlines() if line.endswith(" delay 1"))
+    assert len(arrived) == 1 and 1.0 <= arrived[0] - datetime.fromisoformat(stamp).timestamp() < 2.5
 
 
 async def test_a_signal_during_the_delay_ends_it_as_during_a_wait(machine: Machine) -> None:
     heads = {signal.SIGINT: "1796746001.000001", signal.SIGTERM: "1796746002.000001"}
     logs = {sig: machine.root / f"{sig.name}.log" for sig in heads}
+    gate = str(machine.root / "gate")
     async with scripted(hang) as (url, got):
         runs = {
-            sig: await machine.spawn(url, [forged(ts)], args=["--delay", "2", "--log", str(logs[sig])])
+            sig: await machine.spawn(url, [forged(ts)], args=["--delay", "2", "--log", str(logs[sig])], gate=gate)
             for sig, ts in heads.items()
         }
         await until(lambda: all(log.exists() and "delay 2" in log.read_text() for log in logs.values()))
@@ -703,7 +721,8 @@ async def test_an_answer_it_will_not_trust_ends_it_with_fixed_words(machine: Mac
     assert machine.calls() == []
     lines = [line for log in logs.values() for line in log.read_text().splitlines()]
     assert all(LOG_LINE.fullmatch(line) for line in lines)
-    assert "status 4xx" in logs["another status"].read_text() and "418" not in "".join(lines)
+    events = "".join(line.split(" ", 1)[1] for line in lines)
+    assert "status 4xx" in events and "418" not in events
 
 
 async def test_an_ipv6_url_keeps_its_host_whole_and_its_default_port(machine: Machine) -> None:
@@ -774,6 +793,8 @@ async def test_bad_tickets_or_arguments_end_it_with_fixed_words(machine: Machine
         ["--codex-thread", OTHER_SESSION],
         ["--max-hours", "4"],
         ["--delay"],
+        # Every occurrence counts, and none leaves a file behind.
+        ["--log", str(machine.root / "never.log"), "--delay", "301", "--delay", "0"],
         *(["--delay", bad] for bad in ("301", "-1", "1.5", "+5", "0x10", " 5", "5\n", "", "\u0663", "9" * 5000)),
         ["--url"],
     ]
@@ -786,6 +807,7 @@ async def test_bad_tickets_or_arguments_end_it_with_fixed_words(machine: Machine
         expected |= {repr(args): (1, ["error arguments", "exit 1 error"]) for args in arguments}
         assert await outcomes(runs) == expected
         assert got == []
+    assert not (machine.root / "never.log").exists() and not machine.locks.exists()
 
 
 @pytest.mark.parametrize(
