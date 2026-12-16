@@ -33,6 +33,16 @@ jobs:
       - run: scripts/check.sh
         env:
           REQUIRE_GITLEAKS: "1"
+      # The waiter runs on owners' machines on whatever python3 they have, so its tests run it on the oldest it takes.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: oldest
+        with:
+          python-version: "3.9"
+          update-environment: false
+      - name: The waiter on Python 3.9
+        run: uv run --no-sync pytest tests/test_waiter.py
+        env:
+          WAITER_PYTHON: ${{ steps.oldest.outputs.python-path }}
 
   # Installs the way bootstrap.sh does on the production host (Ubuntu 24.04, arm64, system
   # Python, wheels only), then runs the smoke and the tests on that interpreter.

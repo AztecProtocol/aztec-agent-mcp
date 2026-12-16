@@ -39,6 +39,8 @@ python-preference = "system"
 [tool.ruff]
 line-length = 120
 target-version = "py312"
+# The waiter runs on people's own machines, on whatever python3 they have.
+per-file-target-version = { "waiter/*" = "py39" }
 force-exclude = true
 
 [tool.ruff.lint]
@@ -55,6 +57,8 @@ select = ["E", "F", "W", "I", "UP", "B", "S", "SIM", "RUF", "ASYNC"]
 # Fixed https URL of the public endpoint.
 "deploy/verify.py" = ["S310"]
 "deploy/sync_keys.py" = ["SIM105"]
+# `codex queue`, found on the owner's PATH as Codex itself is, with a fixed argument list.
+"waiter/*" = ["S603", "S607"]
 
 [tool.mypy]
 files = ["."]

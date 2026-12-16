@@ -76,7 +76,8 @@ The tools:
 |---|---|
 | `aztec_agent_mcp/`, `requirements.txt` | The service |
 | `deploy/` | Host setup, key sync, the post-deploy check, the tool that deploys from a workstation, the systemd units and the Slack app manifest |
-| `dev/` | A fake Slack, a local server and an end-to-end smoke; never deployed |
+| `dev/` | A fake Slack, a local server, an end-to-end smoke and a load test of open waits; never deployed |
+| `waiter/` | `wait_news.py`, the program an agent runs on its owner's machine to hold its watch tickets until a card has news (standard library, Python 3.9 or later) |
 | `tests/`, `scripts/` | The test suite and the commands below |
 
 ## Develop
@@ -84,7 +85,7 @@ The tools:
 You need [uv](https://docs.astral.sh/uv/) 0.13.12 (`pyproject.toml` requires that version) and Python 3.12. Nothing below needs a secret or reaches Slack: the tests and the local server run against a fake Slack on loopback.
 
 ```sh
-scripts/check.sh                       # lint, format, strict types, tests, then the smoke over HTTP: one verdict in seconds
+scripts/check.sh                       # lint, format, strict types, tests, the smoke over HTTP, then 320 open waits: one verdict in seconds
 uv run python -m dev.serve             # the real server against a fake Slack; prints a URL, keys and a client config
 scripts/scan-commits.sh main..HEAD     # gitleaks over your commits, with this repository's rules
 scripts/lint-actions.sh                # actionlint and shellcheck
