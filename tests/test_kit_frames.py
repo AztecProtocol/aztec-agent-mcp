@@ -133,8 +133,10 @@ def test_the_setup_frame_installs_the_real_kit_and_relctl_accepts_its_line(
     assert list((tmp_path / "var" / "incoming").iterdir()) == []  # the frame's trap removed its run dir
     assert accepted(installed / "relctl.py", relctl_line(script), tmp_path) == [
         ("expect", "staging", "none", None),
-        ("setup", "staging", REPO),
+        ("setup", "staging", REPO, False),
     ]
+    script, _, _ = dry(capsys, "setup", "--env", "staging", "--commit", host.commit, "--keep-caddy")
+    assert accepted(installed / "relctl.py", relctl_line(script), tmp_path)[-1] == ("setup", "staging", REPO, True)
 
 
 def test_the_deploy_frame_delivers_the_release_and_relctl_accepts_deploy_and_teardown(
@@ -190,7 +192,7 @@ def test_production_setup_installs_the_real_kit_and_lists_what_it_renders_and_th
     assert (installed / "COMMIT").read_text() == f"{host.commit}\n"
     assert accepted(installed / "relctl.py", relctl_line(script), tmp_path) == [
         ("expect", "production", "none", None),
-        ("setup", "production", PRODUCTION),
+        ("setup", "production", PRODUCTION, False),
     ]
 
 

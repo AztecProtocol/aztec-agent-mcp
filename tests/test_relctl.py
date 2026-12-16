@@ -729,6 +729,44 @@ def test_a_caddy_failure_leaves_the_live_tree_as_it_was(host: Host, fault: str, 
     assert host.restarts() == restarts
 
 
+def test_only_production_restarts_caddy_onto_unchanged_files_and_keep_caddy_never_changes_them(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host.seed_legacy()
+    assert setup(host)["result"] == "ok"
+    probed: list[str] = []
+    stale = {"until": host.restarts()}
+
+    def serving_old_bytes(url: str, *_: object) -> None:  # until Caddy restarts, as after a run cut before its restart
+        probed.append(url)
+        if host.restarts() == stale["until"]:
+            raise relctl.Refused("failed", f"{url} answered 502")
+
+    monkeypatch.setattr(relctl, "probe", serving_old_bytes)
+    assert (setup(host)["result"], probed, host.restarts()) == ("ok", [], stale["until"])
+    assert (setup(host, "production")["result"], probed, host.restarts()) == (
+        "ok",
+        [relctl.PROBE[0]] * 2,
+        1 + stale["until"],
+    )
+    dropin = host.staging.units / "caddy.service.d" / "aztec-agent-mcp.conf"
+    dropin.write_text("[Service]\nOOMScoreAdjust=-400\n")
+    files = {p: p.read_bytes() for p in host.root.rglob("*") if p.is_file()}
+    calls = len(host.calls)
+    refused = host.act("setup", "--env", "staging", "--repo", REPO, "--keep-caddy")
+    assert (refused["result"], refused["kit"]) == ("refused", relctl.KIT.name) and "--keep-caddy" in refused["reason"]
+    assert [call[1] for call in host.calls[calls:]] == ["list-units"]  # the read-only busy check, nothing else
+    assert {p: p.read_bytes() for p in host.root.rglob("*") if p.is_file()} == files
+    dropin.write_text(relctl.DROPIN)
+    assert host.act("setup", "--env", "staging", "--repo", REPO, "--keep-caddy")["result"] == "ok"
+    assert host.act("teardown")["result"] == "ok"  # staging's site goes: Caddy restarts once, and is probed after
+    probed.clear()
+    stale["until"] = host.restarts()
+    assert (host.act("teardown")["result"], probed, host.restarts()) == ("ok", [], stale["until"])
+    with pytest.raises(SystemExit):
+        host.act("teardown", "--keep-caddy")
+
+
 class Killed(BaseException):
     """A SIGKILL between two writes: nothing in relctl may catch it."""
 
