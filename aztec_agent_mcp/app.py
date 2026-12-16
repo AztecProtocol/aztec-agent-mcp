@@ -97,7 +97,7 @@ def create_app(
             if in_progress[label] >= IN_PROGRESS_PER_LABEL:
                 busy = refusal("Too many requests in progress", 429, **{"Retry-After": str(BUSY_RETRY_SECONDS)})
                 return await busy(scope, receive, send)
-            # Held until the call returns, which is after its work even when the client has left.
+            # Held until the call returns: a client that leaves does not cancel its call's work.
             in_progress[label] += 1
             try:
                 return await keyed(scope, receive, send, authenticated)
