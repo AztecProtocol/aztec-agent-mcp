@@ -25,6 +25,7 @@ from aztec_agent_mcp.wake import Hub
 NAME = "agents-azteczkvm"
 BODY_MAX = 32768
 BODY_SECONDS = 10
+STOP_SECONDS = 30
 
 
 def refusal(text: str, status: int, **headers: str) -> PlainTextResponse:
@@ -129,6 +130,15 @@ def closing(hub: Hub, receive: Receive) -> Receive:
         return message
 
     return receiving
+
+
+def service(app: ASGIApp, hub: Hub | None) -> "Server":
+    """The server as production runs it. A stop waits at most `STOP_SECONDS` for open requests, then cancels them, so
+    a call held on Slack or a client never delays a restart until systemd kills the process."""
+    config = uvicorn.Config(
+        app, proxy_headers=False, access_log=False, workers=1, timeout_graceful_shutdown=STOP_SECONDS
+    )
+    return Server(config, hub)
 
 
 class Server(uvicorn.Server):

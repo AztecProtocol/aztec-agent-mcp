@@ -17,7 +17,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from aztec_agent_mcp import links
 from aztec_agent_mcp.__main__ import listener
-from aztec_agent_mcp.app import create_app
+from aztec_agent_mcp.app import create_app, service
 from aztec_agent_mcp.compose import Emoji, Link, Quote, Text, byline, line, render, said, words
 from aztec_agent_mcp.config import Config, load
 from aztec_agent_mcp.fields import Branch, Number, Title
@@ -292,6 +292,45 @@ async def test_the_service_answers_on_the_socket_systemd_passes(
         finally:
             server.should_exit = True
             await serving
+
+
+@pytest.mark.anyio
+async def test_a_stop_ends_in_its_bound_while_a_call_still_waits_on_slack(
+    anyio_backend: str, fake: FakeSlack, config: Config, short_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("aztec_agent_mcp.app.STOP_SECONDS", 1)
+    key = issue(config.keys_dir, "alice")
+    write_owners(config.owners_dir, OWNERS)
+    gate, entered = asyncio.Event(), asyncio.Event()
+    gate.set()
+
+    async def gated(request: httpx.Request) -> httpx.Response:
+        if not gate.is_set():
+            entered.set()
+        await gate.wait()
+        return fake.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gated)) as upstream:
+        identity = await identify(TOKEN, upstream)
+        slack = Slack(TOKEN, CHANNEL, upstream, named=identity.named, icons=config.owners_dir / ICON_MAP)
+        server = service(create_app(config, identity, slack), None)
+        running = asyncio.ensure_future(server.serve(sockets=[unix_listener(short_dir / "mcp.sock")]))
+        transport = httpx.AsyncHTTPTransport(uds=str(short_dir / "mcp.sock"))
+        async with httpx.AsyncClient(transport=transport, base_url=ORIGIN.replace("https://", "http://")) as http:
+            call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+            call["params"] = {"name": "read_messages", "arguments": {}}
+            headers = {"Authorization": f"Bearer {key}", "Accept": "application/json, text/event-stream"}
+            gate.clear()
+            reading = asyncio.ensure_future(http.post("/mcp", json=call, headers=headers))
+            try:
+                await asyncio.wait_for(entered.wait(), 5)
+                server.should_exit = True
+                await asyncio.wait_for(asyncio.shield(running), 3)
+                assert not gate.is_set()
+            finally:
+                gate.set()
+                await running
+                await asyncio.gather(reading, return_exceptions=True)
 
 
 WORKSPACE_URL = "https://example.slack.com/"

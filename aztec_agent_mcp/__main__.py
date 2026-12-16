@@ -14,9 +14,8 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import httpx
-import uvicorn
 
-from aztec_agent_mcp.app import Server, create_app
+from aztec_agent_mcp.app import create_app, service
 from aztec_agent_mcp.config import Config, load
 from aztec_agent_mcp.slack import CUSTOMIZE, ICON_MAP, Identity, Slack, identify
 from aztec_agent_mcp.wake import Hub
@@ -74,8 +73,7 @@ def main() -> None:
     slack = Slack(token, config.channel, client(), named=identity.named, icons=config.owners_dir / ICON_MAP)
     hub = Hub(config, identity, slack) if config.wake else None
     app = create_app(config, identity, slack, hub=hub)
-    server = Server(uvicorn.Config(app, proxy_headers=False, access_log=False, workers=1), hub)
-    server.run(sockets=[sock])
+    service(app, hub).run(sockets=[sock])
 
 
 if __name__ == "__main__":
