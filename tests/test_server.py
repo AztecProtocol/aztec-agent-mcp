@@ -14,8 +14,10 @@ from typing import Any, cast
 
 import httpx
 import pytest
+from starlette.types import Message
 
 import aztec_agent_mcp.tools
+from aztec_agent_mcp.app import read_body, replay
 from aztec_agent_mcp.compose import escape
 from aztec_agent_mcp.config import CHANNELS, Config
 from aztec_agent_mcp.context import ToolContext
@@ -345,7 +347,7 @@ async def test_requests_off_the_endpoint_or_misaddressed_are_refused(server: Ser
     assert oversized.status_code == 413
 
 
-# The GET is the shape the SDK would answer with an event stream that never ends.
+# This Accept is what makes the SDK serve a GET as an event stream.
 @pytest.mark.parametrize(("method", "headers"), [("GET", {"Accept": "text/event-stream"}), ("DELETE", {}), ("PUT", {})])
 async def test_a_keyed_request_is_a_post(server: Server, method: str, headers: dict[str, str]) -> None:
     async with asyncio.timeout(5):
@@ -358,7 +360,7 @@ async def test_a_keyed_request_is_a_post(server: Server, method: str, headers: d
 
 
 async def parts(*chunks: bytes, stall: bool = False) -> AsyncIterator[bytes]:
-    """A chunked body, as a client streams one; with `stall`, one that never ends."""
+    """A chunked body; with `stall`, one that never ends."""
     for chunk in chunks:
         yield chunk
     if stall:
@@ -399,11 +401,35 @@ async def test_the_server_serves_no_subscription_stream(server: Server) -> None:
     }
 
 
+async def test_a_client_that_leaves_is_not_answered_and_its_leaving_reaches_the_transport(anyio_backend: str) -> None:
+    async def leaving() -> Message:
+        return {"type": "http.disconnect"}
+
+    sent: list[Message] = [{"type": "http.disconnect"}, {"type": "http.request", "body": b"{", "more_body": True}]
+
+    async def half() -> Message:
+        return sent.pop()
+
+    assert await read_body(half) is None
+    replaying = replay(b"", leaving)
+    assert [await replaying(), await replaying()] == [
+        {"type": "http.request", "body": b"", "more_body": False},
+        {"type": "http.disconnect"},
+    ]
+
+
+async def test_a_keyed_body_declared_too_large_is_refused_unread(server: Server) -> None:
+    headers = {**posting(server.keys["alice"]), "Content-Length": "40000"}
+    async with asyncio.timeout(5):
+        refused = await server.http.post("/mcp", content=parts(b"{", stall=True), headers=headers)
+    assert (refused.status_code, refused.headers["connection"]) == (413, "close")
+
+
 async def test_a_keyed_body_is_read_whole_whatever_its_framing(server: Server) -> None:
     headers = posting(server.keys["alice"])
     call = b'{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}'
     listed = await server.http.post("/mcp", content=parts(call[:20], call[20:]), headers=headers)
-    assert listed.status_code == 200 and listed.json()["result"]["tools"]
+    assert listed.status_code == 200 and listed.json()["result"]["tools"] and "connection" not in listed.headers
     empty = await server.http.post("/mcp", content=b"", headers=headers)
     assert empty.status_code == 400
     oversized = await server.http.post("/mcp", content=parts(*[b" " * 1000] * 40), headers=headers)

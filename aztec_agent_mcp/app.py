@@ -69,9 +69,12 @@ def create_app(
                     headers={"WWW-Authenticate": f'Bearer realm="{NAME}"', "Cache-Control": "no-store"},
                 )
                 return await denied(scope, receive, send)
-            # Only a POST ends on its own: the SDK answers a GET with an event stream that stays open.
+            # Single answers only: the SDK would serve a GET as an event stream.
             if scope["method"] != "POST":
                 return await refusal("Method not allowed", 405, Allow="POST")(scope, receive, send)
+            declared = headers.get("content-length", "")
+            if declared.isdigit() and (len(declared) > 9 or int(declared) > BODY_MAX):
+                return await refusal("Request body too large", 413)(scope, receive, send)
             body = await read_body(receive)
             if body is None:
                 return
@@ -88,8 +91,8 @@ def create_app(
 
 
 def ending_unread(receive: Receive, send: Send) -> tuple[Receive, Send]:
-    """Closes the connection when the answer starts before the client has sent the whole body: uvicorn's h11 protocol
-    otherwise keeps it while the client goes on sending, since each byte it receives cancels the keep-alive timer."""
+    """Closes the connection when the answer starts before the client has sent the whole body: with uvicorn's h11
+    protocol it otherwise lasts for as long as the client keeps sending."""
     whole = False
 
     async def receiving() -> Message:
@@ -149,8 +152,7 @@ def closing(hub: Hub, receive: Receive) -> Receive:
 
 
 def service(app: ASGIApp, hub: Hub | None) -> "Server":
-    """The server as production runs it. A stop waits at most `STOP_SECONDS` for open requests, then cancels them, so
-    a call held on Slack or a client never delays a restart until systemd kills the process."""
+    """The server as production runs it: a stop waits at most `STOP_SECONDS` for open requests, then cancels them."""
     config = uvicorn.Config(
         app, proxy_headers=False, access_log=False, workers=1, timeout_graceful_shutdown=STOP_SECONDS
     )
