@@ -419,9 +419,13 @@ async def test_a_client_that_leaves_is_not_answered_and_its_leaving_reaches_the_
 
 
 async def test_a_keyed_body_declared_too_large_is_refused_unread(server: Server) -> None:
+    async def unread() -> AsyncIterator[bytes]:
+        raise AssertionError("the body was read")
+        yield b""
+
     headers = {**posting(server.keys["alice"]), "Content-Length": "40000"}
     async with asyncio.timeout(5):
-        refused = await server.http.post("/mcp", content=parts(b"{", stall=True), headers=headers)
+        refused = await server.http.post("/mcp", content=unread(), headers=headers)
     assert (refused.status_code, refused.headers["connection"]) == (413, "close")
 
 
@@ -429,6 +433,8 @@ async def test_a_keyed_body_is_read_whole_whatever_its_framing(server: Server) -
     headers = posting(server.keys["alice"])
     call = b'{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}'
     listed = await server.http.post("/mcp", content=parts(call[:20], call[20:]), headers=headers)
+    padded = await server.http.post("/mcp", content=call, headers={**headers, "Content-Length": f"{len(call):012d}"})
+    assert padded.status_code == 200
     assert listed.status_code == 200 and listed.json()["result"]["tools"] and "connection" not in listed.headers
     empty = await server.http.post("/mcp", content=b"", headers=headers)
     assert empty.status_code == 400

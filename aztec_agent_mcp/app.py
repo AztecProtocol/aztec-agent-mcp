@@ -72,8 +72,11 @@ def create_app(
             # Single answers only: the SDK would serve a GET as an event stream.
             if scope["method"] != "POST":
                 return await refusal("Method not allowed", 405, Allow="POST")(scope, receive, send)
-            declared = headers.get("content-length", "")
-            if declared.isdigit() and (len(declared) > 9 or int(declared) > BODY_MAX):
+            try:
+                declared = int(headers.get("content-length", "0"))
+            except ValueError:  # Unreadable as a number: the bytes read decide.
+                declared = 0
+            if declared > BODY_MAX:
                 return await refusal("Request body too large", 413)(scope, receive, send)
             body = await read_body(receive)
             if body is None:
@@ -91,8 +94,8 @@ def create_app(
 
 
 def ending_unread(receive: Receive, send: Send) -> tuple[Receive, Send]:
-    """Closes the connection when the answer starts before the client has sent the whole body: with uvicorn's h11
-    protocol it otherwise lasts for as long as the client keeps sending."""
+    """Adds `Connection: close` to an answer started before the whole body has arrived: uvicorn's h11 protocol ends
+    such a connection only when told to."""
     whole = False
 
     async def receiving() -> Message:
