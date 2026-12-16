@@ -22,7 +22,7 @@ The fence is tested. `dev/fake_slack.py` refuses, and fails the test for, any re
 
 ## What production runs
 
-The package `aztec_agent_mcp/`, `requirements.txt` and everything in `deploy/` are what the host runs; `deploy/README.md` maps each to its host path. Editing one changes what the next deploy runs.
+The package `aztec_agent_mcp/`, `uv.lock` and everything in `deploy/` are what the host runs; `deploy/README.md` maps each to its host path. Editing one changes what the next deploy runs.
 
 - Staging runs releases: one sealed directory per commit of `main` under `/srv/aztec-agent-mcp-staging/releases/`, its venv built by an unprivileged build from hash-pinned wheels (`--only-binary=:all:`) on Ubuntu 24.04 arm64, Python 3.12. Production adopts releases beside its earlier layout (`deploy/bootstrap.sh`, `deploy/systemd/`), which stays installed so `restore-legacy` can return to it.
 - The Slack token reaches the host only from Parameter Store, through `setup`: a stored token replaces the file only once Slack takes it as a bot's within the scopes above that reads this environment's channel, and only if it is not the other environment's token. Production's file is also its earlier service's, so `setup` leaves it alone while that service serves. A service loads the file at start, so every restart, rollback and recovery loads it as it is then; `deploy --restart` of the running commit restarts the service through commissioning.

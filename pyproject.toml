@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Channel-scoped Slack tools served over MCP Streamable HTTP"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
-# After a change here, regenerate requirements.txt with the command in its header; tests/test_repo.py checks it.
+# After a change here, run uv lock, then the command in requirements.txt's header; tests/test_repo.py checks it.
 dependencies = [
     "httpx==0.28.1",
     "mcp==2.3.0",
