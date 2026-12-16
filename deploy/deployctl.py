@@ -46,9 +46,9 @@ KIT = ("kit_extract.py", "relctl.py", "sync_keys.py", "verify.py")
 COMMISSION = "commission"
 OPT, PROBE_MAX = "/opt/aztec-agent-mcp-host", 128 * 1024
 # The most UTF-8 bytes one script may have as send() passes it: Run Command limits the script, not the payload in it.
-# Measured on staging with size-probe --bytes: <MEASURED: largest size that passed> bytes passed; <MEASURED: smallest
-# size that failed, and how, or that none failed up to 131072>. The cap stays at or under the largest pass and at or
-# under the 64 KB AWS documents for a document.
+# On staging on 16 December 2026, size-probe --bytes scripts of 38,400, 53,248, 61,440 and 65,536 bytes each ran and
+# nothing larger was tried, so the cap keeps a 4 KiB margin under 65,536, the 64 KB AWS documents for a document: the
+# real limit was never reached.
 MAX_SCRIPT = 60 * 1024
 LONGEST_REPO = f"{'a' * 39}/{'a' * 100}"  # the longest owner/name REPO matches
 # The fetched main itself: a local branch or a fetched tag named origin/main would take precedence over it.
