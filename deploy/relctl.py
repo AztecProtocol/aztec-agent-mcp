@@ -273,20 +273,26 @@ def probe(url: str, method: str, expect: int, seconds: int) -> None:
         time.sleep(2)
 
 
-def apply_caddy(env: Env, changes: dict[str, str | None], probes: list[Any], force: bool = False) -> None:
+def apply_caddy(
+    env: Env, changes: dict[str, str | None], probes: list[Any], force: bool = False, keep: bool = False
+) -> None:
     """Validate a copy of the candidate /etc/caddy tree, then install, restart and probe; on any failure put back
     every file, the drop-in included, and restart. probes[0]: production. `force` restarts even on matching files,
-    since after a kill what Caddy has loaded may not be what is on disk."""
+    since after a kill what Caddy has loaded may not be what is on disk. `keep` refuses any change instead."""
     names = {**changes, "Caddyfile": changes.get("Caddyfile")}
     saved = {n: (env.caddy / n).read_text() if (env.caddy / n).is_file() else None for n in names}
     wanted = {n: changes.get(n, saved[n]) for n in names}
     dropin = env.units / "caddy.service.d" / "aztec-agent-mcp.conf"
     had = dropin.read_text() if dropin.is_file() else None
     if wanted == saved and had == DROPIN and not force:
+        if env.name != "production":  # no self-heal for staging: that restart would interrupt production
+            return
         with contextlib.suppress(Refused):  # Caddy may serve other bytes than these: restart onto them below
             for check in probes:
                 probe(*check)
             return
+    if keep:
+        raise Refused("refused", "Caddy's files or drop-in differ from the kit's, and --keep-caddy changes none")
     with tempfile.TemporaryDirectory() as tmp:
         for item in env.caddy.glob("*"):
             if item.is_file():
@@ -665,7 +671,7 @@ def digests(env: Env) -> dict[str, bytes]:
     return {p.name: p.read_bytes() for p in (env.cfg / "keys").iterdir() if p.is_file() and p.name[0] != "."}
 
 
-def setup(env: Env, repo: str) -> str:
+def setup(env: Env, repo: str, keep: bool = False) -> str:
     """Idempotent. The shared Caddy pieces change all or nothing: production's block moves byte for byte."""
     if not re.fullmatch(REPO, repo):
         raise Refused("refused", "--repo must be owner/name")
@@ -679,7 +685,9 @@ def setup(env: Env, repo: str) -> str:
         changes[env.fragment.name] = fragment(env, True)
     if live == LEGACY_CADDYFILE or not production.fragment.is_file():  # a split never stands without production's
         changes[production.fragment.name] = fragment(production, False)
-    apply_caddy(env, changes, [PROBE] + [(f"https://{env.host}/", "GET", 404, 120)] * (env.name == "staging"))
+    apply_caddy(
+        env, changes, [PROBE] + [(f"https://{env.host}/", "GET", 404, 120)] * (env.name == "staging"), keep=keep
+    )
     with socket.socket() as admin:
         if admin.connect_ex(("127.0.0.1", 2019)) == 0:
             raise Refused("failed", "the Caddy admin endpoint is still open")
@@ -794,7 +802,7 @@ def status(env: Env) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None, root: Path = Path("/")) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("setup", "deploy", "teardown", "restore-legacy", "status", "build"))
+    parser.add_argument("action", choices=("setup", "deploy", "teardown", "stop", "restore-legacy", "status", "build"))
     parser.add_argument("--env", choices=sorted(ENVS), default="staging")
     parser.add_argument("--commit", type=lambda s: s if re.fullmatch(r"[0-9a-f]{40}", s) else parser.error("commit"))
     parser.add_argument("--payload", type=Path)
@@ -804,7 +812,10 @@ def main(argv: list[str] | None = None, root: Path = Path("/")) -> int:
     parser.add_argument("--expect-kit")
     parser.add_argument("--expect-current")
     parser.add_argument("--restart", action="store_true", help="deploy: switch even to the release that runs")
+    parser.add_argument("--keep-caddy", action="store_true", help="staging setup: refuse rather than change Caddy")
     args = parser.parse_args(argv)
+    if args.keep_caddy and (args.action, args.env) != ("setup", "staging"):
+        parser.error("--keep-caddy applies to a staging setup only")
     if args.action == "build":
         build(args.dest)
         return 0
@@ -813,7 +824,7 @@ def main(argv: list[str] | None = None, root: Path = Path("/")) -> int:
     code = 1
     try:
         if args.action != "status":
-            if (args.action, env.name) in (("teardown", "production"), ("restore-legacy", "staging")):
+            if args.action in {"production": ("teardown", "stop"), "staging": ("restore-legacy",)}[env.name]:
                 raise Refused("refused", f"{args.action} does not apply to {env.name}")
             lock = env.at("/run/aztec-agent-mcp-host.lock")
             fd = args.lock_fd if args.lock_fd is not None else os.open(lock, os.O_CREAT | os.O_WRONLY, 0o600)
@@ -823,19 +834,26 @@ def main(argv: list[str] | None = None, root: Path = Path("/")) -> int:
                 raise Refused("busy", "another action holds the host lock") from None
             expect(env, args.expect_kit, args.expect_current)
         if args.action == "setup":
-            out["result"] = setup(env, args.repo)
+            out["result"] = setup(env, args.repo, args.keep_caddy)
         elif args.action == "deploy":
             out["result"] = deploy(env, args.commit, args.payload, args.restart)
         elif args.action == "teardown":
             out["result"] = teardown(env)
+        elif args.action == "stop":  # the wait goes off with no key mirror, Caddy or healthy release; files all stay
+            stop(units := [f"{env.unit}.socket", f"{env.unit}.service"])  # the socket first, or a request restarts it
+            present = [u for u in units if (env.units / u).exists()]  # no file: no `disabled` answer, nothing to start
+            state = {u: sh("systemctl", "is-enabled", u, check=False).stdout.strip() for u in present}
+            if any(answer != "disabled" for answer in state.values()):  # one left enabled starts again at boot
+                raise Refused("broken", f"stopped, but not plainly disabled: {state}")
+            out["result"] = "ok"
         elif args.action == "restore-legacy":
             out["result"] = restore_legacy(env)
         else:
             out |= status(env)
             out["result"] = "ok"
         code = 0
-    except (Refused, OSError) as stop:
-        out["result"], out["reason"] = getattr(stop, "result", "failed"), str(stop)[:300]
+    except (Refused, OSError) as failure:
+        out["result"], out["reason"] = getattr(failure, "result", "failed"), str(failure)[:300]
         code = 75 if out["result"] == "busy" else 1
     out = {"commit": env.target("current"), "previous": env.target("previous"), "kit": kit_of(env)} | out
     out["mem_available_mb"] = available()

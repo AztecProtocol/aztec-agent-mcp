@@ -105,7 +105,7 @@ def accepted(relctl: Path, line: str, tmp: Path) -> list[tuple[Any, ...]]:
 
         return record
 
-    for name in ("setup", "deploy", "teardown", "restore_legacy", "expect"):
+    for name in ("setup", "deploy", "teardown", "stop", "restore_legacy", "expect"):
         setattr(module, name, stub(name))
     argv = shlex.split(line)
     assert argv[:2] == ["/usr/bin/python3", "-IB"]
@@ -133,11 +133,13 @@ def test_the_setup_frame_installs_the_real_kit_and_relctl_accepts_its_line(
     assert list((tmp_path / "var" / "incoming").iterdir()) == []  # the frame's trap removed its run dir
     assert accepted(installed / "relctl.py", relctl_line(script), tmp_path) == [
         ("expect", "staging", "none", None),
-        ("setup", "staging", REPO),
+        ("setup", "staging", REPO, False),
     ]
+    script, _, _ = dry(capsys, "setup", "--env", "staging", "--commit", host.commit, "--keep-caddy")
+    assert accepted(installed / "relctl.py", relctl_line(script), tmp_path)[-1] == ("setup", "staging", REPO, True)
 
 
-def test_the_deploy_frame_delivers_the_release_and_relctl_accepts_deploy_and_teardown(
+def test_the_deploy_frame_delivers_the_release_and_relctl_accepts_deploy_teardown_and_stop(
     host: SimpleNamespace, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     record_state(host, {"kit": host.kit, "kit_commit": host.commit, "commit": None})
@@ -170,6 +172,11 @@ def test_the_deploy_frame_delivers_the_release_and_relctl_accepts_deploy_and_tea
         ("expect", "staging", host.kit, host.commit),  # bound to the commit status recorded
         ("teardown", "staging"),
     ]
+    script, _, _ = dry(capsys, "stop", "--env", "staging")
+    assert accepted(kit, relctl_line(script), tmp_path) == [
+        ("expect", "staging", host.kit, host.commit),
+        ("stop", ["aztec-agent-mcp-staging.socket", "aztec-agent-mcp-staging.service"]),
+    ]
 
 
 def test_production_setup_installs_the_real_kit_and_lists_what_it_renders_and_the_first_split_writes(
@@ -190,7 +197,7 @@ def test_production_setup_installs_the_real_kit_and_lists_what_it_renders_and_th
     assert (installed / "COMMIT").read_text() == f"{host.commit}\n"
     assert accepted(installed / "relctl.py", relctl_line(script), tmp_path) == [
         ("expect", "production", "none", None),
-        ("setup", "production", PRODUCTION),
+        ("setup", "production", PRODUCTION, False),
     ]
 
 

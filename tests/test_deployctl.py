@@ -280,11 +280,14 @@ def test_build_sizes_each_script_as_the_widest_target_renders_it_and_fails_one_o
     host: SimpleNamespace, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sizes = deployctl.widest(built := deployctl.build(host.commit))
-    write_local(deployctl.ROOT, region="ab-" + "c" * 27 + "-1", production=deployctl.LONGEST_REPO)
-    record_state(host, {"kit": built[2], "kit_commit": host.commit, "commit": host.commit}, env="production")
-    for action, *flag in (("setup",), ("deploy", "--restart")):
-        script = dry_run(capsys, action, "--env", "production", "--commit", host.commit, *flag)[0]
+    longest = deployctl.LONGEST_REPO
+    write_local(deployctl.ROOT, region="ab-" + "c" * 27 + "-1", repo=longest, production=longest)
+    for env in ("staging", "production"):
+        record_state(host, {"kit": built[2], "kit_commit": host.commit, "commit": host.commit}, env=env)
+    for env, action, *flag in (("staging", "setup", "--keep-caddy"), ("production", "deploy", "--restart")):
+        script = dry_run(capsys, action, "--env", env, "--commit", host.commit, *flag)[0]
         assert len(script.encode()) == sizes[action]
+    assert len(dry_run(capsys, "setup", "--env", "production", "--commit", host.commit)[0].encode()) < sizes["setup"]
     for cap, verdict in (
         (max(sizes.values()), "every target fits"),
         (max(sizes.values()) - 1, "the widest target is over"),
@@ -409,6 +412,27 @@ def test_production_setup_lists_what_the_kit_renders_for_production(
     assert "== /etc/aztec-agent-mcp-host/production/config.toml sha256 " in notes
 
 
+def test_keep_caddy_goes_only_on_a_staging_setup_whose_notes_say_it_writes_none_of_caddy_s_files(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None})
+    plain, notes, _ = dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit)
+    kept, kept_notes, _ = dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit, "--keep-caddy")
+    assert kept == plain.removesuffix("\n") + " --keep-caddy\n"
+    said = "files setup installs:\n--keep-caddy: writes none of Caddy's files below; refuses if the host's differ\n"
+    assert kept_notes == notes.replace("files setup installs:\n", said)
+    for argv in (
+        ["setup", "--env", "production", "--commit", host.commit],
+        ["deploy", "--env", "staging", "--commit", host.commit],
+        ["teardown", "--env", "staging"],
+        ["stop", "--env", "staging"],
+        ["status", "--env", "staging"],
+        ["build", "--commit", host.commit],
+    ):
+        assert deployctl.main([*argv, "--keep-caddy"]) == 2
+        assert capsys.readouterr().err == "deployctl: --keep-caddy applies to a staging setup only\n"
+
+
 def test_setup_runs_the_kit_code_only_from_an_archived_commit_on_main(
     clone: Path,
     host: SimpleNamespace,
@@ -522,6 +546,28 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
     assert " aztec-agent-mcp-staging.socket caddy.service || true" in staging and "-production" not in staging
     for frame in (script, status, probe):
         assert subprocess.run(["dash", "-n", "-c", frame], check=False).returncode == 0
+
+
+def test_stop_runs_the_recorded_kit_bound_to_kit_and_current_and_never_on_production(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None})
+    assert deployctl.main(["stop", "--env", "staging"]) == 2
+    assert "no kit yet" in capsys.readouterr().err
+    kit, commit = deployctl.build(host.commit)[2], "d" * 40
+    record_state(host, {"kit": kit, "kit_commit": host.commit, "commit": commit})
+    script, notes, digest = dry_run(capsys, "stop", "--env", "staging")
+    teardown = dry_run(capsys, "teardown", "--env", "staging")[0]
+    assert (notes, script) == ("", teardown.replace(" teardown --env staging ", " stop --env staging "))
+    assert script.splitlines()[-1].endswith(
+        f"stop --env staging --lock-fd 9 --expect-kit {kit} --expect-current {commit}"
+    )
+    host.ssm.invocations = [{"Status": "Success", "StandardOutputContent": 'RESULT {"result":"ok"}\n'}]
+    assert deployctl.main(["stop", "--env", "staging", "--apply", "--target", "staging", "--script-sha", digest]) == 0
+    assert host.ssm.sent[0]["Parameters"]["commands"] == [script]
+    assert deployctl.main(["stop", "--env", "production"]) == 2
+    assert capsys.readouterr().err.endswith("deployctl: stop does not take --env production\n")
+    assert len(host.ssm.sent) == 1
 
 
 def test_size_probe_without_bytes_sends_filler_as_long_as_the_larger_real_script(
@@ -1172,7 +1218,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 592
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 597
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 

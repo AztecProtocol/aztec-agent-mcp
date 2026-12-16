@@ -240,22 +240,23 @@ def deploy_lines(top: list[str], env: str, built: Built, bound: list[str], resta
     return [*frame(top, parts["deploy"]), *relctl(k, "deploy", env, "--commit", c, "--payload", '"$d/p.tgz"', *flags)]
 
 
-def setup_lines(top: list[str], env: str, built: Built, expect: list[str], repo: str) -> list[str]:
+def setup_lines(top: list[str], env: str, built: Built, expect: list[str], repo: str, keep: bool) -> list[str]:
     c, parts, k = built
     extractor = parts["setup"]["kit_extract.py"].decode()
     if "\0" in extractor or "EXTRACT" in extractor.split("\n") or not extractor.endswith("\n"):
         raise Refused("deploy/kit_extract.py must end with a newline and hold no NUL byte or line reading EXTRACT")
     lines = [*frame(top, parts["setup"]), f"""/usr/bin/python3 -IB - "$d/p.tgz" {k} {c} <<'EXTRACT'"""]
-    return [*lines, extractor + "EXTRACT", *relctl(k, "setup", env, *expect, "--repo", repo)]
+    return [*lines, extractor + "EXTRACT", *relctl(k, "setup", env, *expect, "--repo", repo, *["--keep-caddy"] * keep)]
 
 
 def widest(built: Built) -> dict[str, int]:
-    """The UTF-8 bytes of C's setup and deploy scripts at their longest: production, a recorded kit and commit, the
-    longest repo and --restart, and, since build has no target, a head line for a region of up to 32 characters."""
-    top = head({"account": "0" * 12, "region": "x" * 32, "instance": "i-" + "0" * 17}, "production")
+    """The UTF-8 bytes of C's setup and deploy scripts at their longest: a recorded kit and commit, the longest repo,
+    staging's setup with --keep-caddy (longer than production's, which never takes it), production's deploy with
+    --restart and, since build has no target, a head line for a region of up to 32 characters."""
+    top = {"account": "0" * 12, "region": "x" * 32, "instance": "i-" + "0" * 17}
     expect = ["--lock-fd", "9", "--expect-kit", built[2]]
-    setup = setup_lines(top, "production", built, expect, LONGEST_REPO)
-    deploy = deploy_lines(top, "production", built, [*expect, "--expect-current", built[0]], True)
+    setup = setup_lines(head(top, "staging"), "staging", built, expect, LONGEST_REPO, True)
+    deploy = deploy_lines(head(top, "production"), "production", built, [*expect, "--expect-current", built[0]], True)
     return {name: len(("\n".join(lines) + "\n").encode()) for name, lines in (("setup", setup), ("deploy", deploy))}
 
 
@@ -287,11 +288,11 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
     bound = [*expect, "--expect-current", state["commit"] or "none"]
     shown = "; ".join(f"{k} {json.dumps(state[k])}" for k in FACTS if state[k] is not None)
     facts = f"{env} now: {shown}\n" * bool(shown)
-    if args.action in ("deploy", "teardown", "restore-legacy") and state["kit"] is None:
+    if args.action in ("deploy", "teardown", "stop", "restore-legacy") and state["kit"] is None:
         raise Refused(f"{env} has no kit yet: run setup --env {env} first")
-    if args.action in ("teardown", "restore-legacy"):
+    if args.action in ("teardown", "stop", "restore-legacy"):
         plain = [*top, "umask 077", *LOCK, "umask 022", *relctl(state["kit"] or "", args.action, env, *bound)]
-        if args.action == "teardown" or args.apply:
+        if args.action in ("teardown", "stop") or args.apply:
             return plain, ""
         _, parts, kit = build(state["kit_commit"] or "")
         if kit != state["kit"]:
@@ -309,10 +310,11 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
         return deploy, notes + (flip(kit_module(parts), env, release=True) if adopts else "")
     if (repo := cfg["repo"].get(env, LONGEST_REPO if args.action == "size-probe" else None)) is None:
         raise Refused(f"local.toml has no [repo] {env}")
-    setup = setup_lines(top, env, built, expect, repo)
+    setup = setup_lines(top, env, built, expect, repo, args.keep_caddy)
     if args.action == "setup":
         diff = run("git", "diff", state["kit_commit"] or EMPTY_TREE, commit, "--", *(f"deploy/{k}" for k in KIT))
         notes = f"kit {kit}; root code changed since the installed kit:\n{diff.decode()}files setup installs:\n"
+        notes += "--keep-caddy: writes none of Caddy's files below; refuses if the host's differ\n" * args.keep_caddy
         return setup, notes + ("" if args.apply else installs(kit_module(parts), env, repo, kit, state["caddyfile"]))
     largest = max(len("\n".join(frame).encode()) for frame in (setup, deploy)) + 1
     return [*top, ": <<'PAYLOAD'", "A" * largest, "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""], ""
@@ -534,14 +536,15 @@ def icon(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="deployctl", description=__doc__)
-    actions = ("build", "status", "size-probe", "setup", "deploy", "teardown", "restore-legacy", "issue", "own", "icon")
-    p.add_argument("action", choices=actions)
+    actions = ("build", "status", "size-probe", "setup", "deploy", "teardown", "stop", "restore-legacy")
+    p.add_argument("action", choices=(*actions, "issue", "own", "icon"))
     p.add_argument("--env", choices=list(PREFIX))
     p.add_argument("--target", choices=list(PREFIX), help="with --apply: must equal --env")
     p.add_argument("--script-sha", help="with --apply: the sha256 the dry-run printed")
     p.add_argument("--apply", action="store_true", help="send the script instead of printing it")
     p.add_argument("--no-owner", action="store_true", help="issue: a key no member owns")
     p.add_argument("--restart", action="store_true", help="deploy: switch even to the release that runs")
+    p.add_argument("--keep-caddy", action="store_true", help="staging setup: refuse rather than change Caddy")
     p.add_argument("--remove", action="store_true", help="icon: the label keeps no icon of its own")
     p.add_argument("--icon", help="icon: one of the server's icons, held by no other label")
     p.add_argument("--bytes", type=int, help="size-probe, with no --commit: send a script of exactly this many bytes")
@@ -556,6 +559,8 @@ def main(argv: list[str] | None = None) -> int:
             raise Refused(f"{args.action} needs --commit")
         if args.restart and args.action != "deploy":
             raise Refused("--restart applies to deploy only")
+        if args.keep_caddy and (args.action, args.env) != ("setup", "staging"):
+            raise Refused("--keep-caddy applies to a staging setup only")
         if args.action == "build":
             commit, parts, kit = built = build(args.commit)
             sizes, over = widest(built), "the widest target is over"
@@ -566,7 +571,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if max(sizes.values()) <= MAX_SCRIPT else 1
         if args.env is None:
             raise Refused(f"{args.action} needs --env")
-        if (args.env, args.action) in (("production", "teardown"), ("staging", "restore-legacy")):
+        if args.action in {"production": ("teardown", "stop"), "staging": ("restore-legacy",)}[args.env]:
             raise Refused(f"{args.action} does not take --env {args.env}")
         cfg = load_local(ROOT / "deploy" / "local.toml")
         if writer := {"issue": issue, "own": own, "icon": icon}.get(args.action):
