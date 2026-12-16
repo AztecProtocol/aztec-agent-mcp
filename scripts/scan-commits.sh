@@ -41,8 +41,8 @@ command -v gitleaks >/dev/null || {
 flags=(--no-banner --redact --ignore-gitleaks-allow --config "$config")
 # gitleaks git skips every file in the default path allowlist, which extending the default
 # rules always brings in. Read from stdin, added lines carry no path for it to match. --text
-# also reads what git deems binary, hence sed under LC_ALL=C; the "@@" kept per hunk stops a
-# match spanning two.
+# also reads what git deems binary, hence sed under LC_ALL=C. Each hunk header becomes "@@",
+# replaced before ">" is stripped so no added line becomes one, and no match spans two hunks.
 added=(git log --diff-merges=first-parent -p -U0 --text --no-textconv --no-color --format= --output-indicator-new='>' "$scope")
 if ! gitleaks git "${flags[@]}" --log-opts="--no-color --diff-merges=first-parent $scope" . ||
   ! "${added[@]}" | LC_ALL=C sed -n -e 's/^@@.*/@@/p' -e 's/^>//p' | gitleaks stdin "${flags[@]}" ||
