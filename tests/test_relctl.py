@@ -1207,7 +1207,7 @@ def test_the_result_line_stays_whole_json_however_many_checks_ran(host: Host, mo
     assert len(host.act("status", lock=False)["checks"]) == 16
 
 
-# sha256 of each file the kit rendered before the wait existed. Production's may never move with staging's.
+# sha256 of each file the kit rendered before the wait existed: only the wait and staging's descriptors may differ.
 BEFORE = {
     "production": {
         "/etc/aztec-agent-mcp/release.toml": "18a053094b8cbd0658740e9b69ad1431633b0d79d498f50a38c7b284ee60a07d",
@@ -1256,22 +1256,24 @@ def sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def test_production_renders_as_before_and_staging_gains_only_the_wait_and_its_descriptors() -> None:
+def test_each_environment_gains_only_the_wait_and_staging_also_its_descriptors() -> None:
     kit = Path("/opt/aztec-agent-mcp-host/kits") / ("0" * 64)
     for name, before in BEFORE.items():
-        files = {str(path): text for path, text in relctl.rendered(relctl.Env(name), REPO, kit).items()}
+        env = relctl.Env(name)
+        files = {str(path): text for path, text in relctl.rendered(env, REPO, kit).items()}
+        config = str(env.config)
+        assert files[config].endswith("send_message = false\nwake = true\n")
+        files[config] = files[config].removesuffix("wake = true\n")
         if name == "staging":
-            config, unit = (f"/etc/{STAGING}/config.toml", f"/etc/systemd/system/{STAGING}.service")
-            assert files[config].endswith("send_message = false\nwake = true\n")
+            unit = f"/etc/systemd/system/{STAGING}.service"
             assert files[unit].count("\nLimitNOFILE=512\n") == 1
-            files[config] = files[config].removesuffix("wake = true\n")
             files[unit] = files[unit].replace("\nLimitNOFILE=512\n", "\nLimitNOFILE=256\n")
         assert {path: sha(text) for path, text in files.items()} == before
     legacy = relctl.LEGACY_CADDYFILE + relctl.fragment(relctl.Env("production"), False)
     assert sha(legacy) == "a4c482bdbdc03216506695bb3e2958a8c80736586f14fc87af409112547dfe95"
 
 
-@pytest.mark.parametrize(("env", "wake"), [("staging", True), ("staging", False), ("production", False)])
+@pytest.mark.parametrize(("env", "wake"), [("staging", True), ("staging", False), ("production", True)])
 def test_the_config_the_kit_writes_is_one_the_service_loads_with_its_wait(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env: str, wake: bool
 ) -> None:
