@@ -584,7 +584,8 @@ async def test_a_wait_answered_before_its_whole_body_closes_its_connection(woken
 
     json_body = {"Content-Type": "application/json"}
     refused = await woken.http.post("/mcp?wake", content=b"{}", headers={"Content-Type": "text/plain"})
-    timed_out = await woken.http.post("/mcp?wake", content=stalled(), headers={**json_body, "Content-Length": "40"})
+    async with asyncio.timeout(5):
+        timed_out = await woken.http.post("/mcp?wake", content=stalled(), headers={**json_body, "Content-Length": "40"})
     assert [(each.status_code, each.headers["connection"]) for each in (refused, timed_out)] == [
         (415, "close"),
         (408, "close"),

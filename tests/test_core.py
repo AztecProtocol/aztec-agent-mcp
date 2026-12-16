@@ -304,21 +304,20 @@ async def test_an_answer_before_the_body_ends_the_connection_the_client_still_se
         slack = Slack(TOKEN, CHANNEL, upstream, named=identity.named, icons=config.owners_dir / ICON_MAP)
         server = service(create_app(config, identity, slack), None)
         running = asyncio.ensure_future(server.serve(sockets=[unix_listener(short_dir / "mcp.sock")]))
+        reader, writer = await asyncio.open_unix_connection(str(short_dir / "mcp.sock"))
         try:
-            reader, writer = await asyncio.open_unix_connection(str(short_dir / "mcp.sock"))
             host = ORIGIN.removeprefix("https://")
             writer.write(f"POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Length: 1000\r\n\r\n{{".encode())
             async with asyncio.timeout(5):
                 assert (await reader.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 401 ")
                 await reader.readexactly(len("Agent credential required"))
-                # A byte after the answer would cancel the server's keep-alive timer for good; a closed connection
-                # refuses it or reads as its end.
+                # Still sending after the answer: the server refuses the bytes or ends the connection.
                 with contextlib.suppress(ConnectionError):
                     writer.write(b" ")
                     await writer.drain()
                     assert await reader.read() == b""
-            writer.close()
         finally:
+            writer.close()
             server.should_exit = True
             await running
 
@@ -358,6 +357,7 @@ async def test_a_stop_ends_in_its_bound_while_a_call_still_waits_on_slack(
                 assert not gate.is_set()
             finally:
                 gate.set()
+                server.should_exit = True
                 await running
                 await asyncio.gather(reading, return_exceptions=True)
 
