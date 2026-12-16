@@ -504,19 +504,24 @@ def legacy_serves(env: Env) -> bool:
 
 def slack(env: Env, token: str | None = None) -> str | None:
     """None once Slack, over HTTPS with no redirect, takes the token (the env's file by default) as a bot's, with every
-    scope the service needs and none outside them, and lets it read the env's channel; else a fixed code."""
+    scope the service needs and none outside them, lets it read the env's channel and, for staging, refuses it
+    production's by name; else a fixed code."""
     token = (env.cfg / "slack-bot-token").read_text(errors="replace").strip() if token is None else token
     (opener := urllib.request.OpenerDirector()).add_handler(urllib.request.HTTPSHandler())
-    for call in ("auth.test", f"conversations.history?channel={ENVS[env.name]['channel']}&limit=1"):
+    own, other = (f"conversations.history?channel={ENVS[e]['channel']}&limit=1" for e in (env.name, "production"))
+    for i, call in enumerate(("auth.test", own, other)[: 2 + (env.name == "staging")]):
         request = urllib.request.Request(f"https://slack.com/api/{call}", headers={"Authorization": f"Bearer {token}"})
         try:  # history's answer holds the latest message whole; kept: status, ok, error, auth.test's bot and scopes
             with opener.open(request, timeout=15) as answer:
                 body, scopes = json.loads(answer.read(2**22)), ",".join(answer.headers.get_all("x-oauth-scopes") or [])
-                ok = answer.status == 200 and isinstance(body, dict) and body.get("ok") is True
+                ok = (http := answer.status) == 200 and isinstance(body, dict) and body.get("ok") is True
             ok = ok and (call != "auth.test" or (isinstance(body.get("bot_id"), str) and body["bot_id"] != ""))
             error = body.get("error") if isinstance(body, dict) else None
         except Exception:
             return "unreachable"
+        refused = http == 200 and error in ("not_in_channel", "channel_not_found") and body.get("ok") is False
+        if i == 2 and (ok or refused):  # staging: production's channel must refuse the token, by name
+            return "reads production's channel" if ok else None
         if not ok:
             return error if isinstance(error, str) and error in SLACK_ERRORS else "another error"
         if call == "auth.test" and not REQUIRED <= {s.strip() for s in scopes.split(",")} - {""} <= ALLOWED:
