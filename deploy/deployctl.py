@@ -143,6 +143,8 @@ def build(commit: str) -> Built:
             lock = tomllib.loads(Path(tmp, "uv.lock").read_text())
     if missing := [name for name in KIT if name not in files]:
         raise Refused(f"commit {rev[:12]} lacks deploy/{', deploy/'.join(missing)}")
+    if odd := [name for name in KIT if re.search(rb"[^\t\n -~]", files[name])]:  # the diff and heredoc show every byte
+        raise Refused(f"deploy/{', deploy/'.join(odd)} holds a byte other than printable ASCII, tab or newline")
     files["requirements.host.txt"] = host_requirements(requirements, lock).encode()
     kit_files = {name: files.pop(name) for name in KIT}
     return rev, {"setup": kit_files, "deploy": files}, sha("".join(f"{sha(kit_files[n])}  {n}\n" for n in KIT).encode())
@@ -331,10 +333,10 @@ def installed(state: dict[str, Any]) -> dict[str, dict[str, bytes]]:
 
 
 def kit_diff(old: dict[str, bytes], new: dict[str, bytes]) -> str:
-    """The kit's change in the bytes that run; a byte outside printable ASCII shows as \\xNN, so none hides a line."""
-    was, now = ({n: files.get(n, b"").decode("latin-1").split("\n") for n in KIT} for files in (old, new))
+    """The kit's change in the bytes that run, which `build` holds to printable ASCII, tab and newline."""
+    was, now = ({n: files[n].decode().split("\n") if n in files else [] for n in KIT} for files in (old, new))
     diff = (d for n in KIT for d in difflib.unified_diff(was[n], now[n], f"a/deploy/{n}", f"b/deploy/{n}", lineterm=""))
-    return "".join(re.sub(r"[^\t -~]", lambda c: f"\\x{ord(c[0]):02x}", line) + "\n" for line in diff)
+    return "".join(line + "\n" for line in diff)
 
 
 def kit_module(parts: dict[str, dict[str, bytes]]) -> dict[str, Any]:

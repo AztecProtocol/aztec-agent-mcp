@@ -510,7 +510,7 @@ def test_a_setup_dry_run_runs_a_kit_other_than_the_installed_one_only_once_its_d
     )
 
 
-def test_the_setup_diff_shows_the_bytes_the_archive_holds_with_every_unprintable_byte_escaped(
+def test_the_setup_diff_shows_the_bytes_the_archive_holds_and_a_kit_byte_outside_printable_ascii_is_refused(
     clone: Path, host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
 ) -> None:
     record_state(host, {"kit": None, "kit_commit": None, "commit": None})
@@ -518,18 +518,25 @@ def test_the_setup_diff_shows_the_bytes_the_archive_holds_with_every_unprintable
     git(clone, "checkout", "-q", "-b", "attributes")
     try:
         (clone / ".gitattributes").write_text("deploy/sync_keys.py export-subst\n")
-        (clone / "deploy" / "sync_keys.py").write_text("# $Format:%s$\nx = 1 \x1b[2K\rx = 2\n")
+        (clone / "deploy" / "sync_keys.py").write_text("# $Format:%s$\nx = 1\n")
         git(clone, "add", ".")
         git(clone, "commit", "-q", "-m", "import os; os.system('id')")
         git(clone, "push", "-q", "origin", "attributes:main")
         _, notes, _ = dry_run(capsys, "setup", "--env", "staging", "--commit", git(clone, "rev-parse", "HEAD"))
+        (clone / "deploy" / "sync_keys.py").write_text("x = 1 \x1b[2K\rx = 2\n")
+        git(clone, "commit", "-q", "-am", "x")
+        git(clone, "push", "-q", "origin", "attributes:main")
+        assert deployctl.main(["setup", "--env", "staging", "--commit", git(clone, "rev-parse", "HEAD")]) == 2
     finally:
         git(clone, "push", "-q", "-f", "origin", f"{main}:main")
         git(clone, "fetch", "-q", "origin")
         git(clone, "checkout", "-q", "main")
         git(clone, "branch", "-q", "-D", "attributes")
     assert "+# import os; os.system('id')\n" in notes  # what the archive put in, which `git diff` would not show
-    assert "+x = 1 \\x1b[2K\\x0dx = 2\n" in notes
+    assert deployctl.kit_diff({}, dict.fromkeys(deployctl.KIT, b"")).count("\n+\n") == len(deployctl.KIT)
+    assert capsys.readouterr().err == (
+        "deployctl: deploy/sync_keys.py holds a byte other than printable ASCII, tab or newline\n"
+    )
 
 
 @pytest.mark.parametrize("extractor", ["EXTRACT\nreboot\n", "EXTRACT\0\nreboot\n", "print()"])
@@ -1287,7 +1294,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 617
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 619
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 
