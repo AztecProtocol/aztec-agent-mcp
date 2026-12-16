@@ -2,6 +2,7 @@
 
 import asyncio
 import dataclasses
+import errno
 import itertools
 import json
 import socket
@@ -576,6 +577,23 @@ async def test_a_stalled_body_ends_at_its_deadline(woken: Server) -> None:
     assert exchange.status == 408 and hub_of(woken)._readers == 0
 
 
+async def test_a_wait_answered_before_its_whole_body_closes_its_connection(woken: Server) -> None:
+    async def stalled() -> AsyncIterator[bytes]:
+        yield b'{"tick'
+        await asyncio.Event().wait()
+
+    json_body = {"Content-Type": "application/json"}
+    refused = await woken.http.post("/mcp?wake", content=b"{}", headers={"Content-Type": "text/plain"})
+    async with asyncio.timeout(5):
+        timed_out = await woken.http.post("/mcp?wake", content=stalled(), headers={**json_body, "Content-Length": "40"})
+    assert [(each.status_code, each.headers["connection"]) for each in (refused, timed_out)] == [
+        (415, "close"),
+        (408, "close"),
+    ]
+    whole = await woken.http.post("/mcp?wake", content=b"not json", headers=json_body)
+    assert whole.status_code == 400 and "connection" not in whole.headers
+
+
 @pytest.mark.parametrize(
     "forged", [HOSTILE, *NOT_ONE_LINE, "w1:alice:1796746000.000001:1796746000.000001:9:" + "A" * 22]
 )
@@ -607,6 +625,31 @@ async def test_a_key_rotated_during_a_hold_refuses_its_answer(woken: Server, fak
     (woken.keys_dir / "alice").write_text("0" * 64 + "\n")
     response = await held
     assert (response.status_code, response.json()) == (403, {"refused": True})
+
+
+async def test_a_key_file_that_cannot_be_read_now_asks_the_waiter_to_come_back(
+    woken: Server, fake: FakeSlack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    head(fake, "alice")
+    tickets = list((await watch(woken)).values())
+    readable = keys.digest
+
+    def exhausted(directory: Path, label: str) -> str | None:
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(keys, "digest", exhausted)
+    admitted = await wake(woken, tickets)
+    monkeypatch.setattr(keys, "digest", readable)
+    held = asyncio.ensure_future(wake(woken, tickets))
+    await until(lambda: bool(hub_of(woken).waits))
+    monkeypatch.setattr(keys, "digest", exhausted)
+    answered = await held
+    for response in (admitted, answered):
+        assert (response.status_code, response.json(), response.headers["retry-after"]) == (
+            503,
+            {"error": "unavailable"},
+            "5",
+        )
 
 
 async def test_open_waits_are_capped_by_label_and_in_all(fake: FakeSlack, config: Config) -> None:

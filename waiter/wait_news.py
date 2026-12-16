@@ -410,7 +410,7 @@ class Waiter:
                 self.answered, failures = time.monotonic(), 0
                 self.pause(seconds(retry_after, RETRY_AFTER_MAX_SECONDS) + uniform(0, JITTER_SECONDS))
             elif status == 503:
-                # Sent while the server stops: a restart follows, so nothing but 503s for the outage limit is an outage.
+                # Stopping, or unable to check a ticket now: nothing but 503s for the outage limit is an outage.
                 self.pause(STOPPING_SECONDS + uniform(0, JITTER_SECONDS))
             elif status == 408 or 500 <= status < 600:
                 self.pause(uniform(BACKOFF_MIN_SECONDS, self.backoff(failures)))

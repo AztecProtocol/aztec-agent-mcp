@@ -1,6 +1,7 @@
-"""The ASGI app: one endpoint, `/mcp`, open only to a request bearing an issued agent key, and, when the config turns
-it on, `POST /mcp?wake`, open only to watch tickets that `list_work` minted."""
+"""The ASGI app: one endpoint, `/mcp`, open only to a POST bearing an issued agent key, and, when the config turns it
+on, `POST /mcp?wake`, open only to watch tickets that `list_work` minted."""
 
+import asyncio
 import socket
 import time
 from collections.abc import Callable
@@ -22,6 +23,13 @@ from aztec_agent_mcp.tools import Tools, register_all
 from aztec_agent_mcp.wake import Hub
 
 NAME = "agents-azteczkvm"
+BODY_MAX = 32768
+BODY_SECONDS = 10
+STOP_SECONDS = 30
+
+
+def refusal(text: str, status: int, **headers: str) -> PlainTextResponse:
+    return PlainTextResponse(text, status_code=status, headers={"Cache-Control": "no-store", **headers})
 
 
 def create_app(
@@ -32,12 +40,12 @@ def create_app(
         raise ValueError("a hub serves waits only where the config turns wake on")
     if config.wake and hub is None:
         hub = Hub(config, identity, slack)
-    mcp = Tools(NAME, instructions=INSTRUCTIONS, version=VERSION)
+    mcp = Tools(NAME, instructions=INSTRUCTIONS, version=VERSION, subscriptions=False)
     register_all(mcp, ToolContext(config, identity, slack, clock, None if hub is None else hub.tickets))
     transport = mcp.streamable_http_app(
         stateless_http=True,
         json_response=True,
-        max_request_body_size=32768,
+        max_request_body_size=BODY_MAX,
         transport_security=TransportSecuritySettings(
             allowed_hosts=[str(urlsplit(config.public_origin).hostname)],
             allowed_origins=[config.public_origin],
@@ -46,6 +54,7 @@ def create_app(
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
+            receive, send = ending_unread(receive, send)
             if scope["path"] != "/mcp":
                 return await PlainTextResponse("Not found", status_code=404)(scope, receive, send)
             # Exactly this query: any other, `?wake=1` included, is an MCP request and needs a key.
@@ -60,6 +69,21 @@ def create_app(
                     headers={"WWW-Authenticate": f'Bearer realm="{NAME}"', "Cache-Control": "no-store"},
                 )
                 return await denied(scope, receive, send)
+            # Single answers only: the SDK would serve a GET as an event stream.
+            if scope["method"] != "POST":
+                return await refusal("Method not allowed", 405, Allow="POST")(scope, receive, send)
+            try:
+                declared = int(headers.get("content-length", "0"))
+            except ValueError:  # Unreadable as a number: the bytes read decide.
+                declared = 0
+            if declared > BODY_MAX:
+                return await refusal("Request body too large", 413)(scope, receive, send)
+            body = await read_body(receive)
+            if body is None:
+                return
+            if isinstance(body, PlainTextResponse):
+                return await body(scope, receive, send)
+            receive = replay(body, receive)
             state = scope.setdefault("state", {})
             state["agent_label"], state["agent_digest"] = authenticated
         elif scope["type"] == "lifespan" and hub is not None:
@@ -67,6 +91,55 @@ def create_app(
         await transport(scope, receive, send)
 
     return app
+
+
+def ending_unread(receive: Receive, send: Send) -> tuple[Receive, Send]:
+    """Adds `Connection: close` to an answer started before the whole body has arrived: uvicorn's h11 protocol ends
+    such a connection only when told to."""
+    whole = False
+
+    async def receiving() -> Message:
+        nonlocal whole
+        message = await receive()
+        whole = message["type"] != "http.request" or not message.get("more_body", False)
+        return message
+
+    async def sending(message: Message) -> None:
+        if message["type"] == "http.response.start" and not whole:
+            message = {**message, "headers": [*message.get("headers", ()), (b"connection", b"close")]}
+        await send(message)
+
+    return receiving, sending
+
+
+async def read_body(receive: Receive) -> bytes | PlainTextResponse | None:
+    """The whole body, a refusal when it grows past `BODY_MAX` or takes longer than `BODY_SECONDS`, or None when the
+    client left. The SDK reads a body with no time limit."""
+    body = bytearray()
+    try:
+        async with asyncio.timeout(BODY_SECONDS):
+            while True:
+                message = await receive()
+                if message["type"] != "http.request":
+                    return None
+                chunk = message.get("body", b"")
+                if len(body) + len(chunk) > BODY_MAX:
+                    return refusal("Request body too large", 413)
+                body += chunk
+                if not message.get("more_body", False):
+                    return bytes(body)
+    except TimeoutError:
+        return refusal("Request body not received in time", 408)
+
+
+def replay(body: bytes, receive: Receive) -> Receive:
+    """Hands on the body already read, then the client's own messages, so its disconnect still arrives."""
+    pending: list[Message] = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def replaying() -> Message:
+        return pending.pop() if pending else await receive()
+
+    return replaying
 
 
 def closing(hub: Hub, receive: Receive) -> Receive:
@@ -79,6 +152,14 @@ def closing(hub: Hub, receive: Receive) -> Receive:
         return message
 
     return receiving
+
+
+def service(app: ASGIApp, hub: Hub | None) -> "Server":
+    """The server as production runs it: a stop waits at most `STOP_SECONDS` for open requests, then cancels them."""
+    config = uvicorn.Config(
+        app, proxy_headers=False, access_log=False, workers=1, timeout_graceful_shutdown=STOP_SECONDS
+    )
+    return Server(config, hub)
 
 
 class Server(uvicorn.Server):
