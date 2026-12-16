@@ -92,6 +92,6 @@ scripts/lint-actions.sh                # actionlint and shellcheck
 scripts/audit.py                       # every locked package against known vulnerabilities (OSV); exceptions in audit-exceptions.toml
 ```
 
-The host installs `requirements.txt` with `pip install --only-binary=:all:`; `pyproject.toml` lists the same pins, and `uv.lock` resolves to the versions the host runs.
+The host installs `requirements.txt` with `pip install --only-binary=:all: --require-hashes --no-deps`: it is `uv.lock`'s export of `pyproject.toml`'s dependencies, every package pinned with its hashes, the same export a release is built from.
 
 CI runs five workflows on every pull request: `server` (job `status` passes when both the uv check and an install made the way the host makes it pass), `gitleaks` (job `scan`, every new commit), `actionlint` (job `actionlint`), `audit` (job `audit`, also weekly) and `pr-title` (job `title`: the title must be a conventional commit header such as `fix(scope): summary`, because the squash merge makes it the commit subject).

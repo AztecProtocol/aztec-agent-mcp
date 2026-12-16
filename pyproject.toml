@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Channel-scoped Slack tools served over MCP Streamable HTTP"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
-# The host installs requirements.txt, not this list; tests/test_repo.py keeps the two equal.
+# The host installs requirements.txt, uv.lock's export of this list with hashes; tests/test_repo.py keeps it current.
 dependencies = [
     "httpx==0.28.1",
     "mcp==2.3.0",

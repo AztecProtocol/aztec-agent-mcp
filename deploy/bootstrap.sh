@@ -5,7 +5,7 @@ apt-get -o Acquire::Retries=4 update -qq
 apt-get -o Acquire::Retries=4 install -y -qq caddy python3-venv python3-boto3 ca-certificates
 install -d -m 0755 /opt/aztec-agent-mcp /etc/aztec-agent-mcp /etc/aztec-agent-mcp/keys
 python3 -m venv /opt/aztec-agent-mcp/venv
-/opt/aztec-agent-mcp/venv/bin/pip install --no-cache-dir --only-binary=:all: -r /opt/aztec-agent-mcp/requirements.txt
+/opt/aztec-agent-mcp/venv/bin/pip install --no-cache-dir --only-binary=:all: --require-hashes --no-deps -r /opt/aztec-agent-mcp/requirements.txt
 printf '%s\n' PUBLIC_ORIGIN=https://agents-mcp.aztec.foundation > /etc/aztec-agent-mcp/service.env
 /usr/bin/python3 - <<'PY'
 import os, boto3
