@@ -1,7 +1,8 @@
 # Public repository: besides credentials, nothing may name an AWS account or resource,
 # a Slack team or user, or a local home directory. The default rules bring gitleaks' default
 # path allowlist; scripts/scan-commits.sh also scans each commit's added lines without their
-# path, so a committed file in any path, this one included, is still scanned.
+# path, so every rule that names no path still reads a committed file in any path, this one
+# included.
 title = "aztec-agent-mcp"
 
 [extend]
