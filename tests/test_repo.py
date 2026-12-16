@@ -1,18 +1,20 @@
 """Keeps the repository in step with what the production host installs."""
 
 import importlib.util
+import subprocess
 import tomllib
 from pathlib import Path
 from typing import Any
 
+from deploy import deployctl
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_requirements_txt_matches_project_dependencies() -> None:
-    pinned = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["dependencies"]
-    lines = (ROOT / "requirements.txt").read_text().splitlines()
-    required = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
-    assert sorted(required) == sorted(pinned)
+def test_requirements_txt_is_the_hashed_export_a_release_is_built_from() -> None:
+    exported = subprocess.run(["uv", "export", *deployctl.EXPORT], cwd=ROOT, capture_output=True, text=True, check=True)
+    head, command, body = exported.stdout.split("\n", 2)  # uv's header names the command, there with its -o
+    assert (ROOT / "requirements.txt").read_text() == f"{head}\n{command} -o requirements.txt\n{body}"
 
 
 def test_strict_typing_covers_everything() -> None:
