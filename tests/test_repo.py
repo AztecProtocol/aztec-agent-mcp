@@ -55,4 +55,4 @@ def test_no_environment_serves_send_message() -> None:
 
 def test_which_environments_serve_the_wait() -> None:
     # Turning the wait on is a commit of its own, made visible here; for production it is a design change.
-    assert {name: entry["wake"] for name, entry in envs().items()} == {"production": False, "staging": False}
+    assert {name: entry["wake"] for name, entry in envs().items()} == {"production": False, "staging": True}
