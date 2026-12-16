@@ -8,6 +8,7 @@ import os
 import pkgutil
 import socket
 import types
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
 
@@ -353,6 +354,40 @@ async def test_a_keyed_request_is_a_post(server: Server, method: str, headers: d
     assert response.status_code == 405
     assert (response.headers["allow"], response.headers["connection"]) == ("POST", "close")
     assert (await server.http.get("/mcp")).status_code == 401
+
+
+async def parts(*chunks: bytes, stall: bool = False) -> AsyncIterator[bytes]:
+    """A chunked body, as a client streams one; with `stall`, one that never ends."""
+    for chunk in chunks:
+        yield chunk
+    if stall:
+        await asyncio.Event().wait()
+
+
+def posting(key: str) -> dict[str, str]:
+    return {"Authorization": "Bearer " + key, "Content-Type": "application/json", "Accept": "application/json"}
+
+
+async def test_a_keyed_body_that_stops_arriving_is_refused_in_time(
+    server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("aztec_agent_mcp.app.BODY_SECONDS", 0.2)
+    async with asyncio.timeout(5):
+        stalled = await server.http.post(
+            "/mcp", content=parts(b'{"jsonrpc": ', stall=True), headers=posting(server.keys["alice"])
+        )
+    assert (stalled.status_code, stalled.headers["connection"]) == (408, "close")
+
+
+async def test_a_keyed_body_is_read_whole_whatever_its_framing(server: Server) -> None:
+    headers = posting(server.keys["alice"])
+    call = b'{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}'
+    listed = await server.http.post("/mcp", content=parts(call[:20], call[20:]), headers=headers)
+    assert listed.status_code == 200 and listed.json()["result"]["tools"]
+    empty = await server.http.post("/mcp", content=b"", headers=headers)
+    assert empty.status_code == 400
+    oversized = await server.http.post("/mcp", content=parts(*[b" " * 1000] * 40), headers=headers)
+    assert (oversized.status_code, oversized.headers["connection"]) == (413, "close")
 
 
 @pytest.mark.parametrize("label", ["", "Alice", "-alice", "a" * 49, "../alice", "alice.bob"])

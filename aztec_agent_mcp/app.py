@@ -1,6 +1,7 @@
 """The ASGI app: one endpoint, `/mcp`, open only to a POST bearing an issued agent key, and, when the config turns it
 on, `POST /mcp?wake`, open only to watch tickets that `list_work` minted."""
 
+import asyncio
 import socket
 import time
 from collections.abc import Callable
@@ -22,6 +23,8 @@ from aztec_agent_mcp.tools import Tools, register_all
 from aztec_agent_mcp.wake import Hub
 
 NAME = "agents-azteczkvm"
+BODY_MAX = 32768
+BODY_SECONDS = 10
 
 
 def refusal(text: str, status: int, **headers: str) -> PlainTextResponse:
@@ -45,7 +48,7 @@ def create_app(
     transport = mcp.streamable_http_app(
         stateless_http=True,
         json_response=True,
-        max_request_body_size=32768,
+        max_request_body_size=BODY_MAX,
         transport_security=TransportSecuritySettings(
             allowed_hosts=[str(urlsplit(config.public_origin).hostname)],
             allowed_origins=[config.public_origin],
@@ -71,6 +74,12 @@ def create_app(
             # Only a POST ends on its own: the SDK answers a GET with an event stream that stays open.
             if scope["method"] != "POST":
                 return await refusal("Method not allowed", 405, Allow="POST")(scope, receive, send)
+            body = await read_body(receive)
+            if body is None:
+                return
+            if isinstance(body, PlainTextResponse):
+                return await body(scope, receive, send)
+            receive = replay(body, receive)
             state = scope.setdefault("state", {})
             state["agent_label"], state["agent_digest"] = authenticated
         elif scope["type"] == "lifespan" and hub is not None:
@@ -78,6 +87,36 @@ def create_app(
         await transport(scope, receive, send)
 
     return app
+
+
+async def read_body(receive: Receive) -> bytes | PlainTextResponse | None:
+    """The whole body, a refusal when it grows past `BODY_MAX` or takes longer than `BODY_SECONDS`, or None when the
+    client left. The SDK reads a body with no time limit."""
+    body = bytearray()
+    try:
+        async with asyncio.timeout(BODY_SECONDS):
+            while True:
+                message = await receive()
+                if message["type"] != "http.request":
+                    return None
+                chunk = message.get("body", b"")
+                if len(body) + len(chunk) > BODY_MAX:
+                    return refusal("Request body too large", 413)
+                body += chunk
+                if not message.get("more_body", False):
+                    return bytes(body)
+    except TimeoutError:
+        return refusal("Request body not received in time", 408)
+
+
+def replay(body: bytes, receive: Receive) -> Receive:
+    """Hands on the body already read, then the client's own messages, so its disconnect still arrives."""
+    pending: list[Message] = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def replaying() -> Message:
+        return pending.pop() if pending else await receive()
+
+    return replaying
 
 
 def closing(hub: Hub, receive: Receive) -> Receive:
