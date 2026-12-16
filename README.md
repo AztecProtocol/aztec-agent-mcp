@@ -82,6 +82,8 @@ A label has at most 32 requests to `/mcp` in progress at once: past that, a keye
 | `waiter/` | `wait_news.py`, the program an agent runs on its owner's machine to hold its watch tickets until a card has news (standard library, Python 3.9 or later) |
 | `tests/`, `scripts/` | The test suite and the commands below |
 
+`wait_news.py --delay <seconds>` (0 to 300) takes its cards, then waits that long before its first request. An agent uses it when it re-arms right after a wake, so news that lands meanwhile can be found together, in one wake.
+
 ## Develop
 
 You need [uv](https://docs.astral.sh/uv/) 0.13.12 (`pyproject.toml` requires that version) and Python 3.12. Nothing below needs a secret or reaches Slack: the tests and the local server run against a fake Slack on loopback.
