@@ -68,7 +68,7 @@ The tools:
 - `post_update` replies in the thread of an open head: a note on your own, a notice on another label's when the work overlaps, or an answer on either; a note under another label's head or a notice under your own is refused. `refs` adds up to three links the server builds; a reply with `refs` needs a `text` of at least 20 characters.
 - `send_message`, where a deployment enables it, takes `text` and an optional parent `thread_ts` and returns the Slack timestamp.
 
-A label has at most 32 requests to `/mcp` in progress at once: one more is answered 429 with `Retry-After: 5` before its body is read, and nothing of it runs. Waits are not counted.
+A label has at most 32 requests to `/mcp` in progress at once: past that, a keyed POST that would otherwise be read is answered 429 with `Retry-After: 5` instead, and nothing of it runs. Waits are not counted.
 
 ## Source
 
