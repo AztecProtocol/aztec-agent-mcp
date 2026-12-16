@@ -378,13 +378,15 @@ def test_secrets_never_reach_the_output(world: World, capsys: pytest.CaptureFixt
         (True, [(429, verify.WORDS[429] + b" ", "no-store")], "HTTP 429 not in the wait's own words"),
         (True, [(429, verify.WORDS[429], "")], "HTTP 429 not in the wait's own words"),
         (True, [(400, verify.WORDS[400], "no-store", "17")], "HTTP 400 not in the wait's own words"),  # cut short
+        (True, [(400, verify.WORDS[400], "no-store", None)], "HTTP 400 not in the wait's own words"),  # re-framed
+        (True, [(429, verify.WORDS[429], "no-store", None)], "HTTP 429 not in the wait's own words"),
     ],
 )
 def test_the_public_phase_wants_401_for_an_anonymous_post_and_the_wait_the_config_serves(
     world: World,
     capsys: pytest.CaptureFixture[str],
     on: bool,
-    answers: list[int | Exception | tuple[int, bytes, str] | tuple[int, bytes, str, str]],
+    answers: list[int | Exception | tuple[int, bytes, str] | tuple[int, bytes, str, str | None]],
     shown: str,
 ) -> None:
     sent: list[Request] = []
@@ -403,7 +405,8 @@ def test_the_public_phase_wants_401_for_an_anonymous_post_and_the_wait_the_confi
                 assert on and status in verify.WORDS, f"HTTP {status} read"
                 return words[:n]
 
-            headers = {"Cache-Control": store, "Content-Length": length[0] if length else str(len(words))}
+            declared = length[0] if length else str(len(words))
+            headers = {"Cache-Control": store} | ({} if declared is None else {"Content-Length": declared})
             return SimpleNamespace(status=status, headers=headers, read=read, close=lambda: closed.append(status))
         return SimpleNamespace(status=401 if len(sent) > 1 else 502)  # Caddy before and after its certificate
 

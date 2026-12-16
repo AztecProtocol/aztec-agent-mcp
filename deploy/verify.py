@@ -37,7 +37,7 @@ def need(ok: object, detail: str) -> None:  # a detail never holds a value that 
 def wait_answer(status: int, headers: Any, body: bytes) -> int:
     """`status`, refused when it is a 400 or 429 without the wait's whole body and `Cache-Control: no-store`; a read
     that ends early returns what arrived, so the body is held to the length the headers declare."""
-    whole = headers.get("Content-Length") in (None, str(len(body)))
+    whole = headers.get("Content-Length") == str(len(body))
     own = status not in WORDS or (body == WORDS[status] and whole and headers.get("Cache-Control") == "no-store")
     need(own, f"POST /mcp?wake: HTTP {status} not in the wait's own words")
     return status
