@@ -39,6 +39,7 @@ WAKE = MappingProxyType(
         "history_pages": 3,
         "head_days": 14,
         "ticket_seconds": 14_400,
+        # Read by no code here: the window a waiting client spreads its ticket renewals over.
         "renewal_spread_seconds": 600,
         "waits_per_label": 32,
         "waits_max": 320,
@@ -403,6 +404,9 @@ class Hub:
             return respond(421, {"error": "host"})
         if "origin" in headers:
             return respond(403, {"error": "origin"})
+        # By raw name in any case, since a server need not lowercase it.
+        if any(name.lower() == b"authorization" for name, _ in scope["headers"]):
+            return respond(400, {"error": "authorization"})
         if headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
             return respond(415, {"error": "content-type"})
         lengths = headers.getlist("content-length")
