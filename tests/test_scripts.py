@@ -85,6 +85,10 @@ def repo(tmp_path: Path) -> Repo:
         "GIT_AUTHOR_EMAIL": "test@example.invalid",
         "GIT_COMMITTER_NAME": "test",
         "GIT_COMMITTER_EMAIL": "test@example.invalid",
+        # A user's forced colour must not empty a pass.
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "color.ui",
+        "GIT_CONFIG_VALUE_0": "always",
     }
     repo = Repo(tmp_path, env)
     repo.git("init", "-q", "-b", "main")
@@ -139,19 +143,31 @@ def test_a_value_added_only_in_a_merge_is_flagged(repo: Repo) -> None:
 
 
 @needs_gitleaks
-def test_a_value_in_a_path_gitleaks_skips_by_default_is_flagged(repo: Repo) -> None:
-    # One path per kind in the default path allowlist that extending the default rules brings in.
-    names = ["x.png", "x.pdf", "go.sum", "node_modules/x/a.txt", ".gitleaks.toml", ".venv/lib/python3.12/x.py"]
+def test_a_value_in_a_path_or_file_gitleaks_git_skips_is_flagged(repo: Repo) -> None:
+    # Paths in the default path allowlist that extending the default rules brings in, then files git deems binary.
+    files = {name: HOME_PATH for name in ["x.png", "x.pdf", "go.sum", "node_modules/a.txt", ".gitleaks.toml"]}
+    files |= {".venv/lib/python3.12/x.py": HOME_PATH, "blob.txt": "\0\n" + HOME_PATH, "attr.txt": HOME_PATH}
+    files[".gitattributes"] = "attr.txt -diff"
     base = repo.commit("README", "clean")
-    for name in names:
+    for name, text in files.items():
         path = repo.path / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(HOME_PATH + "\n")
+        path.write_text(text + "\n")
     repo.git("add", ".")
     repo.git("commit", "-q", "-m", "change")
     result = scan(repo, f"{base}..HEAD")
     assert result.returncode == 1, result.stderr
-    assert f"leaks found: {len(names)}" in result.stderr
+    assert f"leaks found: {len(files) - 1}" in result.stderr
+
+
+@needs_gitleaks
+def test_no_match_spans_two_hunks(repo: Repo) -> None:
+    base = repo.commit("README", "clean")
+    (repo.path / "a.txt").write_text("user\n")
+    (repo.path / "b.txt").write_text("=B" + "ABCDEFGH1\n")
+    repo.git("add", ".")
+    repo.git("commit", "-q", "-m", "change")
+    assert scan(repo, f"{base}..HEAD").returncode == 0
 
 
 @needs_gitleaks
