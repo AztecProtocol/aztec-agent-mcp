@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import tomllib
 from http.client import HTTPMessage
 from itertools import count
 from pathlib import Path
@@ -1207,7 +1208,7 @@ def test_the_result_line_stays_whole_json_however_many_checks_ran(host: Host, mo
     assert len(host.act("status", lock=False)["checks"]) == 16
 
 
-# sha256 of each file the kit rendered before the wait existed: only the wait and staging's descriptors may differ.
+# sha256 of each file the kit rendered before the wait existed.
 BEFORE = {
     "production": {
         "/etc/aztec-agent-mcp/release.toml": "18a053094b8cbd0658740e9b69ad1431633b0d79d498f50a38c7b284ee60a07d",
@@ -1279,7 +1280,8 @@ def test_the_config_the_kit_writes_is_one_the_service_loads_with_its_wait(
 ) -> None:
     monkeypatch.setitem(relctl.ENVS[env], "wake", wake)
     (path := tmp_path / "config.toml").write_text(relctl.config_toml(relctl.Env(env), REPO))
-    assert load_config(path).wake is wake
+    # Off means no key at all: a release from before the wait refuses `wake = false` too.
+    assert load_config(path).wake is wake and ("wake" in tomllib.loads(path.read_text())) is wake
 
 
 async def test_the_count_line_the_service_writes_is_one_status_shows(
