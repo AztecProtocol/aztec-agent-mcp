@@ -88,7 +88,7 @@ class Tickets:
         try:
             digest = keys.digest(self._keys_dir, label)
         except (IsADirectoryError, NotADirectoryError, ValueError):
-            # What is at the path is not a key file: no key on record, as when it is missing.
+            # No usable key on record: the path is not a key file, or the file does not decode.
             return None
         except OSError as error:
             raise Unavailable from error
