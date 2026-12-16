@@ -1,6 +1,7 @@
 """The pieces every tool relies on: configuration, owners, field validation, links and the listening socket."""
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import os
@@ -292,6 +293,34 @@ async def test_the_service_answers_on_the_socket_systemd_passes(
         finally:
             server.should_exit = True
             await serving
+
+
+@pytest.mark.anyio
+async def test_an_answer_before_the_body_ends_the_connection_the_client_still_sends_on(
+    anyio_backend: str, fake: FakeSlack, config: Config, short_dir: Path
+) -> None:
+    async with httpx.AsyncClient(transport=fake.transport) as upstream:
+        identity = await identify(TOKEN, upstream)
+        slack = Slack(TOKEN, CHANNEL, upstream, named=identity.named, icons=config.owners_dir / ICON_MAP)
+        server = service(create_app(config, identity, slack), None)
+        running = asyncio.ensure_future(server.serve(sockets=[unix_listener(short_dir / "mcp.sock")]))
+        try:
+            reader, writer = await asyncio.open_unix_connection(str(short_dir / "mcp.sock"))
+            host = ORIGIN.removeprefix("https://")
+            writer.write(f"POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Length: 1000\r\n\r\n{{".encode())
+            async with asyncio.timeout(5):
+                assert (await reader.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 401 ")
+                await reader.readexactly(len("Agent credential required"))
+                # A byte after the answer would cancel the server's keep-alive timer for good; a closed connection
+                # refuses it or reads as its end.
+                with contextlib.suppress(ConnectionError):
+                    writer.write(b" ")
+                    await writer.drain()
+                    assert await reader.read() == b""
+            writer.close()
+        finally:
+            server.should_exit = True
+            await running
 
 
 @pytest.mark.anyio

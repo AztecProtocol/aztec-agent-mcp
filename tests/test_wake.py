@@ -576,6 +576,22 @@ async def test_a_stalled_body_ends_at_its_deadline(woken: Server) -> None:
     assert exchange.status == 408 and hub_of(woken)._readers == 0
 
 
+async def test_a_wait_answered_before_its_whole_body_closes_its_connection(woken: Server) -> None:
+    async def stalled() -> AsyncIterator[bytes]:
+        yield b'{"tick'
+        await asyncio.Event().wait()
+
+    json_body = {"Content-Type": "application/json"}
+    refused = await woken.http.post("/mcp?wake", content=b"{}", headers={"Content-Type": "text/plain"})
+    timed_out = await woken.http.post("/mcp?wake", content=stalled(), headers={**json_body, "Content-Length": "40"})
+    assert [(each.status_code, each.headers["connection"]) for each in (refused, timed_out)] == [
+        (415, "close"),
+        (408, "close"),
+    ]
+    whole = await woken.http.post("/mcp?wake", content=b"not json", headers=json_body)
+    assert whole.status_code == 400 and "connection" not in whole.headers
+
+
 @pytest.mark.parametrize(
     "forged", [HOSTILE, *NOT_ONE_LINE, "w1:alice:1796746000.000001:1796746000.000001:9:" + "A" * 22]
 )

@@ -29,11 +29,7 @@ STOP_SECONDS = 30
 
 
 def refusal(text: str, status: int, **headers: str) -> PlainTextResponse:
-    """An answer given before the whole body is read. It closes the connection: uvicorn's h11 protocol otherwise keeps
-    it while the client goes on sending, since each byte it receives cancels the keep-alive timer."""
-    return PlainTextResponse(
-        text, status_code=status, headers={"Connection": "close", "Cache-Control": "no-store", **headers}
-    )
+    return PlainTextResponse(text, status_code=status, headers={"Cache-Control": "no-store", **headers})
 
 
 def create_app(
@@ -58,6 +54,7 @@ def create_app(
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
+            receive, send = ending_unread(receive, send)
             if scope["path"] != "/mcp":
                 return await PlainTextResponse("Not found", status_code=404)(scope, receive, send)
             # Exactly this query: any other, `?wake=1` included, is an MCP request and needs a key.
@@ -88,6 +85,25 @@ def create_app(
         await transport(scope, receive, send)
 
     return app
+
+
+def ending_unread(receive: Receive, send: Send) -> tuple[Receive, Send]:
+    """Closes the connection when the answer starts before the client has sent the whole body: uvicorn's h11 protocol
+    otherwise keeps it while the client goes on sending, since each byte it receives cancels the keep-alive timer."""
+    whole = False
+
+    async def receiving() -> Message:
+        nonlocal whole
+        message = await receive()
+        whole = message["type"] != "http.request" or not message.get("more_body", False)
+        return message
+
+    async def sending(message: Message) -> None:
+        if message["type"] == "http.response.start" and not whole:
+            message = {**message, "headers": [*message.get("headers", ()), (b"connection", b"close")]}
+        await send(message)
+
+    return receiving, sending
 
 
 async def read_body(receive: Receive) -> bytes | PlainTextResponse | None:
