@@ -763,12 +763,13 @@ def test_only_production_restarts_caddy_onto_unchanged_files_and_keep_caddy_neve
     assert {p: p.read_bytes() for p in host.root.rglob("*") if p.is_file()} == files
     dropin.write_text(relctl.DROPIN)
     assert host.act("setup", "--env", "staging", "--repo", REPO, "--keep-caddy")["result"] == "ok"
-    assert host.act("teardown")["result"] == "ok"  # staging's site goes: Caddy restarts once, and is probed after
+    assert host.act("teardown")["result"] == "ok"  # drops staging's site, so the next teardown changes nothing
     probed.clear()
     stale["until"] = host.restarts()
     assert (host.act("teardown")["result"], probed, host.restarts()) == ("ok", [], stale["until"])
-    with pytest.raises(SystemExit):
-        host.act("teardown", "--keep-caddy")
+    for argv in (("teardown",), ("setup", "--env", "production", "--repo", REPO)):
+        with pytest.raises(SystemExit):
+            host.act(*argv, "--keep-caddy")
 
 
 class Killed(BaseException):

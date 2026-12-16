@@ -285,7 +285,7 @@ def apply_caddy(
     dropin = env.units / "caddy.service.d" / "aztec-agent-mcp.conf"
     had = dropin.read_text() if dropin.is_file() else None
     if wanted == saved and had == DROPIN and not force:
-        if env.name != "production":  # only production's own actions restart the shared Caddy onto unchanged files
+        if env.name != "production":  # only production self-heals: staging never restarts the proxy it shares
             return
         with contextlib.suppress(Refused):  # Caddy may serve other bytes than these: restart onto them below
             for check in probes:
@@ -841,7 +841,7 @@ def main(argv: list[str] | None = None, root: Path = Path("/")) -> int:
             out["result"] = teardown(env)
         elif args.action == "stop":  # the wait goes off with no key mirror, Caddy or healthy release; files all stay
             stop(units := [f"{env.unit}.socket", f"{env.unit}.service"])  # the socket first, or a request restarts it
-            present = [u for u in units if (env.units / u).exists()]
+            present = [u for u in units if (env.units / u).exists()]  # no file: no `disabled` answer, nothing to start
             state = {u: sh("systemctl", "is-enabled", u, check=False).stdout.strip() for u in present}
             if any(answer != "disabled" for answer in state.values()):  # one left enabled starts again at boot
                 raise Refused("broken", f"stopped, but not plainly disabled: {state}")
