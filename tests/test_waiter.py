@@ -260,17 +260,25 @@ class Live:
 
 
 @asynccontextmanager
-async def live(fake: FakeSlack, config: Config, wake: bool = True, **numbers: float) -> AsyncIterator[Live]:
-    """The real app on a loopback port of its own, presenting that port's Host as the public one, as Caddy does."""
+async def live(
+    fake: FakeSlack,
+    config: Config,
+    wake: bool = True,
+    listener: socket.socket | None = None,
+    issue_keys: bool = True,
+    **numbers: float,
+) -> AsyncIterator[Live]:
+    """The real app on a loopback port of its own, presenting that port's Host as the public one, as Caddy does.
+    Given a listener, it serves a duplicate, so the port stays bound after it stops, for a server that follows."""
     config = dataclasses.replace(config, wake=wake, public_origin=serve.ORIGIN)
-    keys = {label: issue(config.keys_dir, label) for label in ("alice", "bob")}
+    keys = {label: issue(config.keys_dir, label) for label in ("alice", "bob")} if issue_keys else {}
     write_owners(config.owners_dir, OWNERS)
     async with httpx.AsyncClient(transport=fake.transport) as upstream:
         identity = await identify(TOKEN, upstream)
         slack = Slack(TOKEN, CHANNEL, upstream, named=identity.named, icons=config.owners_dir / ICON_MAP)
         hub = Hub(config, identity, slack, numbers={**WAKE, **QUICK, **numbers}) if wake else None
         app = create_app(config, identity, slack, clock=fake.now, hub=hub)
-        with socket.create_server(("127.0.0.1", 0)) as sock:
+        with listener.dup() if listener is not None else socket.create_server(("127.0.0.1", 0)) as sock:
             port = sock.getsockname()[1]
             shimmed = serve.loopback_host_shim(app, port)
             server = Uvicorn(uvicorn.Config(shimmed, log_level="warning", timeout_graceful_shutdown=1), hub)
@@ -408,7 +416,7 @@ async def scripted(*replies: Reply, host: str = "127.0.0.1") -> AsyncIterator[tu
 # Against the real app.
 
 
-async def test_news_ends_it_with_only_the_news_lines_and_its_log_holds_times_and_codes(
+async def test_news_after_an_empty_hold_ends_it_with_only_the_news_lines_and_its_log_holds_times_and_codes(
     machine: Machine, fake: FakeSlack, config: Config
 ) -> None:
     mine = head(fake, "alice")
@@ -416,6 +424,7 @@ async def test_news_ends_it_with_only_the_news_lines_and_its_log_holds_times_and
     log = machine.root / "wake.log"
     async with live(fake, config) as running:
         run = await machine.spawn(running.url, await watch(running), args=["--log", str(log)])
+        await until(lambda: log.exists() and "answer 0 0" in log.read_text())
         await until(lambda: waits(running) == 1)
         person(fake, mine)
         assert await run.done() == (0, [f"news {mine}", "exit 0 news"])
@@ -424,7 +433,8 @@ async def test_news_ends_it_with_only_the_news_lines_and_its_log_holds_times_and
     assert stat.S_IMODE(log.stat().st_mode) == 0o600
     assert all(LOG_LINE.fullmatch(line) for line in lines) and mine.split(".")[0] not in log.read_text()
     events = [line.split(" ", 1)[1] for line in lines]
-    assert (events[0], events[-3:]) == ("start 2 2", ["status 200", "answer 1 0", "exit 0"])
+    assert events[:3] == ["start 2 2", "status 200", "answer 0 0"]
+    assert events[-3:] == ["status 200", "answer 1 0", "exit 0"]
 
 
 async def test_with_a_codex_thread_it_lets_go_of_its_cards_then_queues_once(
@@ -493,6 +503,25 @@ async def test_a_refused_waiter_lets_go_before_its_spread_then_exits_4_and_queue
     assert machine.calls() == [QUEUE]
 
 
+async def test_a_stop_then_a_server_with_a_new_ticket_key_on_the_port_ends_it_refused(
+    machine: Machine, fake: FakeSlack, config: Config
+) -> None:
+    head(fake, "alice")
+    log = machine.root / "wake.log"
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        # A hold longer than the stop takes, so only the stop can end it.
+        async with live(fake, config, listener=listener, hold_seconds=10) as running:
+            args = ["--log", str(log)]
+            run = await machine.spawn(running.url, await watch(running), codex=True, args=args, fraction=1.0)
+            await until(lambda: waits(running) == 1)
+        async with live(fake, config, listener=listener, issue_keys=False):
+            assert await run.done() == (4, ["exit 4 refused"])
+    assert machine.calls() == [QUEUE]
+    events = [line.split(" ", 1)[1] for line in log.read_text().splitlines()]
+    assert events[:2] == ["start 1 1", "status 503"] and events[-3:] == ["status 403", "queue ok", "exit 4"]
+    assert set(events[2:-3]) <= {"status 503"}
+
+
 async def test_a_refused_waiter_whose_session_took_every_card_meanwhile_exits_3_without_a_queue(
     machine: Machine, fake: FakeSlack, config: Config
 ) -> None:
@@ -553,7 +582,16 @@ SILENT: dict[str, Reply] = {
     "cuts its answer short": answer([])[:-3],
     "only says it is stopping": response(503, retry_after="0"),
     "a gateway in front of it fails": response(504),
+    "a proxy that times every request out": response(408),
 }
+
+
+async def test_a_server_holding_its_caps_past_the_outage_limit_is_up(machine: Machine) -> None:
+    ts = "1796746001.000001"
+    async with scripted(*[response(429, retry_after="0")] * 12, answer([ts])) as (url, got):
+        run = await machine.spawn(url, [TICKET], OUTAGE_SECONDS=0.3)
+        assert await run.done() == (0, [f"news {ts}", "exit 0 news"])
+    assert got[-1][0] - got[0][0] > 0.3
 
 
 async def test_no_useful_answer_for_its_outage_limit_ends_it_with_a_queue(machine: Machine) -> None:
@@ -741,7 +779,8 @@ async def test_its_numbers_and_a_cohorts_renewals_between_660_and_60_s_before_th
     assert result["forged"] <= result["now"] + 1 + PINNED["TICKET_SECONDS"] - 60
     assert PINNED["TICKETS_MAX"] == WAKE["tickets_max"] and PINNED["TICKET_SECONDS"] == WAKE["ticket_seconds"]
     assert PINNED["REQUEST_SECONDS"] > WAKE["hold_seconds"]
-    assert PINNED["REFUSED_SPREAD_SECONDS"] == WAKE["renewal_spread_seconds"]
+    assert PINNED["REFUSED_SPREAD_SECONDS"] == PINNED["RENEW_SPREAD_SECONDS"] == WAKE["renewal_spread_seconds"]
+    assert PINNED["STOPPING_SECONDS"] == WAKE["stopping_retry_seconds"]
     # Its TLS context never writes session secrets where SSLKEYLOGFILE points.
     env = {"SSLKEYLOGFILE": str(tmp_path / "secrets.log"), "PATH": os.environ["PATH"]}
     waiter = "w.Waiter(['--url', 'https://mcp.invalid/mcp?wake', '--session', 's'])"
