@@ -304,8 +304,9 @@ async def test_an_answer_before_the_body_ends_the_connection_the_client_still_se
         slack = Slack(TOKEN, CHANNEL, upstream, named=identity.named, icons=config.owners_dir / ICON_MAP)
         server = service(create_app(config, identity, slack), None)
         running = asyncio.ensure_future(server.serve(sockets=[unix_listener(short_dir / "mcp.sock")]))
-        reader, writer = await asyncio.open_unix_connection(str(short_dir / "mcp.sock"))
+        writer: asyncio.StreamWriter | None = None
         try:
+            reader, writer = await asyncio.open_unix_connection(str(short_dir / "mcp.sock"))
             host = ORIGIN.removeprefix("https://")
             writer.write(f"POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Length: 1000\r\n\r\n{{".encode())
             async with asyncio.timeout(5):
@@ -317,7 +318,8 @@ async def test_an_answer_before_the_body_ends_the_connection_the_client_still_se
                     await writer.drain()
                     assert await reader.read() == b""
         finally:
-            writer.close()
+            if writer is not None:
+                writer.close()
             server.should_exit = True
             await running
 
