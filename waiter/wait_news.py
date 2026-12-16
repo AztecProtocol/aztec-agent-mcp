@@ -7,7 +7,8 @@ Reads watch tickets on stdin, one a line, at most 16 (the rest stay on the agent
 server's wake URL until a card has news, every card is gone, or the waiter must end. Standard library only, Python
 3.9 or later, Linux or macOS. It never reads a key or a config file, follows no redirect, and prints only fixed words
 and the head ts values its tickets carry. With --delay (0 to 300 seconds) it takes its cards, then waits that long
-(never past its renewal) before its first request, so news that lands meanwhile can be found together, in one wake.
+before its first request, or ends for renewal if that is due first, so news that lands meanwhile can be found
+together, in one wake.
 
 Exit codes:
   0  news: a `news <ts>` line for each card with news
@@ -368,7 +369,7 @@ class Waiter:
             return 3
         self.end = renew_at([card.expiry for card in self.cards])
         if self.delay:
-            # After the locks: a waiter of this session started meanwhile skips these cards. Never past renewal.
+            # After the locks: a waiter of this session started meanwhile skips these cards.
             self.log("delay", self.delay)
             time.sleep(max(0.0, min(self.delay, self.end - time.time())))
         return self.wait()
