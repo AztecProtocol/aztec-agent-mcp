@@ -652,6 +652,37 @@ async def test_a_key_file_that_cannot_be_read_now_asks_the_waiter_to_come_back(
         )
 
 
+async def test_waits_take_none_of_their_labels_request_slots(
+    anyio_backend: str, fake: FakeSlack, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("aztec_agent_mcp.app.IN_PROGRESS_PER_LABEL", 1)
+    numbers = {"hold_seconds": 10, "history_gap_seconds": 0.01, "replies_gap_seconds": 0.01}
+    async with serving(fake, dataclasses.replace(config, wake=True), **numbers) as woken:
+        mine = head(fake, "alice")
+        tickets = list((await watch(woken)).values())
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def holding() -> AsyncIterator[bytes]:
+            yield b'{"jsonrpc": "2.0", '
+            entered.set()
+            await release.wait()
+            yield b'"id": 1, "method": "tools/list", "params": {}}'
+
+        key = {"Authorization": "Bearer " + woken.keys["alice"], "Content-Type": "application/json"}
+        holder = asyncio.ensure_future(woken.http.post("/mcp", content=holding(), headers=key))
+        async with asyncio.timeout(10):
+            await entered.wait()
+            assert (await woken.rpc(woken.keys["alice"], "tools/list", {})).status_code == 429
+            waiting = asyncio.ensure_future(wake(woken, tickets))
+            await until(lambda: bool(hub_of(woken).waits))
+            release.set()
+            assert (await holder).status_code == 200
+            assert (await woken.rpc(woken.keys["alice"], "tools/list", {})).status_code == 200
+            person(fake, mine)
+            answered = await waiting
+        assert (answered.status_code, answered.json()) == (200, {"news": [mine], "gone": []})
+
+
 async def test_open_waits_are_capped_by_label_and_in_all(fake: FakeSlack, config: Config) -> None:
     head(fake, "alice")
     head(fake, "bob")

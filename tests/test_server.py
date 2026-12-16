@@ -17,6 +17,7 @@ import pytest
 from starlette.types import Message
 
 import aztec_agent_mcp.tools
+from aztec_agent_mcp import app
 from aztec_agent_mcp.app import read_body, replay
 from aztec_agent_mcp.compose import escape
 from aztec_agent_mcp.config import CHANNELS, Config
@@ -367,6 +368,22 @@ async def parts(*chunks: bytes, stall: bool = False) -> AsyncIterator[bytes]:
         await asyncio.Event().wait()
 
 
+async def unread() -> AsyncIterator[bytes]:
+    raise AssertionError("the body was read")
+    yield b""
+
+
+LISTING = b'{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}'
+
+
+async def held(entered: asyncio.Event, release: asyncio.Event) -> AsyncIterator[bytes]:
+    """A `tools/list` body that stops halfway, sets `entered` once its request is reading, and ends on `release`."""
+    yield LISTING[:20]
+    entered.set()
+    await release.wait()
+    yield LISTING[20:]
+
+
 def posting(key: str) -> dict[str, str]:
     return {"Authorization": "Bearer " + key, "Content-Type": "application/json", "Accept": "application/json"}
 
@@ -419,14 +436,72 @@ async def test_a_client_that_leaves_is_not_answered_and_its_leaving_reaches_the_
 
 
 async def test_a_keyed_body_declared_too_large_is_refused_unread(server: Server) -> None:
-    async def unread() -> AsyncIterator[bytes]:
-        raise AssertionError("the body was read")
-        yield b""
-
     headers = {**posting(server.keys["alice"]), "Content-Length": "40000"}
     async with asyncio.timeout(5):
         refused = await server.http.post("/mcp", content=unread(), headers=headers)
     assert (refused.status_code, refused.headers["connection"]) == (413, "close")
+
+
+def test_a_label_has_at_most_32_requests_in_progress() -> None:
+    assert (app.IN_PROGRESS_PER_LABEL, app.BUSY_RETRY_SECONDS) == (32, 5)
+
+
+async def test_a_label_at_its_cap_is_refused_unread_and_others_are_not(
+    server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(app, "IN_PROGRESS_PER_LABEL", 2)
+    alice = posting(server.keys["alice"])
+    entered, release = [asyncio.Event(), asyncio.Event()], asyncio.Event()
+    holders = [
+        asyncio.ensure_future(server.http.post("/mcp", content=held(e, release), headers=alice)) for e in entered
+    ]
+    async with asyncio.timeout(5):
+        await asyncio.gather(*(each.wait() for each in entered))
+        busy = await server.http.post("/mcp", content=unread(), headers=alice)
+        assert (busy.status_code, busy.headers["retry-after"], busy.headers["connection"]) == (429, "5", "close")
+        assert (await server.rpc(server.keys["bob"], "tools/list", {})).status_code == 200
+        release.set()
+        assert [each.status_code for each in await asyncio.gather(*holders)] == [200, 200]
+        assert (await server.rpc(server.keys["alice"], "tools/list", {})).status_code == 200
+
+
+async def test_a_call_holds_its_slot_while_its_work_waits_on_slack(
+    anyio_backend: str, fake: FakeSlack, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(app, "IN_PROGRESS_PER_LABEL", 1)
+    handle, gate, entered = fake.handle, asyncio.Event(), asyncio.Event()
+    gate.set()
+
+    async def gated(request: httpx.Request) -> httpx.Response:
+        if not gate.is_set():
+            entered.set()
+            await gate.wait()
+        return handle(request)
+
+    monkeypatch.setattr(fake, "handle", gated)
+    async with serving(fake, config) as server:
+        gate.clear()
+        reading = asyncio.ensure_future(server.call("alice", "read_messages"))
+        async with asyncio.timeout(5):
+            await entered.wait()
+            busy = await server.http.post("/mcp", content=unread(), headers=posting(server.keys["alice"]))
+            assert busy.status_code == 429
+            gate.set()
+            await reading
+            assert (await server.rpc(server.keys["alice"], "tools/list", {})).status_code == 200
+
+
+async def test_a_cancelled_request_frees_its_slot(server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(app, "IN_PROGRESS_PER_LABEL", 1)
+    alice = posting(server.keys["alice"])
+    entered = asyncio.Event()
+    holder = asyncio.ensure_future(server.http.post("/mcp", content=held(entered, asyncio.Event()), headers=alice))
+    async with asyncio.timeout(5):
+        await entered.wait()
+        assert (await server.http.post("/mcp", content=unread(), headers=alice)).status_code == 429
+        holder.cancel()
+        await asyncio.gather(holder, return_exceptions=True)
+        assert (await server.rpc(server.keys["alice"], "tools/list", {})).status_code == 200
 
 
 async def test_a_keyed_body_is_read_whole_whatever_its_framing(server: Server) -> None:

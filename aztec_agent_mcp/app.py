@@ -4,6 +4,7 @@ on, `POST /mcp?wake`, open only to watch tickets that `list_work` minted."""
 import asyncio
 import socket
 import time
+from collections import Counter
 from collections.abc import Callable
 from urllib.parse import urlsplit
 
@@ -26,6 +27,8 @@ NAME = "agents-azteczkvm"
 BODY_MAX = 32768
 BODY_SECONDS = 10
 STOP_SECONDS = 30
+IN_PROGRESS_PER_LABEL = 32
+BUSY_RETRY_SECONDS = 5
 
 
 def refusal(text: str, status: int, **headers: str) -> PlainTextResponse:
@@ -51,6 +54,18 @@ def create_app(
             allowed_origins=[config.public_origin],
         ),
     )
+
+    in_progress: Counter[str] = Counter()
+
+    async def keyed(scope: Scope, receive: Receive, send: Send, authenticated: tuple[str, str]) -> None:
+        body = await read_body(receive)
+        if body is None:
+            return
+        if isinstance(body, PlainTextResponse):
+            return await body(scope, receive, send)
+        state = scope.setdefault("state", {})
+        state["agent_label"], state["agent_digest"] = authenticated
+        await transport(scope, replay(body, receive), send)
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
@@ -78,15 +93,19 @@ def create_app(
                 declared = 0
             if declared > BODY_MAX:
                 return await refusal("Request body too large", 413)(scope, receive, send)
-            body = await read_body(receive)
-            if body is None:
-                return
-            if isinstance(body, PlainTextResponse):
-                return await body(scope, receive, send)
-            receive = replay(body, receive)
-            state = scope.setdefault("state", {})
-            state["agent_label"], state["agent_digest"] = authenticated
-        elif scope["type"] == "lifespan" and hub is not None:
+            label = authenticated[0]
+            if in_progress[label] >= IN_PROGRESS_PER_LABEL:
+                busy = refusal("Too many requests in progress", 429, **{"Retry-After": str(BUSY_RETRY_SECONDS)})
+                return await busy(scope, receive, send)
+            # Held until the call returns: a client that leaves does not cancel its call's work.
+            in_progress[label] += 1
+            try:
+                return await keyed(scope, receive, send, authenticated)
+            finally:
+                in_progress[label] -= 1
+                if not in_progress[label]:
+                    del in_progress[label]
+        if scope["type"] == "lifespan" and hub is not None:
             receive = closing(hub, receive)
         await transport(scope, receive, send)
 
