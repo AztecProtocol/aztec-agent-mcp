@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Channel-scoped Slack tools served over MCP Streamable HTTP"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
-# The host installs requirements.txt, uv.lock's export of this list with hashes; tests/test_repo.py keeps it current.
+# After a change here, regenerate requirements.txt with the command in its header; tests/test_repo.py checks it.
 dependencies = [
     "httpx==0.28.1",
     "mcp==2.3.0",
@@ -19,7 +19,6 @@ dev = [
     "pytest==9.2.0",
     "ruff==0.17.6",
 ]
-# Not in dev: host-install adds dev to an install that resolves typing-extensions itself, and must not change it.
 types = [
     "mypy==2.4.1",
 ]

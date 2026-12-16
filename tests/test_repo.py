@@ -13,11 +13,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def test_requirements_txt_is_the_hashed_export_a_release_is_built_from() -> None:
     exported = subprocess.run(["uv", "export", *deployctl.EXPORT], cwd=ROOT, capture_output=True, text=True, check=True)
-
-    def entries(text: str) -> list[str]:  # the header names the command that wrote the file
-        return [line for line in text.splitlines() if not line.startswith("#")]
-
-    assert entries((ROOT / "requirements.txt").read_text()) == entries(exported.stdout)
+    head, command, body = exported.stdout.split("\n", 2)  # uv's header names the command, there with its -o
+    assert (ROOT / "requirements.txt").read_text() == f"{head}\n{command} -o requirements.txt\n{body}"
 
 
 def test_strict_typing_covers_everything() -> None:
