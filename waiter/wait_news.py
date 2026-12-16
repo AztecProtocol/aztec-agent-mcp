@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Wait for news on the cards an agent voices, then end, so the agent's harness wakes it.
 
-    python3 wait_news.py --url <wake url> --session <id> [--codex-thread <uuid>] [--log <file>] < tickets
+    python3 wait_news.py --url <wake url> --session <id> [--codex-thread <uuid>] [--delay <seconds>] [--log <file>]
+        < tickets
 
 Reads watch tickets on stdin, one a line, at most 16 (the rest stay on the agent's slow timer), and holds them at the
 server's wake URL until a card has news, every card is gone, or the waiter must end. Standard library only, Python
 3.9 or later, Linux or macOS. It never reads a key or a config file, follows no redirect, and prints only fixed words
-and the head ts values its tickets carry.
+and the head ts values its tickets carry. With --delay (0 to 300 seconds) it takes its cards, then waits that long
+before its first request, so replies that land meanwhile end one wait.
 
 Exit codes:
   0  news: a `news <ts>` line for each card with news
@@ -69,6 +71,7 @@ QUEUE_MESSAGE = (
 )
 WORDS = {0: "news", 1: "error", 2: "gone", 3: "watched", 4: "refused", 5: "outage", 6: "renew"}
 QUEUED = frozenset({0, 4, 5, 6})
+DELAY_MAX_SECONDS = 300
 # Statuses logged as themselves; any other is logged by its class only, so the log holds no number the server chose.
 STATUSES = frozenset({200, 401, 403, 408, 429, 503})
 LOOPBACK = frozenset({"127.0.0.1", "::1"})
@@ -163,6 +166,14 @@ def read_tickets(data: bytes) -> list[Card]:
     if not cards or len({card.label for card in cards.values()}) != 1:
         raise Failure("tickets")
     return list(cards.values())[:TICKETS_MAX]
+
+
+def delay_seconds(value: str) -> int:
+    """Decimal digits only, leading zeros allowed; bounded before int(), which refuses over 4300 digits on 3.11+."""
+    significant = value.lstrip("0") or "0"
+    if not DECIMAL.fullmatch(value) or len(significant) > 3 or int(significant) > DELAY_MAX_SECONDS:
+        raise Failure("arguments")
+    return int(significant)
 
 
 def target(url: str) -> tuple[bool, str, int]:
@@ -313,6 +324,7 @@ class Waiter:
         parser.add_argument("--url", required=True)
         parser.add_argument("--session", required=True)
         parser.add_argument("--codex-thread")
+        parser.add_argument("--delay", type=delay_seconds, default=0)
         parser.add_argument("--log")
         args = parser.parse_args(argv)
         if not SESSION.fullmatch(args.session):
@@ -324,6 +336,7 @@ class Waiter:
         self.url: str = args.url
         self.session: str = args.session
         self.thread: str | None = args.codex_thread
+        self.delay: int = args.delay
         self.secure, self.host, self.port = target(self.url)
         self.log = Log(args.log)
         self.cards: list[Card] = []
@@ -354,6 +367,10 @@ class Waiter:
         self.log("start", len(self.cards), len(cards))
         if not self.cards:
             return 3
+        if self.delay:
+            # After the locks: a waiter of this session started meanwhile still exits 3.
+            self.log("delay", self.delay)
+            time.sleep(self.delay)
         return self.wait()
 
     def name(self, card: Card) -> str:
