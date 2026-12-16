@@ -632,6 +632,21 @@ async def test_with_a_delay_its_first_request_comes_that_long_after_it_starts(ma
     assert len(got) == 1
 
 
+async def test_a_renewal_due_during_the_delay_ends_it_then_with_no_request(machine: Machine) -> None:
+    expiry = int(time.time()) + 3
+    async with scripted(answer([])) as (url, got):
+        run = await machine.spawn(
+            url,
+            [forged("1796746001.000001", expiry=expiry)],
+            args=["--delay", "60"],
+            RENEW_MARGIN_SECONDS=1.0,
+            fraction=0,
+        )
+        assert await run.done() == (6, ["exit 6 renew"])
+        ended = time.time()
+    assert got == [] and ended < expiry
+
+
 async def test_a_signal_during_the_delay_ends_it_as_during_a_wait(machine: Machine) -> None:
     heads = {signal.SIGINT: "1796746001.000001", signal.SIGTERM: "1796746002.000001"}
     logs = {sig: machine.root / f"{sig.name}.log" for sig in heads}
