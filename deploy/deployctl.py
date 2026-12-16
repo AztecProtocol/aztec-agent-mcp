@@ -288,11 +288,11 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
     bound = [*expect, "--expect-current", state["commit"] or "none"]
     shown = "; ".join(f"{k} {json.dumps(state[k])}" for k in FACTS if state[k] is not None)
     facts = f"{env} now: {shown}\n" * bool(shown)
-    if args.action in ("deploy", "teardown", "restore-legacy") and state["kit"] is None:
+    if args.action in ("deploy", "teardown", "stop", "restore-legacy") and state["kit"] is None:
         raise Refused(f"{env} has no kit yet: run setup --env {env} first")
-    if args.action in ("teardown", "restore-legacy"):
+    if args.action in ("teardown", "stop", "restore-legacy"):
         plain = [*top, "umask 077", *LOCK, "umask 022", *relctl(state["kit"] or "", args.action, env, *bound)]
-        if args.action == "teardown" or args.apply:
+        if args.action in ("teardown", "stop") or args.apply:
             return plain, ""
         _, parts, kit = build(state["kit_commit"] or "")
         if kit != state["kit"]:
@@ -536,8 +536,8 @@ def icon(cfg: dict[str, Any], args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="deployctl", description=__doc__)
-    actions = ("build", "status", "size-probe", "setup", "deploy", "teardown", "restore-legacy", "issue", "own", "icon")
-    p.add_argument("action", choices=actions)
+    actions = ("build", "status", "size-probe", "setup", "deploy", "teardown", "stop", "restore-legacy")
+    p.add_argument("action", choices=(*actions, "issue", "own", "icon"))
     p.add_argument("--env", choices=list(PREFIX))
     p.add_argument("--target", choices=list(PREFIX), help="with --apply: must equal --env")
     p.add_argument("--script-sha", help="with --apply: the sha256 the dry-run printed")
@@ -571,7 +571,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if max(sizes.values()) <= MAX_SCRIPT else 1
         if args.env is None:
             raise Refused(f"{args.action} needs --env")
-        if (args.env, args.action) in (("production", "teardown"), ("staging", "restore-legacy")):
+        if args.action in {"production": ("teardown", "stop"), "staging": ("restore-legacy",)}[args.env]:
             raise Refused(f"{args.action} does not take --env {args.env}")
         cfg = load_local(ROOT / "deploy" / "local.toml")
         if writer := {"issue": issue, "own": own, "icon": icon}.get(args.action):

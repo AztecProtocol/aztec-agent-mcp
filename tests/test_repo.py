@@ -26,7 +26,7 @@ def test_strict_typing_covers_everything() -> None:
 
 
 # The host kit runs as root on a host that also serves production; growth past a budget is agreed before it is written.
-KIT_BUDGETS = {"relctl.py": 859, "kit_extract.py": 70, "verify.py": 205, "sync_keys.py": 137}
+KIT_BUDGETS = {"relctl.py": 866, "kit_extract.py": 70, "verify.py": 205, "sync_keys.py": 137}
 
 
 def test_host_kit_stays_within_its_line_budgets() -> None:

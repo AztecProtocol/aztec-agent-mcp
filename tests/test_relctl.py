@@ -189,12 +189,16 @@ class Host:
             ("is-active", LEGACY_UNITS[0], "legacy-activating"): "activating\n",
             ("is-active", LEGACY_UNITS[2], "legacy-timer-deactivating"): "deactivating\n",
             ("is-enabled", LEGACY_UNITS[2], "legacy-timer-empty"): "",
+            ("is-enabled", f"{STAGING}.service", "service-enabled"): "enabled\n",
+            ("is-enabled", f"{STAGING}.socket", "socket-empty"): "",
         }
         for (asked, unit, fault), answer in odd.items():
             if (verb, units[:1]) == (asked, [unit]) and fault in self.fail:
                 return 0, answer
         if verb == "is-active":
             return 0, "active\n" if units[0] in self.active | set(self.running) else "inactive\n"
+        if verb == "is-enabled" and units[0].startswith(STAGING) and not (self.staging.units / units[0]).exists():
+            return 1, ""  # no unit file: systemd says so on stderr alone
         if verb == "is-enabled":
             return 0, "enabled\n" if units[0] in self.enabled else "disabled\n"
         if verb == "disable" and not all((self.staging.units / unit).is_file() for unit in units):
@@ -1168,6 +1172,29 @@ def test_teardown_keeps_every_file_when_a_unit_does_not_stop(host: Host) -> None
     result = host.act("teardown")
     assert (result["result"], result["commit"], result["kit"]) == ("broken", A, relctl.KIT.name)
     assert (host.staging.units / f"{STAGING}.service").is_file() and host.staging.fragment.is_file()
+
+
+def test_stop_takes_staging_down_and_off_at_boot_with_systemd_alone_and_never_touches_production(host: Host) -> None:
+    setup(host)
+    calls = len(host.calls)
+    assert (host.act("stop", "--env", "production")["result"], host.calls[calls:]) == ("refused", [])
+    assert host.act("stop")["result"] == "ok"  # no unit files yet: nothing is left to start
+    ship(host, A)
+    config, units = host.staging.config.read_bytes(), [f"{STAGING}.socket", f"{STAGING}.service"]
+    calls = len(host.calls)
+    stopped = host.act("stop")
+    assert (stopped["result"], stopped["commit"], stopped["kit"]) == ("ok", A, relctl.KIT.name)
+    assert [call[1:] for call in host.calls[calls:] if call[1] in MUTATING] == [("disable", "--now", u) for u in units]
+    assert not ({*units} & (host.enabled | host.active | set(host.running)))
+    for fault in ("service-enabled", "socket-empty"):
+        host.fail = {fault}
+        assert host.act("stop")["result"] == "broken"
+    host.fail.clear()
+    assert host.act("deploy", "--commit", A, "--restart")["result"] == "deployed"
+    assert {*units} <= host.enabled & (host.active | set(host.running)) and host.running[units[1]] == A
+    assert host.act("stop")["result"] == "ok"
+    assert ship(host, B, broken=True)["result"] == "rolled_back"  # the earlier release again, on the config left
+    assert host.running[units[1]] == A and host.staging.config.read_bytes() == config
 
 
 def test_the_result_line_stays_whole_json_however_many_checks_ran(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:

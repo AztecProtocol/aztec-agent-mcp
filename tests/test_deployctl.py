@@ -425,6 +425,7 @@ def test_keep_caddy_goes_only_on_a_staging_setup_whose_notes_say_it_writes_none_
         ["setup", "--env", "production", "--commit", host.commit],
         ["deploy", "--env", "staging", "--commit", host.commit],
         ["teardown", "--env", "staging"],
+        ["stop", "--env", "staging"],
         ["status", "--env", "staging"],
         ["build", "--commit", host.commit],
     ):
@@ -545,6 +546,28 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
     assert " aztec-agent-mcp-staging.socket caddy.service || true" in staging and "-production" not in staging
     for frame in (script, status, probe):
         assert subprocess.run(["dash", "-n", "-c", frame], check=False).returncode == 0
+
+
+def test_stop_runs_the_recorded_kit_bound_to_kit_and_current_and_never_on_production(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None})
+    assert deployctl.main(["stop", "--env", "staging"]) == 2
+    assert "no kit yet" in capsys.readouterr().err
+    kit, commit = deployctl.build(host.commit)[2], "d" * 40
+    record_state(host, {"kit": kit, "kit_commit": host.commit, "commit": commit})
+    script, notes, digest = dry_run(capsys, "stop", "--env", "staging")
+    teardown = dry_run(capsys, "teardown", "--env", "staging")[0]
+    assert (notes, script) == ("", teardown.replace(" teardown --env staging ", " stop --env staging "))
+    assert script.splitlines()[-1].endswith(
+        f"stop --env staging --lock-fd 9 --expect-kit {kit} --expect-current {commit}"
+    )
+    host.ssm.invocations = [{"Status": "Success", "StandardOutputContent": 'RESULT {"result":"ok"}\n'}]
+    assert deployctl.main(["stop", "--env", "staging", "--apply", "--target", "staging", "--script-sha", digest]) == 0
+    assert host.ssm.sent[0]["Parameters"]["commands"] == [script]
+    assert deployctl.main(["stop", "--env", "production"]) == 2
+    assert capsys.readouterr().err.endswith("deployctl: stop does not take --env production\n")
+    assert len(host.ssm.sent) == 1
 
 
 def test_size_probe_without_bytes_sends_filler_as_long_as_the_larger_real_script(
