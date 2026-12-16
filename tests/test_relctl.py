@@ -1233,15 +1233,16 @@ def count_line(minute: int, calls: int) -> str:
 
 
 @pytest.mark.parametrize("env", ["staging", "production"])
-def test_status_shows_the_service_s_numbers_and_its_last_70_count_lines_cut_to_200_characters(
+def test_status_shows_the_service_s_and_caddy_s_numbers_and_the_last_70_count_lines_cut_to_200_characters(
     host: Host, env: str
 ) -> None:
     unit = f"aztec-agent-mcp-{env}.service"
     shown = "MainPID=4242\nMemoryCurrent=52428800\nNRestarts=2\nLimitNOFILESoft=512\n"
-    host.shown = {unit: shown, "caddy.service": "LimitNOFILESoft=infinity\n"}
-    (fds := host.root / "proc/4242/fd").mkdir(parents=True)
-    for fd in range(7):
-        (fds / str(fd)).touch()
+    host.shown = {unit: shown, "caddy.service": "LimitNOFILESoft=infinity\nMainPID=99\n"}
+    for pid, held in ((4242, 7), (99, 3)):
+        (fds := host.root / f"proc/{pid}/fd").mkdir(parents=True)
+        for fd in range(held):
+            (fds / str(fd)).touch()
     lines = [count_line(minute, 123456789 if minute % 2 else minute) for minute in range(100)]  # odd ones past 200
     noise = ["Started the service.", f"{lines[-1]} and text", "slack-calls 2026-12-15T01:40Z text=1/0/1"]
     noise += [lines[-1].replace("2026-", "202\u0666-"), lines[-1].replace("chat.update", "chat.delete")]
@@ -1249,17 +1250,18 @@ def test_status_shows_the_service_s_numbers_and_its_last_70_count_lines_cut_to_2
     result = host.act("status", "--env", env, lock=False)
     grep = ("-n", "70", "--grep", f"^{relctl.SLACK_CALLS}$", "-o", "cat")
     assert ("timeout", "5", "journalctl", "-u", unit, "--since", "-70min", *grep) in host.calls
-    assert ("timeout", "5", "systemctl", "show", "-p", "LimitNOFILESoft", "caddy.service") in host.calls
+    assert ("timeout", "5", "systemctl", "show", "-p", "LimitNOFILESoft,MainPID", "caddy.service") in host.calls
     assert result["service"] == {"MemoryCurrent": 52428800, "NRestarts": 2, "LimitNOFILESoft": 512, "open_fds": 7}
-    assert result["caddy"] == {"LimitNOFILESoft": None}
+    assert result["caddy"] == {"LimitNOFILESoft": None, "open_fds": 3}
     assert len(lines[-1]) > 200 > len(lines[-2])
     assert result["slack_calls"] == [line[:200] for line in lines[30:]]
     # Run Command keeps 24,000 characters of output: the rest is for the facts the script prints before RESULT.
     assert len(host.printed.splitlines()[-1]) < 16_000
     host.journal = f"{lines[1]}\n{lines[0].rsplit(' ', 1)[0]}"  # its timeout cut the read after a whole group
     assert host.act("status", "--env", env, lock=False)["slack_calls"] == [lines[1][:200]]
-    host.shown, host.journal = {}, ""  # a unit systemd does not know, and an empty journal
-    assert host.act("status", "--env", env, lock=False)["service"] == dict.fromkeys(result["service"])
+    host.shown, host.journal = {"caddy.service": "MainPID=77\n"}, ""  # one unknown unit, one whose process ended
+    again = host.act("status", "--env", env, lock=False)
+    assert (again["service"], again["caddy"]) == (dict.fromkeys(result["service"]), dict.fromkeys(result["caddy"]))
 
 
 def test_output_that_is_not_utf_8_never_stops_an_action() -> None:

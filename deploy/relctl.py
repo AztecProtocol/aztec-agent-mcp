@@ -745,11 +745,16 @@ def teardown(env: Env) -> str:
     return "ok"
 
 
-def numbers(unit: str, *names: str) -> dict[str, int | None]:
-    """systemd's values for `unit`, None where it shows no number (`[not set]`, `infinity`)."""
-    shown = sh("timeout", "5", "systemctl", "show", "-p", ",".join(names), unit, check=False).stdout.splitlines()
-    values = dict(line.partition("=")[::2] for line in shown)
-    return {n: int(v) if re.fullmatch("[0-9]{1,20}", v := values.get(n, "")) else None for n in names}
+def numbers(env: Env, unit: str, *names: str) -> dict[str, int | None]:
+    """systemd's values for `unit`, None where it shows no number (`[not set]`, `infinity`), and `open_fds`, the
+    descriptors its main process holds, None where they cannot be read."""
+    shown = sh("timeout", "5", "systemctl", "show", "-p", ",".join((*names, "MainPID")), unit, check=False).stdout
+    values = dict(line.partition("=")[::2] for line in shown.splitlines())
+    found = {n: int(v) if re.fullmatch("[0-9]{1,20}", v := values.get(n, "")) else None for n in (*names, "MainPID")}
+    pid, found["open_fds"] = found.pop("MainPID"), None
+    with contextlib.suppress(OSError):  # the process may have ended since systemd named it
+        found["open_fds"] = len(os.listdir(env.at(f"/proc/{pid}/fd"))) if pid else None
+    return found
 
 
 def status(env: Env) -> dict[str, Any]:
@@ -776,16 +781,13 @@ def status(env: Env) -> dict[str, Any]:
         mode = "both" if on[0] and on[1] else modes.get(on, "unknown")
         absent = not list(env.units.glob(f"{env.unit}.*")) and not env.sock.parent.exists()
         extra = {"mode": mode, "fragment": on[2], "legacy": legacy, "release_absent": absent}
-    service = numbers(f"{env.unit}.service", "MemoryCurrent", "NRestarts", "LimitNOFILESoft", "MainPID")
-    pid, service["open_fds"] = service.pop("MainPID"), None
-    with contextlib.suppress(OSError):  # the process may have ended since systemd named it
-        service["open_fds"] = len(os.listdir(env.at(f"/proc/{pid}/fd"))) if pid else None
+    service = numbers(env, f"{env.unit}.service", "MemoryCurrent", "NRestarts", "LimitNOFILESoft")
     # -n with --grep reads back from the newest entry and stops at the 70th match. A read its timeout cut can end in
     # part of a line, which [-2::-1] drops as it puts the lines oldest first.
     since = ("journalctl", "-u", f"{env.unit}.service", "--since", "-70min", "-n", "70", "--grep", f"^{SLACK_CALLS}$")
     read = sh("timeout", "5", *since, "-o", "cat", check=False).stdout.split("\n")[-2::-1]
     lines = [line[:200] for line in read if re.fullmatch(SLACK_CALLS, line)]
-    extra |= {"service": service, "caddy": numbers("caddy.service", "LimitNOFILESoft"), "slack_calls": lines[-70:]}
+    extra |= {"service": service, "caddy": numbers(env, "caddy.service", "LimitNOFILESoft"), "slack_calls": lines[-70:]}
     kit_commit, sha = commit.read_text().strip() if commit.is_file() else None, hashlib.sha256(live).hexdigest()
     return extra | {"kit": kit, "kit_commit": kit_commit, "busy": busy, "caddyfile": shape, "caddyfile_sha256": sha}
 
