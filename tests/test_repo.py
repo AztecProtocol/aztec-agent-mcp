@@ -53,6 +53,6 @@ def test_no_environment_serves_send_message() -> None:
     assert {name: entry["send"] for name, entry in envs().items()} == {"production": False, "staging": False}
 
 
-def test_only_staging_serves_the_wait() -> None:
-    # Production's config naming `wake` is a design change, made visible here.
-    assert {name: entry["wake"] for name, entry in envs().items()} == {"production": False, "staging": True}
+def test_which_environments_serve_the_wait() -> None:
+    # Turning the wait on is a commit of its own, made visible here; for production it is a design change.
+    assert {name: entry["wake"] for name, entry in envs().items()} == {"production": False, "staging": False}

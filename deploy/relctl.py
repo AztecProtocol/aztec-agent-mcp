@@ -32,7 +32,7 @@ KIT = Path(__file__).resolve().parent
 # What each environment serves. Paths derive from the name, so a release never supplies them.
 ENVS: dict[str, dict[str, Any]] = {
     "production": {"host": "agents-mcp.aztec.foundation", "channel": "C0CQ5LPDJ5V", "send": False, "wake": False},
-    "staging": {"host": "agents-mcp-staging.aztec.foundation", "channel": "C0CRSD5JM3J", "send": False, "wake": True},
+    "staging": {"host": "agents-mcp-staging.aztec.foundation", "channel": "C0CRSD5JM3J", "send": False, "wake": False},
 }
 # GitHub owner/name for links; private, so it reaches the host only as `setup --repo`, never from this repository.
 REPO = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}"  # exactly what the service accepts as `repo`

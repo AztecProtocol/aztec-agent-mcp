@@ -1190,23 +1190,24 @@ def sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def test_production_renders_as_before_and_staging_gains_only_the_wait_and_its_descriptors() -> None:
+def test_production_renders_as_before_and_staging_gains_only_its_descriptors() -> None:
     kit = Path("/opt/aztec-agent-mcp-host/kits") / ("0" * 64)
     for name, before in BEFORE.items():
         files = {str(path): text for path, text in relctl.rendered(relctl.Env(name), REPO, kit).items()}
         if name == "staging":
-            config, unit = (f"/etc/{STAGING}/config.toml", f"/etc/systemd/system/{STAGING}.service")
-            assert files[config].endswith("send_message = false\nwake = true\n")
+            unit = f"/etc/systemd/system/{STAGING}.service"
             assert files[unit].count("\nLimitNOFILE=512\n") == 1
-            files[config] = files[config].removesuffix("wake = true\n")
             files[unit] = files[unit].replace("\nLimitNOFILE=512\n", "\nLimitNOFILE=256\n")
         assert {path: sha(text) for path, text in files.items()} == before
     legacy = relctl.LEGACY_CADDYFILE + relctl.fragment(relctl.Env("production"), False)
     assert sha(legacy) == "a4c482bdbdc03216506695bb3e2958a8c80736586f14fc87af409112547dfe95"
 
 
-@pytest.mark.parametrize(("env", "wake"), [("staging", True), ("production", False)])
-def test_the_config_the_kit_writes_is_one_the_service_loads_with_its_wait(tmp_path: Path, env: str, wake: bool) -> None:
+@pytest.mark.parametrize(("env", "wake"), [("staging", True), ("staging", False), ("production", False)])
+def test_the_config_the_kit_writes_is_one_the_service_loads_with_its_wait(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env: str, wake: bool
+) -> None:
+    monkeypatch.setitem(relctl.ENVS[env], "wake", wake)
     (path := tmp_path / "config.toml").write_text(relctl.config_toml(relctl.Env(env), REPO))
     assert load_config(path).wake is wake
 
