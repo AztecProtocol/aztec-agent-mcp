@@ -21,7 +21,7 @@ from aztec_agent_mcp.app import create_app
 from aztec_agent_mcp.compose import Emoji, Link, Quote, Text, byline, line, render, said, words
 from aztec_agent_mcp.config import Config, load
 from aztec_agent_mcp.fields import Branch, Number, Title
-from aztec_agent_mcp.keys import issue
+from aztec_agent_mcp.keys import authenticated_label, digest, issue
 from aztec_agent_mcp.owners import owner
 from aztec_agent_mcp.slack import ICON_MAP, ICONS, Slack, assigned_icons, icon, identify
 from dev.fake_slack import FakeSlack, guard_sockets
@@ -43,7 +43,14 @@ def toml(values: dict[str, Any]) -> str:
 
 def test_the_example_config_loads() -> None:
     config = load(Path(__file__).parent.parent / "deploy/config.example.toml")
-    assert config.port is None and config.send_message is False
+    assert config.port is None and config.send_message is False and config.wake is False
+
+
+def test_wake_is_off_unless_the_config_turns_it_on(tmp_path: Path) -> None:
+    (tmp_path / "config.toml").write_text(toml({**GOOD, "wake": True}))
+    assert load(tmp_path / "config.toml").wake is True
+    (tmp_path / "config.toml").write_text(toml(GOOD))
+    assert load(tmp_path / "config.toml").wake is False
 
 
 @pytest.mark.parametrize(
@@ -61,6 +68,8 @@ def test_the_example_config_loads() -> None:
         {"port": 65536},
         {"port": "8765"},
         {"send_message": "yes"},
+        {"wake": "true"},
+        {"wake": 1},
         {"channels": [CHANNEL]},
         {"repo": None},
     ],
@@ -92,6 +101,16 @@ def test_an_owner_file_is_used_only_when_whole_and_well_formed(tmp_path: Path, c
     assert (owner(tmp_path, "ann") is not None) is found
     assert owner(tmp_path, "nobody") is None
     assert owner(tmp_path, "../ann") is None
+
+
+def test_a_key_authenticates_its_label_with_the_digest_on_record(tmp_path: Path) -> None:
+    key = issue(tmp_path, "ann")
+    on_record = (tmp_path / "ann").read_text().strip()
+    assert authenticated_label(f"Bearer {key}", tmp_path) == ("ann", on_record) == ("ann", digest(tmp_path, "ann"))
+    assert authenticated_label("Bearer ann." + "A" * 43, tmp_path) is None
+    (tmp_path / "ann").unlink()
+    assert authenticated_label(f"Bearer {key}", tmp_path) is None
+    assert digest(tmp_path, "ann") is None
 
 
 @pytest.mark.parametrize("value", NOT_ONE_LINE)

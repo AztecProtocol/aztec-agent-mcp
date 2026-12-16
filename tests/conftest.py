@@ -17,6 +17,7 @@ from aztec_agent_mcp.config import Config
 from aztec_agent_mcp.context import ToolContext
 from aztec_agent_mcp.keys import issue
 from aztec_agent_mcp.slack import ICON_MAP, Slack, identify
+from aztec_agent_mcp.wake import WAKE, Hub
 from dev.fake_slack import REPO, SCOPES, FakeSlack, guard_sockets
 from tests.support import OWNERS, write_owners
 
@@ -34,6 +35,7 @@ class Server:
     http: httpx.AsyncClient
     keys_dir: Path
     keys: dict[str, str]
+    hub: Hub | None = None
 
     async def rpc(self, key: str, method: str, params: dict[str, Any], **headers: str) -> httpx.Response:
         return await self.http.post(
@@ -112,19 +114,21 @@ def confined(fake: FakeSlack) -> Iterator[None]:
 
 
 @asynccontextmanager
-async def serving(fake: FakeSlack, config: Config) -> AsyncIterator[Server]:
+async def serving(fake: FakeSlack, config: Config, **numbers: float) -> AsyncIterator[Server]:
+    """The app, with a hub under WAKE changed by `numbers` when the config turns wake on."""
     keys = {label: issue(config.keys_dir, label) for label in LABELS}
     write_owners(config.owners_dir, OWNERS)
     async with httpx.AsyncClient(transport=fake.transport) as upstream:
         identity = await identify(TOKEN, upstream)
         fake.calls.clear()
         slack = Slack(TOKEN, config.channel, upstream, named=identity.named, icons=config.owners_dir / ICON_MAP)
-        app = create_app(config, identity, slack, clock=fake.now)
+        hub = Hub(config, identity, slack, numbers={**WAKE, **numbers}) if config.wake else None
+        app = create_app(config, identity, slack, clock=fake.now, hub=hub)
         async with (
             app_lifespan(app),
             httpx.AsyncClient(base_url=ORIGIN, transport=httpx.ASGITransport(app=app)) as http,
         ):
-            yield Server(http, config.keys_dir, keys)
+            yield Server(http, config.keys_dir, keys, hub)
 
 
 @pytest.fixture

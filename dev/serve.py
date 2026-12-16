@@ -20,7 +20,7 @@ import httpx
 import uvicorn
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from aztec_agent_mcp.app import create_app
+from aztec_agent_mcp.app import Server, create_app
 from aztec_agent_mcp.config import Config
 from aztec_agent_mcp.keys import issue
 from aztec_agent_mcp.slack import ICON_MAP, Slack, identify
@@ -55,7 +55,7 @@ async def serve(sock: socket.socket, app: ASGIApp, parent_pid: int | None) -> No
     config = uvicorn.Config(
         app, proxy_headers=False, access_log=False, log_level="warning", timeout_graceful_shutdown=1
     )
-    server = uvicorn.Server(config)
+    server = Server(config, None)
 
     # uvicorn re-raises a captured SIGTERM or SIGINT once shut down; these handlers absorb it so the
     # process can report its own status, and they also stop a server that has not started yet.

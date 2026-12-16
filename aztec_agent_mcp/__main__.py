@@ -16,9 +16,10 @@ from pathlib import Path
 import httpx
 import uvicorn
 
-from aztec_agent_mcp.app import create_app
+from aztec_agent_mcp.app import Server, create_app
 from aztec_agent_mcp.config import Config, load
 from aztec_agent_mcp.slack import CUSTOMIZE, ICON_MAP, Identity, Slack, identify
+from aztec_agent_mcp.wake import Hub
 
 SYSTEMD_FD = 3
 
@@ -71,8 +72,9 @@ def main() -> None:
     names = "on" if identity.named else f"off (the token lacks {CUSTOMIZE})"
     print(f"Sender names {names}", file=sys.stderr, flush=True)
     slack = Slack(token, config.channel, client(), named=identity.named, icons=config.owners_dir / ICON_MAP)
-    app = create_app(config, identity, slack)
-    server = uvicorn.Server(uvicorn.Config(app, proxy_headers=False, access_log=False, workers=1))
+    hub = Hub(config, identity, slack) if config.wake else None
+    app = create_app(config, identity, slack, hub=hub)
+    server = Server(uvicorn.Config(app, proxy_headers=False, access_log=False, workers=1), hub)
     server.run(sockets=[sock])
 
 
