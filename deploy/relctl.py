@@ -285,7 +285,7 @@ def apply_caddy(
     dropin = env.units / "caddy.service.d" / "aztec-agent-mcp.conf"
     had = dropin.read_text() if dropin.is_file() else None
     if wanted == saved and had == DROPIN and not force:
-        if env.name != "production":  # only production self-heals: staging never restarts the proxy it shares
+        if env.name != "production":  # no self-heal for staging: that restart would interrupt production
             return
         with contextlib.suppress(Refused):  # Caddy may serve other bytes than these: restart onto them below
             for check in probes:
