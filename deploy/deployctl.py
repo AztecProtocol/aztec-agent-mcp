@@ -53,7 +53,6 @@ MAX_SCRIPT = 60 * 1024
 LONGEST_REPO = f"{'a' * 39}/{'a' * 100}"  # the longest owner/name REPO matches
 # The fetched main itself: a local branch or a fetched tag named origin/main would take precedence over it.
 MAIN = "refs/remotes/origin/main"
-EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 # The project's own dependencies only: no dependency group, dev or any other, reaches the host.
 EXPORT = ("--locked", "--offline", "--no-default-groups", "--no-emit-project", "--format", "requirements-txt")
 STATE = dict(kit=re.compile("[0-9a-f]{64}"), kit_commit=re.compile("[0-9a-f]{40}"), commit=re.compile("[0-9a-f]{40}"))
@@ -294,10 +293,7 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
         plain = [*top, "umask 077", *LOCK, "umask 022", *relctl(state["kit"] or "", args.action, env, *bound)]
         if args.action in ("teardown", "stop") or args.apply:
             return plain, ""
-        _, parts, kit = build(state["kit_commit"] or "")
-        if kit != state["kit"]:
-            raise Refused(f"the recorded kit_commit carries kit {kit}, not the recorded kit {state['kit']}")
-        return plain, facts + flip(kit_module(parts), env, release=False)
+        return plain, facts + flip(kit_module(installed(state)), env, release=False)
     commit, parts, kit = built = build(args.commit)
     if args.action != "setup":
         deploy = deploy_lines(top, env, built, bound, args.restart)
@@ -312,12 +308,33 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
         raise Refused(f"local.toml has no [repo] {env}")
     setup = setup_lines(top, env, built, expect, repo, args.keep_caddy)
     if args.action == "setup":
-        diff = run("git", "diff", state["kit_commit"] or EMPTY_TREE, commit, "--", *(f"deploy/{k}" for k in KIT))
-        notes = f"kit {kit}; root code changed since the installed kit:\n{diff.decode()}files setup installs:\n"
+        if args.apply:
+            return setup, ""
+        if args.reviewed_kit not in (None, kit):
+            raise Refused(f"--reviewed-kit names another kit than {kit}, which {commit[:12]} carries")
+        diff = kit_diff(installed(state)["setup"] if state["kit_commit"] else {}, parts["setup"])
+        notes = f"kit {kit}; root code changed since the installed kit:\n{diff}files setup installs:\n"
         notes += "--keep-caddy: writes none of Caddy's files below; refuses if the host's differ\n" * args.keep_caddy
-        return setup, notes + ("" if args.apply else installs(kit_module(parts), env, repo, kit, state["caddyfile"]))
+        if kit not in (state["kit"], args.reviewed_kit):  # its own relctl.py renders the list: run once it is read
+            return setup, f"{notes}not listed until --reviewed-kit {kit}, since that runs its relctl.py here\n"
+        return setup, notes + installs(kit_module(parts), env, repo, kit, state["caddyfile"])
     largest = max(len("\n".join(frame).encode()) for frame in (setup, deploy)) + 1
     return [*top, ": <<'PAYLOAD'", "A" * largest, "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""], ""
+
+
+def installed(state: dict[str, Any]) -> dict[str, dict[str, bytes]]:
+    """The recorded kit_commit as archived, refused unless it carries the recorded kit."""
+    _, parts, kit = build(state["kit_commit"] or "")
+    if kit != state["kit"]:
+        raise Refused(f"the recorded kit_commit carries kit {kit}, not the recorded kit {state['kit']}")
+    return parts
+
+
+def kit_diff(old: dict[str, bytes], new: dict[str, bytes]) -> str:
+    """The kit's change in the bytes that run; a byte outside printable ASCII shows as \\xNN, so none hides a line."""
+    was, now = ({n: files.get(n, b"").decode("latin-1").split("\n") for n in KIT} for files in (old, new))
+    diff = (d for n in KIT for d in difflib.unified_diff(was[n], now[n], f"a/deploy/{n}", f"b/deploy/{n}", lineterm=""))
+    return "".join(re.sub(r"[^\t -~]", lambda c: f"\\x{ord(c[0]):02x}", line) + "\n" for line in diff)
 
 
 def kit_module(parts: dict[str, dict[str, bytes]]) -> dict[str, Any]:
@@ -545,6 +562,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-owner", action="store_true", help="issue: a key no member owns")
     p.add_argument("--restart", action="store_true", help="deploy: switch even to the release that runs")
     p.add_argument("--keep-caddy", action="store_true", help="staging setup: refuse rather than change Caddy")
+    p.add_argument("--reviewed-kit", help="setup dry run: list the files a new kit installs, which runs its relctl.py")
     p.add_argument("--remove", action="store_true", help="icon: the label keeps no icon of its own")
     p.add_argument("--icon", help="icon: one of the server's icons, held by no other label")
     p.add_argument("--bytes", type=int, help="size-probe, with no --commit: send a script of exactly this many bytes")
@@ -561,6 +579,8 @@ def main(argv: list[str] | None = None) -> int:
             raise Refused("--restart applies to deploy only")
         if args.keep_caddy and (args.action, args.env) != ("setup", "staging"):
             raise Refused("--keep-caddy applies to a staging setup only")
+        if args.reviewed_kit is not None and (args.action != "setup" or args.apply):
+            raise Refused("--reviewed-kit applies to a setup dry run only")
         if args.action == "build":
             commit, parts, kit = built = build(args.commit)
             sizes, over = widest(built), "the widest target is over"

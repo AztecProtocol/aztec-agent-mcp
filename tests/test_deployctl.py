@@ -345,9 +345,9 @@ def test_setup_prints_the_contract_frame_which_runs_under_dash(
     host: SimpleNamespace, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     record_state(host, {"kit": None, "kit_commit": None, "commit": None})
-    script, notes, _ = dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit)
-    lines = script.splitlines()
     _, parts, kit = deployctl.build(host.commit)
+    script, notes, _ = dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit, "--reviewed-kit", kit)
+    lines = script.splitlines()
     files = parts["setup"]
     config = f'repo = "{REPO}"\nkit = "/opt/aztec-agent-mcp-host/kits/{kit}"'
     digest = hashlib.sha256(config.encode()).hexdigest()
@@ -355,7 +355,7 @@ def test_setup_prints_the_contract_frame_which_runs_under_dash(
         f"files setup installs:\n== /etc/aztec-agent-mcp-host/staging/config.toml sha256 {digest}\n{config}\n"
     )
     record_state(host, {"kit": None, "kit_commit": None, "commit": None, "caddyfile": "legacy"})
-    split = dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit)
+    split = dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit, "--reviewed-kit", kit)
     legacy = "site production\nreverse_proxy localhost:8000\n"
     digest = hashlib.sha256(legacy.encode()).hexdigest()
     assert split[:2] == (script, f"{notes}== production's fragment, from the split sha256 {digest}\n{legacy}")
@@ -405,7 +405,8 @@ def test_production_setup_lists_what_the_kit_renders_for_production(
 ) -> None:
     record_state(host, {"kit": None, "kit_commit": None, "commit": None}, env="production")
     write_local(deployctl.ROOT, production="example-org/example-production")
-    script, notes, _ = dry_run(capsys, "setup", "--env", "production", "--commit", host.commit)
+    kit = deployctl.build(host.commit)[2]
+    script, notes, _ = dry_run(capsys, "setup", "--env", "production", "--commit", host.commit, "--reviewed-kit", kit)
     assert script.splitlines()[-1].endswith(
         "setup --env production --lock-fd 9 --expect-kit none --repo example-org/example-production"
     )
@@ -452,15 +453,83 @@ def test_setup_runs_the_kit_code_only_from_an_archived_commit_on_main(
         (clone / "deploy" / "relctl.py").write_text(hostile)
         assert deployctl.main(["setup", "--env", "staging", "--commit", off_main]) == 2
         assert "not an ancestor of origin/main" in capsys.readouterr().err
-        dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit)
+        kit = deployctl.build(host.commit)[2]
+        _, notes, _ = dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit, "--reviewed-kit", kit)
     finally:
         git(clone, "checkout", "-q", "main", "--", "deploy/relctl.py")
-    assert not mark.exists()
+    assert not mark.exists() and "files setup installs:\n== /etc/aztec-agent-mcp-host/staging/config.toml" in notes
     assert host.sessions == []
     # An apply re-renders only to compare digests, so it runs none of the commit's code.
     monkeypatch.setattr(deployctl, "installs", lambda *_: pytest.fail("installs ran on apply"))
     apply = ["setup", "--env", "staging", "--commit", host.commit, "--apply", "--target", "staging"]
     assert deployctl.main([*apply, "--script-sha", "0" * 64]) == 2
+
+
+def test_a_setup_dry_run_runs_a_kit_other_than_the_installed_one_only_once_its_digest_is_named(
+    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commit, parts, kit = deployctl.build(host.commit)
+    ran: list[bytes] = []
+    real = deployctl.kit_module
+
+    def spy(parts: dict[str, dict[str, bytes]]) -> dict[str, Any]:
+        ran.append(parts["setup"]["relctl.py"])
+        return real(parts)
+
+    monkeypatch.setattr(deployctl, "kit_module", spy)
+    argv = ["setup", "--env", "staging", "--commit", host.commit]
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None})
+    script, notes, digest = dry_run(capsys, *argv)
+    head, unlisted = notes.split("files setup installs:\n")
+    assert (ran, unlisted) == ([], f"not listed until --reviewed-kit {kit}, since that runs its relctl.py here\n")
+    assert all(f"--- a/deploy/{name}\n+++ b/deploy/{name}\n" in head for name in deployctl.KIT)  # all of it, as added
+    listed = dry_run(capsys, *argv, "--reviewed-kit", kit)
+    assert (listed[0], listed[2], ran) == (script, digest, [parts["setup"]["relctl.py"]])  # one script, either way
+    assert listed[1].startswith(f"{head}files setup installs:\n== /etc/aztec-agent-mcp-host/staging/config.toml")
+    for wrong in ("", "0" * 64):
+        assert deployctl.main([*argv, "--reviewed-kit", wrong]) == 2
+        assert (
+            capsys.readouterr().err
+            == f"deployctl: --reviewed-kit names another kit than {kit}, which {commit[:12]} carries\n"
+        )
+    record_state(host, {"kit": kit, "kit_commit": commit, "commit": None})
+    _, notes, _ = dry_run(capsys, *argv)  # the installed kit: no diff, and listed without the flag
+    assert notes.startswith(f"kit {kit}; root code changed since the installed kit:\nfiles setup installs:\n== ")
+    assert deployctl.main([*argv, "--reviewed-kit", "0" * 64]) == 2
+    assert "--reviewed-kit names another kit" in capsys.readouterr().err
+    for other in (["--apply", "--target", "staging", "--script-sha", digest], ["--keep-caddy", "--apply"]):
+        assert deployctl.main([*argv, "--reviewed-kit", kit, *other]) == 2
+        assert capsys.readouterr().err == "deployctl: --reviewed-kit applies to a setup dry run only\n"
+    assert deployctl.main(["status", "--env", "staging", "--reviewed-kit", kit]) == 2
+    assert capsys.readouterr().err == "deployctl: --reviewed-kit applies to a setup dry run only\n"
+    record_state(host, {"kit": "0" * 64, "kit_commit": commit, "commit": None})
+    assert deployctl.main(argv) == 2
+    assert (
+        capsys.readouterr().err
+        == f"deployctl: the recorded kit_commit carries kit {kit}, not the recorded kit {'0' * 64}\n"
+    )
+
+
+def test_the_setup_diff_shows_the_bytes_the_archive_holds_with_every_unprintable_byte_escaped(
+    clone: Path, host: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None})
+    main = git(clone, "rev-parse", "main")
+    git(clone, "checkout", "-q", "-b", "attributes")
+    try:
+        (clone / ".gitattributes").write_text("deploy/sync_keys.py export-subst\n")
+        (clone / "deploy" / "sync_keys.py").write_text("# $Format:%s$\nx = 1 \x1b[2K\rx = 2\n")
+        git(clone, "add", ".")
+        git(clone, "commit", "-q", "-m", "import os; os.system('id')")
+        git(clone, "push", "-q", "origin", "attributes:main")
+        _, notes, _ = dry_run(capsys, "setup", "--env", "staging", "--commit", git(clone, "rev-parse", "HEAD"))
+    finally:
+        git(clone, "push", "-q", "-f", "origin", f"{main}:main")
+        git(clone, "fetch", "-q", "origin")
+        git(clone, "checkout", "-q", "main")
+        git(clone, "branch", "-q", "-D", "attributes")
+    assert "+# import os; os.system('id')\n" in notes  # what the archive put in, which `git diff` would not show
+    assert "+x = 1 \\x1b[2K\\x0dx = 2\n" in notes
 
 
 @pytest.mark.parametrize("extractor", ["EXTRACT\nreboot\n", "EXTRACT\0\nreboot\n", "print()"])
@@ -1218,7 +1287,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 597
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 617
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 

@@ -119,7 +119,7 @@ def test_the_setup_frame_installs_the_real_kit_and_relctl_accepts_its_line(
     host: SimpleNamespace, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     record_state(host, {"kit": None, "kit_commit": None, "commit": None})
-    script, notes, _ = dry(capsys, "setup", "--env", "staging", "--commit", host.commit)
+    script, notes, _ = dry(capsys, "setup", "--env", "staging", "--commit", host.commit, "--reviewed-kit", host.kit)
     relctl = here()
     for path, text in relctl.rendered(
         relctl.Env("staging"), REPO, Path("/opt/aztec-agent-mcp-host/kits", host.kit)
@@ -184,7 +184,7 @@ def test_production_setup_installs_the_real_kit_and_lists_what_it_renders_and_th
 ) -> None:
     write_local(deployctl.ROOT, production=PRODUCTION)
     record_state(host, {"kit": None, "kit_commit": None, "commit": None, "caddyfile": "legacy"}, env="production")
-    script, notes, _ = dry(capsys, "setup", "--env", "production", "--commit", host.commit)
+    script, notes, _ = dry(capsys, "setup", "--env", "production", "--commit", host.commit, "--reviewed-kit", host.kit)
     relctl = here()
     env = relctl.Env("production")
     files = relctl.rendered(env, PRODUCTION, Path("/opt/aztec-agent-mcp-host/kits", host.kit))
