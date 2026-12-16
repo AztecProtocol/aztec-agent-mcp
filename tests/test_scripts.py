@@ -139,6 +139,22 @@ def test_a_value_added_only_in_a_merge_is_flagged(repo: Repo) -> None:
 
 
 @needs_gitleaks
+def test_a_value_in_a_path_gitleaks_skips_by_default_is_flagged(repo: Repo) -> None:
+    # One path per kind in the default path allowlist that extending the default rules brings in.
+    names = ["x.png", "x.pdf", "go.sum", "node_modules/x/a.txt", ".gitleaks.toml", ".venv/lib/python3.12/x.py"]
+    base = repo.commit("README", "clean")
+    for name in names:
+        path = repo.path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(HOME_PATH + "\n")
+    repo.git("add", ".")
+    repo.git("commit", "-q", "-m", "change")
+    result = scan(repo, f"{base}..HEAD")
+    assert result.returncode == 1, result.stderr
+    assert f"leaks found: {len(names)}" in result.stderr
+
+
+@needs_gitleaks
 def test_a_value_only_in_a_commit_message_is_flagged(repo: Repo) -> None:
     base = repo.commit("README", "clean")
     repo.commit("notes.txt", "clean", message=f"fix the path {HOME_PATH}")

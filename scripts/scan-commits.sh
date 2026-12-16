@@ -39,10 +39,15 @@ command -v gitleaks >/dev/null || {
 # Without --diff-merges git log prints no diff for a merge, so a value added while resolving
 # one would go unscanned.
 flags=(--no-banner --redact --ignore-gitleaks-allow --config "$config")
+# gitleaks git skips every file in the default path allowlist, which no setting removes from
+# the default rules; the same added lines read from stdin carry no path for it to match.
+added=(git log --diff-merges=first-parent -p -U0 --format= --output-indicator-new='>' "$scope")
 if ! gitleaks git "${flags[@]}" --log-opts="--diff-merges=first-parent $scope" . ||
+  ! "${added[@]}" | sed -n 's/^>//p' | gitleaks stdin "${flags[@]}" ||
   ! git log --format=%B "$scope" | gitleaks stdin "${flags[@]}"; then
   quoted=$(printf '%q ' "${flags[@]}")
   printf '%s\n' "To see the findings, run locally: gitleaks git --verbose ${quoted}--log-opts='--diff-merges=first-parent $scope' ." >&2
+  printf '%s\n' "for added lines in any path: $(printf '%q ' "${added[@]}")| sed -n 's/^>//p' | gitleaks stdin --verbose ${quoted% }" >&2
   printf '%s\n' "and for commit messages: git log --format=%B $scope | gitleaks stdin --verbose ${quoted% }" >&2
   exit 1
 fi
