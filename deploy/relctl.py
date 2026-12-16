@@ -31,8 +31,8 @@ from typing import Any
 KIT = Path(__file__).resolve().parent
 # What each environment serves. Paths derive from the name, so a release never supplies them.
 ENVS: dict[str, dict[str, Any]] = {
-    "production": {"host": "agents-mcp.aztec.foundation", "channel": "C0CQ5LPDJ5V", "send": False},
-    "staging": {"host": "agents-mcp-staging.aztec.foundation", "channel": "C0CRSD5JM3J", "send": False},
+    "production": {"host": "agents-mcp.aztec.foundation", "channel": "C0CQ5LPDJ5V", "send": False, "wake": False},
+    "staging": {"host": "agents-mcp-staging.aztec.foundation", "channel": "C0CRSD5JM3J", "send": False, "wake": False},
 }
 # GitHub owner/name for links; private, so it reaches the host only as `setup --repo`, never from this repository.
 REPO = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}"  # exactly what the service accepts as `repo`
@@ -41,6 +41,9 @@ LEGACY = "aztec-agent-mcp"  # production's units before releases
 PROBE = (f"https://{ENVS['production']['host']}/mcp", "POST", 401, 60)  # production answers anonymous calls 401
 SLACK_ERRORS = {"invalid_auth", "not_authed", "account_inactive", "token_revoked", "ratelimited", "not_in_channel"}
 REQUIRED, ALLOWED = {"channels:history", "chat:write"}, {"channels:history", "chat:write", "chat:write.customize"}
+# The service's Slack count line as it writes it, over its five methods: status shows no other journal text.
+SLACK_CALLS = r"slack-calls [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z( (?:auth\.test|chat\.(?:postMessage|update)"
+SLACK_CALLS += r"|conversations\.(?:history|replies))=[0-9]{1,9}/[0-9]{1,9}/[0-9]{1,9}){1,5}"
 MAIN_CADDYFILE = "{\n    admin off\n    auto_https disable_redirects\n}\nimport aztec-agent-mcp*.caddy\n"
 DROPIN = "[Service]\nOOMScoreAdjust=-500\n"
 INTERPRETER = "/usr/bin/python3.12"
@@ -76,7 +79,7 @@ CPUQuota=50%
 CPUWeight=20
 IOWeight=20
 TasksMax=64
-LimitNOFILE=256
+LimitNOFILE=512
 OOMScoreAdjust=500
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=200
@@ -117,7 +120,7 @@ class Env:
 
 
 def sh(*argv: str, stdin: Any = None, check: bool = True) -> subprocess.CompletedProcess[str]:
-    done = subprocess.run(argv, stdin=stdin, capture_output=True, text=True, check=False)  # noqa: S603
+    done = subprocess.run(argv, stdin=stdin, capture_output=True, errors="replace", check=False)  # noqa: S603
     if check and done.returncode:
         raise Refused("failed", f"{Path(argv[0]).name} {argv[1] if len(argv) > 1 else ''} exited {done.returncode}")
     return done
@@ -164,10 +167,10 @@ LEGACY_CADDYFILE = "{\n    auto_https disable_redirects\n}\n" + site(ENVS["produ
 
 def config_toml(env: Env, repo: str) -> str:
     e = ENVS[env.name]
-    return (
+    return (  # `wake` only when on: a release older than the key refuses any config that names it
         f'channel = "{e["channel"]}"\nrepo = "{repo}"\npublic_origin = "https://{e["host"]}"\n'
         f'keys_dir = "{env.cfg}/keys"\nowners_dir = "{env.cfg}/owners"\nsend_message = {str(e["send"]).lower()}\n'
-    )
+    ) + "wake = true\n" * (e["wake"] is True)
 
 
 def service_unit(env: Env) -> str:
@@ -742,6 +745,18 @@ def teardown(env: Env) -> str:
     return "ok"
 
 
+def numbers(env: Env, unit: str, *names: str) -> dict[str, int | None]:
+    """systemd's values for `unit`, None where it shows no number (`[not set]`, `infinity`), and `open_fds`, the
+    descriptors its main process holds, None where they cannot be read."""
+    shown = sh("timeout", "5", "systemctl", "show", "-p", ",".join((*names, "MainPID")), unit, check=False).stdout
+    values = dict(line.partition("=")[::2] for line in shown.splitlines())
+    found = {n: int(v) if re.fullmatch("[0-9]{1,20}", v := values.get(n, "")) else None for n in (*names, "MainPID")}
+    pid, found["open_fds"] = found.pop("MainPID"), None
+    with contextlib.suppress(OSError):  # the process may have ended since systemd named it
+        found["open_fds"] = len(os.listdir(env.at(f"/proc/{pid}/fd"))) if pid else None
+    return found
+
+
 def status(env: Env) -> dict[str, Any]:
     """Read-only: creates no file; a non-blocking shared probe of the host lock tells whether an action is running."""
     kit = kit_of(env)
@@ -766,6 +781,13 @@ def status(env: Env) -> dict[str, Any]:
         mode = "both" if on[0] and on[1] else modes.get(on, "unknown")
         absent = not list(env.units.glob(f"{env.unit}.*")) and not env.sock.parent.exists()
         extra = {"mode": mode, "fragment": on[2], "legacy": legacy, "release_absent": absent}
+    service = numbers(env, f"{env.unit}.service", "MemoryCurrent", "NRestarts", "LimitNOFILESoft")
+    # -n with --grep reads back from the newest entry and stops at the 70th match. A read its timeout cut can end in
+    # part of a line, which [-2::-1] drops as it puts the lines oldest first.
+    since = ("journalctl", "-u", f"{env.unit}.service", "--since", "-70min", "-n", "70", "--grep", f"^{SLACK_CALLS}$")
+    read = sh("timeout", "5", *since, "-o", "cat", check=False).stdout.split("\n")[-2::-1]
+    lines = [line[:200] for line in read if re.fullmatch(SLACK_CALLS, line)]
+    extra |= {"service": service, "caddy": numbers(env, "caddy.service", "LimitNOFILESoft"), "slack_calls": lines[-70:]}
     kit_commit, sha = commit.read_text().strip() if commit.is_file() else None, hashlib.sha256(live).hexdigest()
     return extra | {"kit": kit, "kit_commit": kit_commit, "busy": busy, "caddyfile": shape, "caddyfile_sha256": sha}
 

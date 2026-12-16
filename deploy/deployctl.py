@@ -73,9 +73,10 @@ SECRET_SHAPES = re.compile(r"xox[a-z]-[A-Za-z0-9-]+|\.[A-Za-z0-9_-]{43,}")
 # Appending never truncates whatever the lock's name resolves to.
 LOCK = ["exec 9>>/run/aztec-agent-mcp-host.lock", """flock -n 9 || { echo 'RESULT {"result":"busy"}'; exit 75; }"""]
 INCOMING = "/var/lib/aztec-agent-mcp-host/incoming"
-# Facts only, never file or unit text, which can carry values nobody reviewed; no failure hides the rest.
+# Facts only, never file or unit text, which can carry values nobody reviewed; no failure hides the rest. Run Command
+# keeps the first 24,000 characters of output and RESULT comes last, so the one listing a host can grow is cut.
 STATUS = [
-    "id caddy || true; ss -Hltn || true; sha256sum /etc/caddy/Caddyfile || true",
+    "id caddy || true; ss -Hltn | head -n 32; sha256sum /etc/caddy/Caddyfile || true",
     """awk '$1=="nameserver"{print "nameserver",$2}' /etc/resolv.conf || echo 'resolver: unavailable'""",
     "systemctl show -p Id,LoadState,ActiveState,SubState,UnitFileState,FragmentPath,DropInPaths UNITS || true",
     "if [ -e /run/STEM ]; then echo '/run/STEM: present'; else echo '/run/STEM: absent'; fi",
@@ -389,6 +390,14 @@ def send(cfg: dict[str, Any], env: str, action: str, script: str, probing: bool)
     print(SECRET_SHAPES.sub("[redacted]", invocation.get("StandardErrorContent", "")), end="", file=sys.stderr)
     if invocation["Status"] != "Success":
         print(f"command {command} ended {invocation['Status']}", file=sys.stderr)
+    if action == "deploy":  # whatever the result: a recovery restarts the earlier release on the config it finds
+        try:
+            with httpx.stream("POST", f"{URLS[env]}?wake", json={"tickets": []}, timeout=15) as answer:
+                wake = str(answer.status_code)  # closed with its body unread
+        except Exception as error:
+            wake = f"no answer ({code(error)})"
+        hint = "400, or 429 when busy, where the wait is on; 401 where it is off"
+        print(f"POST {URLS[env]}?wake answered {wake}: {hint}", file=sys.stderr)
     found = [line.removeprefix("RESULT ") for line in out.splitlines() if line.startswith("RESULT ")]
     if not found or not isinstance(result := json.loads(found[-1]), dict):
         raise Refused(f"no RESULT line ({invocation['Status']}): the action was interrupted; apply status")

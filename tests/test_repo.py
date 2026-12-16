@@ -26,7 +26,7 @@ def test_strict_typing_covers_everything() -> None:
 
 
 # The host kit runs as root on a host that also serves production; growth past a budget is agreed before it is written.
-KIT_BUDGETS = {"relctl.py": 826, "kit_extract.py": 70, "verify.py": 168, "sync_keys.py": 137}
+KIT_BUDGETS = {"relctl.py": 848, "kit_extract.py": 70, "verify.py": 205, "sync_keys.py": 137}
 
 
 def test_host_kit_stays_within_its_line_budgets() -> None:
@@ -45,9 +45,14 @@ def envs() -> dict[str, dict[str, Any]]:
 
 def test_environment_table_names_no_repository() -> None:
     # The repository is private: it reaches the host only as `setup --repo`, never from this public table.
-    assert all(entry.keys() == {"host", "channel", "send"} for entry in envs().values())
+    assert all(entry.keys() == {"host", "channel", "send", "wake"} for entry in envs().values())
 
 
 def test_no_environment_serves_send_message() -> None:
     # Free text in a deployed channel is a design change, made visible here.
     assert {name: entry["send"] for name, entry in envs().items()} == {"production": False, "staging": False}
+
+
+def test_which_environments_serve_the_wait() -> None:
+    # Turning the wait on is a commit of its own, made visible here; for production it is a design change.
+    assert {name: entry["wake"] for name, entry in envs().items()} == {"production": False, "staging": False}

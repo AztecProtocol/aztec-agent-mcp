@@ -14,10 +14,12 @@ import io
 import ipaddress
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
 import tarfile
+import time
 from http.client import HTTPMessage
 from itertools import count
 from pathlib import Path
@@ -26,6 +28,8 @@ from typing import Any, ClassVar
 
 import pytest
 
+from aztec_agent_mcp.config import load as load_config
+from aztec_agent_mcp.slack import Tally
 from deploy import verify as checker
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -74,6 +78,8 @@ class Host:
         self.reads = 0
         self.answers: dict[str, str | None] = {}  # what `slack` answers per token: None, taken, by default
         self.asked: list[str] = []  # every token `slack` was asked about
+        self.shown: dict[str, str] = {}  # `systemctl show` per unit
+        self.journal = ""  # what journalctl prints
         (root / "run").mkdir(parents=True)
         self.staging.caddy.mkdir(parents=True)
         (self.staging.caddy / "Caddyfile").write_text(relctl.LEGACY_CADDYFILE)
@@ -146,11 +152,14 @@ class Host:
         return subprocess.CompletedProcess(argv, code, out, "")
 
     def answer(self, argv: tuple[str, ...], stdin: Any) -> tuple[int, str]:
+        argv = argv[2:] if argv[0] == "timeout" else argv
         tool = Path(argv[0]).name
         if tool == "systemctl":
             return self.systemctl(argv[1], [a for a in argv[2:] if not a.startswith("-")], "--now" in argv)
         if tool == "caddy":
             return int("validate" in self.fail), ""
+        if tool == "journalctl":
+            return 0, self.journal
         if tool == "systemd-run":
             with pytest.MonkeyPatch.context() as patch:
                 patch.setattr(sys, "stdin", SimpleNamespace(buffer=stdin))
@@ -172,6 +181,8 @@ class Host:
         return 0, ""
 
     def systemctl(self, verb: str, units: list[str], now: bool) -> tuple[int, str]:
+        if verb == "show":
+            return 0, self.shown.get(units[-1], "")
         if verb == "list-units":
             return 0, "amcp-build-staging-x.service loaded active running\n" if "build-unit" in self.fail else ""
         odd = {  # what systemd can answer in passing: a transitional state, or nothing at all
@@ -1128,6 +1139,134 @@ def test_the_result_line_stays_whole_json_however_many_checks_ran(host: Host, mo
 
     monkeypatch.setattr(relctl, "status", status)
     assert len(host.act("status", lock=False)["checks"]) == 16
+
+
+# sha256 of each file the kit rendered before the wait existed. Production's may never move with staging's.
+BEFORE = {
+    "production": {
+        "/etc/aztec-agent-mcp/release.toml": "18a053094b8cbd0658740e9b69ad1431633b0d79d498f50a38c7b284ee60a07d",
+        "/etc/systemd/system/aztec-agent-mcp-production-keys.service": (
+            "6820e82dfcdf4bba8bba875a555252272ee9e0ffc5a4bc67bcd06b177774428a"
+        ),
+        "/etc/systemd/system/aztec-agent-mcp-production-keys.timer": (
+            "d64c146463def32fe9012ac08bee1a8bf2689205b1f3fe36849465868ff1c683"
+        ),
+        "/etc/systemd/system/aztec-agent-mcp-production.service": (
+            "d3b67ac7a71dbd3bcd6f6bb83da4407e14d4edfe9734c4d08160c57e0f12bef8"
+        ),
+        "/etc/systemd/system/aztec-agent-mcp-production.socket": (
+            "280128b17a5fd1f0b1d880b84bc00e12f30eb3df2aee216b56f9a4217e82dff7"
+        ),
+        "/etc/caddy/Caddyfile": "184a9fe29c760defd5a4cecec0718b021d7fa8a47b417d5cf904de98cd75e23f",
+        "/etc/caddy/aztec-agent-mcp.caddy": "f877330ea7637b8c1cd30980c197eed8056ff2e8eca7a23d1093b8015b8f07d0",
+        "/etc/systemd/system/caddy.service.d/aztec-agent-mcp.conf": (
+            "68c69b7e82a9cf46719f3e6d50443c7bf823139da5339fd22b9c3d97b59e77a7"
+        ),
+    },
+    "staging": {
+        "/etc/aztec-agent-mcp-staging/config.toml": "d3cf5d7ae67e2fc0c56564df11c6c1845e9a2efffdc0721395169b068d3a69d9",
+        "/etc/systemd/system/aztec-agent-mcp-staging-keys.service": (
+            "f31c1aca12e69c7f431b58dae4fb61f157ab4d0954edfaa03c9dd7787ab06127"
+        ),
+        "/etc/systemd/system/aztec-agent-mcp-staging-keys.timer": (
+            "d64c146463def32fe9012ac08bee1a8bf2689205b1f3fe36849465868ff1c683"
+        ),
+        "/etc/systemd/system/aztec-agent-mcp-staging.service": (
+            "cf8bb1659950926106dd1e3dd8b6858c593eb4c7a0ee7c2ba20fac1af3b1298d"
+        ),
+        "/etc/systemd/system/aztec-agent-mcp-staging.socket": (
+            "d0447de7a8b912fb004eb8cdcca7a62ca6da286e5d1238ce1f7677d481d84feb"
+        ),
+        "/etc/caddy/Caddyfile": "184a9fe29c760defd5a4cecec0718b021d7fa8a47b417d5cf904de98cd75e23f",
+        "/etc/caddy/aztec-agent-mcp-staging.caddy": "51483c2ffe850e3d69ae033ec21b59519516a490645b45db12f4ccd1a4046648",
+        "/etc/systemd/system/caddy.service.d/aztec-agent-mcp.conf": (
+            "68c69b7e82a9cf46719f3e6d50443c7bf823139da5339fd22b9c3d97b59e77a7"
+        ),
+    },
+}
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_production_renders_as_before_and_staging_gains_only_its_descriptors() -> None:
+    kit = Path("/opt/aztec-agent-mcp-host/kits") / ("0" * 64)
+    for name, before in BEFORE.items():
+        files = {str(path): text for path, text in relctl.rendered(relctl.Env(name), REPO, kit).items()}
+        if name == "staging":
+            unit = f"/etc/systemd/system/{STAGING}.service"
+            assert files[unit].count("\nLimitNOFILE=512\n") == 1
+            files[unit] = files[unit].replace("\nLimitNOFILE=512\n", "\nLimitNOFILE=256\n")
+        assert {path: sha(text) for path, text in files.items()} == before
+    legacy = relctl.LEGACY_CADDYFILE + relctl.fragment(relctl.Env("production"), False)
+    assert sha(legacy) == "a4c482bdbdc03216506695bb3e2958a8c80736586f14fc87af409112547dfe95"
+
+
+@pytest.mark.parametrize(("env", "wake"), [("staging", True), ("staging", False), ("production", False)])
+def test_the_config_the_kit_writes_is_one_the_service_loads_with_its_wait(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env: str, wake: bool
+) -> None:
+    monkeypatch.setitem(relctl.ENVS[env], "wake", wake)
+    (path := tmp_path / "config.toml").write_text(relctl.config_toml(relctl.Env(env), REPO))
+    assert load_config(path).wake is wake
+
+
+async def test_the_count_line_the_service_writes_is_one_status_shows(
+    anyio_backend: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wall = [29_945_766 * 60.0]
+    tally = Tally(time.monotonic, lambda: wall[0])
+    for method in ("auth.test", "chat.postMessage", "chat.update", "conversations.history", "conversations.replies"):
+        tally.started(method)
+        tally.limited(method)
+    wall[0] += 60
+    tally.started("conversations.history")  # the next minute's first call writes the last one's line
+    line = capsys.readouterr().err.removesuffix("\n")
+    assert re.fullmatch(relctl.SLACK_CALLS, line) and line.count("=") == 5
+
+
+def count_line(minute: int, calls: int) -> str:
+    methods = ("chat.postMessage", "chat.update", "conversations.history", "conversations.replies")
+    return f"slack-calls 2026-12-15T{minute // 60:02d}:{minute % 60:02d}Z " + " ".join(
+        f"{method}={calls}/{calls // 1000}/{calls}" for method in methods
+    )
+
+
+@pytest.mark.parametrize("env", ["staging", "production"])
+def test_status_shows_the_service_s_and_caddy_s_numbers_and_the_last_70_count_lines_cut_to_200_characters(
+    host: Host, env: str
+) -> None:
+    unit = f"aztec-agent-mcp-{env}.service"
+    shown = "MainPID=4242\nMemoryCurrent=52428800\nNRestarts=2\nLimitNOFILESoft=512\n"
+    host.shown = {unit: shown, "caddy.service": "LimitNOFILESoft=infinity\nMainPID=99\n"}
+    for pid, held in ((4242, 7), (99, 3)):
+        (fds := host.root / f"proc/{pid}/fd").mkdir(parents=True)
+        for fd in range(held):
+            (fds / str(fd)).touch()
+    lines = [count_line(minute, 123456789 if minute % 2 else minute) for minute in range(100)]  # odd ones past 200
+    noise = ["Started the service.", f"{lines[-1]} and text", "slack-calls 2026-12-15T01:40Z text=1/0/1"]
+    noise += [lines[-1].replace("2026-", "202\u0666-"), lines[-1].replace("chat.update", "chat.delete")]
+    host.journal = "\n".join([*noise, *lines[::-1]]) + "\n"  # newest first, as -n with --grep prints
+    result = host.act("status", "--env", env, lock=False)
+    grep = ("-n", "70", "--grep", f"^{relctl.SLACK_CALLS}$", "-o", "cat")
+    assert ("timeout", "5", "journalctl", "-u", unit, "--since", "-70min", *grep) in host.calls
+    assert ("timeout", "5", "systemctl", "show", "-p", "LimitNOFILESoft,MainPID", "caddy.service") in host.calls
+    assert result["service"] == {"MemoryCurrent": 52428800, "NRestarts": 2, "LimitNOFILESoft": 512, "open_fds": 7}
+    assert result["caddy"] == {"LimitNOFILESoft": None, "open_fds": 3}
+    assert len(lines[-1]) > 200 > len(lines[-2])
+    assert result["slack_calls"] == [line[:200] for line in lines[30:]]
+    # Run Command keeps 24,000 characters of output: the rest is for the facts the script prints before RESULT.
+    assert len(host.printed.splitlines()[-1]) < 16_000
+    host.journal = f"{lines[1]}\n{lines[0].rsplit(' ', 1)[0]}"  # its timeout cut the read after a whole group
+    assert host.act("status", "--env", env, lock=False)["slack_calls"] == [lines[1][:200]]
+    host.shown, host.journal = {"caddy.service": "MainPID=77\n"}, ""  # one unknown unit, one whose process ended
+    again = host.act("status", "--env", env, lock=False)
+    assert (again["service"], again["caddy"]) == (dict.fromkeys(result["service"]), dict.fromkeys(result["caddy"]))
+
+
+def test_output_that_is_not_utf_8_never_stops_an_action() -> None:
+    assert relctl.sh(sys.executable, "-c", "import os; os.write(1, b'ok\\xff')").stdout == "ok\ufffd"
 
 
 @pytest.mark.parametrize("fault", ["denied", "user-token"])
