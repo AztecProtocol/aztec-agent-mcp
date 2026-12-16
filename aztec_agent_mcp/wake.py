@@ -25,7 +25,7 @@ from aztec_agent_mcp.config import Config
 from aztec_agent_mcp.heads import as_head
 from aztec_agent_mcp.limits import LIMITS
 from aztec_agent_mcp.slack import Identity, Slack, SlackError
-from aztec_agent_mcp.tickets import TS, Ticket, Tickets
+from aztec_agent_mcp.tickets import TS, Ticket, Tickets, Unavailable
 from aztec_agent_mcp.trust import provenance
 
 # Every number a wait, its tickets and its Slack reads go by; tests/test_server.py pins them as literals.
@@ -354,27 +354,31 @@ class Hub:
         if isinstance(body, int):
             return await self._ended(body)(scope, receive, send)
         raw = self._parse(body)
-        tickets = self._verified(raw or [])
-        if raw is None:
-            response = respond(400, {"error": "body"})
-        elif tickets is None:
-            response = respond(403, {"refused": True})
-        elif len({t.label for t in tickets}) != 1 or len({t.head for t in tickets}) != len(tickets):
-            response = respond(400, {"error": "tickets"})
-        elif self._closing:
-            response = self._ended(503)
-        elif self._full(tickets[0].label):
-            response = respond(429, {"error": "busy"}, retry_after=str(self._n["hold_seconds"]))
-        else:
-            answer = await self._hold(tickets, receive)
-            if answer is None:
-                return None
-            if answer == STOPPING:
-                response = self._ended(503)
-            elif self._verified(raw) is None:
+        try:
+            tickets = self._verified(raw or [])
+            if raw is None:
+                response = respond(400, {"error": "body"})
+            elif tickets is None:
                 response = respond(403, {"refused": True})
+            elif len({t.label for t in tickets}) != 1 or len({t.head for t in tickets}) != len(tickets):
+                response = respond(400, {"error": "tickets"})
+            elif self._closing:
+                response = self._ended(503)
+            elif self._full(tickets[0].label):
+                response = respond(429, {"error": "busy"}, retry_after=str(self._n["hold_seconds"]))
             else:
-                response = respond(200, {"news": answer[0], "gone": answer[1]})
+                answer = await self._hold(tickets, receive)
+                if answer is None:
+                    return None
+                if answer == STOPPING:
+                    response = self._ended(503)
+                elif self._verified(raw) is None:
+                    response = respond(403, {"refused": True})
+                else:
+                    response = respond(200, {"news": answer[0], "gone": answer[1]})
+        except Unavailable:
+            # A refusal would end the waiter for good; a 503 sends it back after a pause.
+            response = respond(503, {"error": "unavailable"}, retry_after=str(self._n["stopping_retry_seconds"]))
         return await response(scope, receive, send)
 
     def _verified(self, raw: list[str]) -> tuple[Ticket, ...] | None:

@@ -33,6 +33,10 @@ class Ticket:
     expiry: int
 
 
+class Unavailable(Exception):
+    """A key file could not be read now, so whether a ticket still holds is not known."""
+
+
 class Tickets:
     def __init__(self, channel: str, keys_dir: Path, lifetime: int, wall: Callable[[], float] = time.time) -> None:
         self._key = secrets.token_bytes(32)
@@ -63,7 +67,8 @@ class Tickets:
 
     def verify(self, ticket: object) -> Ticket | None:
         """The ticket's fields when this process minted it, it has not expired, and its label's key file still holds
-        the digest it was minted under; None for anything else."""
+        the digest it was minted under; None for anything else. Raises Unavailable when the key file cannot be read
+        now, which says nothing about the ticket."""
         if not isinstance(ticket, str):
             return None
         parts = ticket.split(":")
@@ -82,8 +87,11 @@ class Tickets:
             return None
         try:
             digest = keys.digest(self._keys_dir, label)
-        except (OSError, ValueError):
+        except (IsADirectoryError, NotADirectoryError, ValueError):
+            # What is at the path is not a key file: no key on record, as when it is missing.
             return None
+        except OSError as error:
+            raise Unavailable from error
         if digest is None or not hmac.compare_digest(self._mac(tuple(parts[:5]), digest), mac):
             return None
         return Ticket(label, head, cursor, int(expiry))
