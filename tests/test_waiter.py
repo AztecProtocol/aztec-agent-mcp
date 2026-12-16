@@ -107,7 +107,7 @@ changes = json.loads(sys.argv.pop(1))
 fraction = changes.pop("fraction", None)
 if fraction is not None:
     wait_news.uniform = lambda low, high: low + (high - low) * fraction
-# "delay": the first sleep must be this long; it is real, unless "gate" holds it until the test creates that file.
+# "delay": the run must first sleep this long, for real unless "gate" holds it until the test creates that file.
 delay, gate = changes.pop("delay", None), changes.pop("gate", None)
 if delay is not None:
     import time
@@ -123,7 +123,9 @@ if delay is not None:
 for name, value in changes.items():
     assert hasattr(wait_news, name), name
     setattr(wait_news, name, value)
-sys.exit(wait_news.main())
+code = wait_news.main()
+assert delay is None or time.sleep is pause, "no delay"
+sys.exit(code)
 """
 CODEX = """#!{python} -I
 import json, os, pathlib, sys, time
@@ -634,7 +636,7 @@ async def test_a_signal_during_the_delay_ends_it_as_during_a_wait(machine: Machi
     heads = {signal.SIGINT: "1796746001.000001", signal.SIGTERM: "1796746002.000001"}
     logs = {sig: machine.root / f"{sig.name}.log" for sig in heads}
     async with scripted(hang) as (url, got):
-        # Far past until()'s limit, so the signal always lands in the real sleep.
+        # Far past until()'s limit, so every signal comes before the first request.
         runs = {
             sig: await machine.spawn(url, [forged(ts)], args=["--delay", "60", "--log", str(logs[sig])])
             for sig, ts in heads.items()
