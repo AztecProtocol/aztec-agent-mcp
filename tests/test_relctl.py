@@ -1256,13 +1256,15 @@ def sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def test_production_renders_as_before_and_staging_gains_only_its_descriptors() -> None:
+def test_production_renders_as_before_and_staging_gains_only_the_wait_and_its_descriptors() -> None:
     kit = Path("/opt/aztec-agent-mcp-host/kits") / ("0" * 64)
     for name, before in BEFORE.items():
         files = {str(path): text for path, text in relctl.rendered(relctl.Env(name), REPO, kit).items()}
         if name == "staging":
-            unit = f"/etc/systemd/system/{STAGING}.service"
+            config, unit = (f"/etc/{STAGING}/config.toml", f"/etc/systemd/system/{STAGING}.service")
+            assert files[config].endswith("send_message = false\nwake = true\n")
             assert files[unit].count("\nLimitNOFILE=512\n") == 1
+            files[config] = files[config].removesuffix("wake = true\n")
             files[unit] = files[unit].replace("\nLimitNOFILE=512\n", "\nLimitNOFILE=256\n")
         assert {path: sha(text) for path, text in files.items()} == before
     legacy = relctl.LEGACY_CADDYFILE + relctl.fragment(relctl.Env("production"), False)
