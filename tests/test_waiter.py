@@ -66,6 +66,7 @@ PINNED = {
     "STOPPING_SECONDS": 5.0,
     "QUEUE_SECONDS": 15.0,
     "TICKET_SECONDS": 14400,
+    "DELAY_MAX_SECONDS": 300,
 }
 # The same rules on a clock tests can wait out.
 FAST = {
@@ -106,10 +107,25 @@ changes = json.loads(sys.argv.pop(1))
 fraction = changes.pop("fraction", None)
 if fraction is not None:
     wait_news.uniform = lambda low, high: low + (high - low) * fraction
+# "delay": the run must first sleep this long, for real unless "gate" holds it until the test creates that file.
+delay, gate = changes.pop("delay", None), changes.pop("gate", None)
+if delay is not None:
+    import time
+    pause = time.sleep
+    def first(seconds):
+        time.sleep = pause
+        assert seconds == delay, seconds
+        if gate is None:
+            return pause(seconds)
+        while not os.path.exists(gate):
+            pause(0.01)
+    time.sleep = first
 for name, value in changes.items():
     assert hasattr(wait_news, name), name
     setattr(wait_news, name, value)
-sys.exit(wait_news.main())
+code = wait_news.main()
+assert delay is None or time.sleep is pause, "no delay"
+sys.exit(code)
 """
 CODEX = """#!{python} -I
 import json, os, pathlib, sys, time
@@ -180,7 +196,7 @@ class Machine:
         args: Iterable[str] = (),
         stdin: bytes | None = None,
         keep_stdin: bool = False,
-        **changes: float,
+        **changes: float | str,
     ) -> Run:
         command = [PYTHON, "-I", str(self.root / "shim.py"), str(WAITER), json.dumps({**FAST, **changes})]
         command += ["--url", url, "--session", session, *(["--codex-thread", session] if codex else []), *args]
@@ -423,7 +439,7 @@ async def test_news_after_an_empty_hold_ends_it_with_only_the_news_lines_and_its
     head(fake, "alice")
     log = machine.root / "wake.log"
     async with live(fake, config) as running:
-        run = await machine.spawn(running.url, await watch(running), args=["--log", str(log)])
+        run = await machine.spawn(running.url, await watch(running), args=["--delay", "0", "--log", str(log)])
         await until(lambda: log.exists() and "answer 0 0" in log.read_text())
         await until(lambda: waits(running) == 1)
         person(fake, mine)
@@ -454,6 +470,28 @@ async def test_with_a_codex_thread_it_lets_go_of_its_cards_then_queues_once(
         (machine.codex / "release").touch()
         assert await first.done() == (0, [f"news {mine}", "exit 0 news"])
         assert replacement.running and machine.calls() == [QUEUE]
+
+
+async def test_a_delayed_waiter_holds_its_card_asks_nothing_then_finds_what_landed_meanwhile(
+    machine: Machine, fake: FakeSlack, config: Config
+) -> None:
+    mine = head(fake, "alice")
+    log = machine.root / "wake.log"
+    async with live(fake, config) as running:
+        tickets = await watch(running)
+        gate = machine.root / "gate"
+        run = await machine.spawn(
+            running.url, tickets, args=["--delay", "2", "--log", str(log)], delay=2, gate=str(gate)
+        )
+        await until(lambda: log.exists() and "delay 2" in log.read_text())
+        second = await machine.spawn(running.url, tickets)
+        assert await second.done() == (3, [f"watched {mine}", "exit 3 watched"])
+        assert run.running and waits(running) == 0
+        person(fake, mine)
+        gate.touch()
+        assert await run.done() == (0, [f"news {mine}", "exit 0 news"])
+    events = [line.split(" ", 1)[1] for line in log.read_text().splitlines()]
+    assert events == ["start 1 1", "delay 2", "status 200", "answer 1 0", "exit 0"]
 
 
 async def test_a_gone_card_is_dropped_and_let_go_and_every_card_gone_ends_it_without_a_queue(
@@ -586,6 +624,31 @@ SILENT: dict[str, Reply] = {
 }
 
 
+async def test_with_a_delay_its_first_request_comes_that_long_after_it_starts(machine: Machine) -> None:
+    async with scripted(answer(["1796746001.000001"])) as (url, got):
+        # An outage clock started before the delay would end it first.
+        run = await machine.spawn(url, [TICKET], args=["--delay", "1"], delay=1, OUTAGE_SECONDS=0.5)
+        assert await run.done() == (0, ["news 1796746001.000001", "exit 0 news"])
+    assert len(got) == 1
+
+
+async def test_a_signal_during_the_delay_ends_it_as_during_a_wait(machine: Machine) -> None:
+    heads = {signal.SIGINT: "1796746001.000001", signal.SIGTERM: "1796746002.000001"}
+    logs = {sig: machine.root / f"{sig.name}.log" for sig in heads}
+    async with scripted(hang) as (url, got):
+        # Far past until()'s limit, so every signal comes before the first request.
+        runs = {
+            sig: await machine.spawn(url, [forged(ts)], args=["--delay", "60", "--log", str(logs[sig])])
+            for sig, ts in heads.items()
+        }
+        await until(lambda: all(log.exists() and "delay 60" in log.read_text() for log in logs.values()))
+        for sig, run in runs.items():
+            run.process.send_signal(sig)
+        assert await runs[signal.SIGINT].done() == (1, ["error interrupted", "exit 1 error"])
+        assert await runs[signal.SIGTERM].done() == (-signal.SIGTERM, [])
+        assert got == [] and all(machine.released(url, ts) for ts in heads.values())
+
+
 async def test_a_server_holding_its_caps_past_the_outage_limit_is_up(machine: Machine) -> None:
     ts = "1796746001.000001"
     async with scripted(*[response(429, retry_after="0")] * 12, answer([ts])) as (url, got):
@@ -654,7 +717,8 @@ async def test_an_answer_it_will_not_trust_ends_it_with_fixed_words(machine: Mac
     assert machine.calls() == []
     lines = [line for log in logs.values() for line in log.read_text().splitlines()]
     assert all(LOG_LINE.fullmatch(line) for line in lines)
-    assert "status 4xx" in logs["another status"].read_text() and "418" not in "".join(lines)
+    events = "".join(line.split(" ", 1)[1] for line in lines)
+    assert "status 4xx" in logs["another status"].read_text() and "418" not in events
 
 
 async def test_an_ipv6_url_keeps_its_host_whole_and_its_default_port(machine: Machine) -> None:
@@ -724,6 +788,10 @@ async def test_bad_tickets_or_arguments_end_it_with_fixed_words(machine: Machine
         ["--codex-thread", "not-a-uuid"],
         ["--codex-thread", OTHER_SESSION],
         ["--max-hours", "4"],
+        ["--delay"],
+        # Every occurrence counts, and none leaves a file behind.
+        ["--log", str(machine.root / "never.log"), "--delay", "301", "--delay", "0"],
+        *(["--delay", bad] for bad in ("301", "-1", "1.5", "+5", "0x10", " 5", "5\n", "", "\u0663", "9" * 5000)),
         ["--url"],
     ]
     async with scripted(hang) as (url, got):
@@ -735,6 +803,7 @@ async def test_bad_tickets_or_arguments_end_it_with_fixed_words(machine: Machine
         expected |= {repr(args): (1, ["error arguments", "exit 1 error"]) for args in arguments}
         assert await outcomes(runs) == expected
         assert got == []
+    assert not (machine.root / "never.log").exists() and not machine.locks.exists()
 
 
 @pytest.mark.parametrize(
@@ -781,6 +850,10 @@ async def test_its_numbers_and_a_cohorts_renewals_between_660_and_60_s_before_th
     assert PINNED["REQUEST_SECONDS"] > WAKE["hold_seconds"]
     assert PINNED["REFUSED_SPREAD_SECONDS"] == PINNED["RENEW_SPREAD_SECONDS"] == WAKE["renewal_spread_seconds"]
     assert PINNED["STOPPING_SECONDS"] == WAKE["stopping_retry_seconds"]
+    base = ["--url", "https://mcp.invalid/mcp?wake", "--session", "s"]
+    delays = [[], ["--delay", "0"], ["--delay", "000"], ["--delay", "300"], ["--delay", "0300"]]
+    code = f"print(json.dumps([w.Waiter({base!r} + a).delay for a in {delays!r}]))"
+    assert await snippet(code) == [0, 0, 0, 300, 300]
     # Its TLS context never writes session secrets where SSLKEYLOGFILE points.
     env = {"SSLKEYLOGFILE": str(tmp_path / "secrets.log"), "PATH": os.environ["PATH"]}
     waiter = "w.Waiter(['--url', 'https://mcp.invalid/mcp?wake', '--session', 's'])"
