@@ -51,6 +51,7 @@ def load() -> ModuleType:
 
 relctl = load()
 VERIFY = relctl.verify
+SLACK = relctl.slack
 
 
 class ReadTimeoutError(TimeoutError):
@@ -1014,6 +1015,30 @@ def test_a_first_token_is_written_only_once_slack_takes_it(host: Host) -> None:
     assert result["reason"] == "could not mirror the Slack token: refused the stored value: not_in_channel"
 
 
+def test_staging_writes_no_token_that_reads_production_s_channel(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Through the real `slack`, whose every history read answers with a message."""
+
+    class Opener:
+        def add_handler(self, handler: object) -> None:
+            pass
+
+        def open(self, request: Any, timeout: float) -> Answer:
+            return Answer(*((200, BOT, FIT) if request.full_url.endswith("/auth.test") else READS))
+
+    monkeypatch.setattr(relctl, "slack", SLACK)
+    monkeypatch.setattr(relctl.urllib.request, "OpenerDirector", Opener)
+    token, why = host.staging.cfg / "slack-bot-token", "refused the stored value: reads production's channel"
+    held, host.token = token.read_text(), "xoxb-rotated"
+    result = setup(host)
+    assert (result["result"], token.read_text()) == ("ok", held)
+    kept = {"name": "slack-token", "ok": False, "ms": 0, "detail": f"{why}; kept the token here"}
+    assert [check for check in result["checks"] if check["name"] == "slack-token"] == [kept]
+    token.unlink()
+    result = setup(host)
+    assert (result["result"], token.exists()) == ("refused", False)
+    assert result["reason"] == f"could not mirror the Slack token: {why}"
+
+
 class Answer:
     """What OpenerDirector.open returns: a status, a JSON body and the x-oauth-scopes headers."""
 
@@ -1035,17 +1060,30 @@ class Answer:
 BOT = {"ok": True, "bot_id": "B0"}
 FIT = ["channels:history,chat:write"]
 READS: tuple[int, Any, list[str]] = (200, {"ok": True, "messages": [{"text": "never kept"}]}, [])
+BARRED: tuple[int, Any, list[str]] = (200, {"ok": False, "error": "not_in_channel"}, [])
 
 
 @pytest.mark.parametrize(
     ("answers", "code"),
     [
-        ([(200, BOT, FIT), READS], None),
+        ([(200, BOT, FIT), READS, BARRED], None),
         (
-            [(200, BOT, FIT), (200, {"ok": True, "messages": [{"text": "x" * 40000, "blocks": ["x" * 40000]}]}, [])],
+            [
+                (200, BOT, FIT),
+                (200, {"ok": True, "messages": [{"text": "x" * 40000, "blocks": ["x" * 40000]}]}, []),
+                BARRED,
+            ],
             None,
         ),
-        ([(200, BOT, ["channels:history, chat:write, chat:write.customize"]), READS], None),
+        ([(200, BOT, ["channels:history, chat:write, chat:write.customize"]), READS, BARRED], None),
+        ([(200, BOT, FIT), READS, (200, {"ok": False, "error": "channel_not_found"}, [])], None),
+        ([(200, BOT, FIT), READS, READS], "reads production's channel"),
+        ([(200, BOT, FIT), READS, (200, {"ok": True, "error": "not_in_channel"}, [])], "reads production's channel"),
+        ([(200, BOT, FIT), READS, (500, {"ok": False, "error": "not_in_channel"}, [])], "not_in_channel"),
+        ([(200, BOT, FIT), READS, (200, {"error": "not_in_channel"}, [])], "not_in_channel"),  # no `ok`
+        ([(200, BOT, FIT), READS, (200, {"ok": False, "error": ["unhashable"]}, [])], "another error"),
+        ([(200, BOT, FIT), READS, (200, {"ok": False, "error": "ratelimited"}, [])], "ratelimited"),
+        ([(200, BOT, FIT), READS, None], "unreachable"),
         ([(200, BOT, ["chat:write"])], "scopes"),
         ([(200, BOT, [*FIT, "users:read"])], "scopes"),  # every header counts
         ([(200, BOT, [])], "scopes"),
@@ -1060,7 +1098,7 @@ READS: tuple[int, Any, list[str]] = (200, {"ok": True, "messages": [{"text": "ne
         ([None], "unreachable"),
     ],
 )
-def test_slack_takes_a_token_only_as_a_bot_s_in_scope_that_reads_the_env_s_channel(
+def test_slack_takes_a_token_only_as_a_bot_s_in_scope_that_reads_the_env_s_channel_and_not_production_s_on_staging(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answers: list[tuple[int, Any, list[str]] | None], code: str | None
 ) -> None:
     assert (relctl.REQUIRED, relctl.ALLOWED) == (checker.REQUIRED, checker.ALLOWED)  # one fence, held in two files
@@ -1080,12 +1118,16 @@ def test_slack_takes_a_token_only_as_a_bot_s_in_scope_that_reads_the_env_s_chann
             return Answer(*answer)
 
     monkeypatch.setattr(relctl.urllib.request, "OpenerDirector", Opener)
-    channel = f"conversations.history?channel={relctl.ENVS['staging']['channel']}&limit=1"
-    urls = [f"https://slack.com/api/{call}" for call in ("auth.test", channel)][: len(answers)]
+    reads = [f"conversations.history?channel={relctl.ENVS[e]['channel']}&limit=1" for e in ("staging", "production")]
+    urls = [f"https://slack.com/api/{call}" for call in ("auth.test", *reads)][: len(answers)]
     for token, bearer in ((None, "Bearer xoxb-fixture"), ("xoxb-stored", "Bearer xoxb-stored")):  # the file, or a value
         seen.clear()
         assert relctl.slack(env, token) == code
         assert seen == [(url, bearer) for url in urls]
+    if code is None:  # production's own token never asks about staging's channel
+        seen.clear()
+        assert relctl.slack(relctl.Env("production", tmp_path), "xoxb-stored") is None
+        assert [url for url, _ in seen] == [urls[0], urls[2]]
 
 
 def test_a_failed_kit_upgrade_keeps_one_key_mirror(host: Host) -> None:
