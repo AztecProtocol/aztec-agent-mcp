@@ -57,7 +57,7 @@ REQUEST_SECONDS = 35.0
 REQUEST_GAP_SECONDS = 1.0
 REFUSED_SPREAD_SECONDS = 600.0
 # A 403 after a 200 is most likely a restart. Its re-mints come at sessions x history pages over this spread, beside the
-# server's own 12 history reads a minute, all within Slack's budget of about 50.
+# server's own 12 history reads a minute, against Slack's budget of about 50 a minute.
 RESTART_SPREAD_SECONDS = 180.0
 RENEW_MARGIN_SECONDS = 60.0
 RENEW_SPREAD_SECONDS = 600.0
