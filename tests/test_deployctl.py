@@ -1000,6 +1000,50 @@ def test_every_applied_deploy_reports_how_the_public_wait_answers(
     assert f"POST {wake} answered {shown}: {hint}" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    ("answers", "exit", "printed", "refusal"),
+    [
+        ([502, 401], 0, ["502"], None),
+        ([502, 503, 504], 2, ["502", "503"], "502, 503, 504"),
+        ([httpx.ConnectError("refused"), 401], 0, ["no answer (ConnectError)"], None),
+    ],
+)
+def test_the_anonymous_probe_after_a_deploy_is_bodyless_and_has_three_attempts_2_s_apart(
+    host: SimpleNamespace,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    answers: list[int | Exception],
+    exit: int,
+    printed: list[str],
+    refusal: str | None,
+) -> None:
+    record_state(host, {"kit": deployctl.build(host.commit)[2], "kit_commit": host.commit, "commit": None})
+    _, _, digest = dry_run(capsys, "deploy", "--env", "staging", "--commit", host.commit)
+    url, pending = deployctl.URLS["staging"], list(answers)
+    events: list[str | float] = []
+
+    def handle(_: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        assert (request.method, str(request.url), request.read()) == ("POST", url, b"")
+        assert request.headers.get("content-length") == "0" and "transfer-encoding" not in request.headers
+        events.append("POST")
+        if isinstance(answer := pending.pop(0), Exception):
+            raise answer
+        return httpx.Response(answer)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
+    monkeypatch.setattr(httpx, "stream", streaming([], 401))
+    monkeypatch.setattr("deploy.deployctl.time.sleep", events.append)
+    host.ssm.invocations = [{"Status": "Success", "StandardOutputContent": 'RESULT {"result": "deployed"}\n'}]
+    apply = ["--apply", "--target", "staging", "--script-sha", digest]
+    assert deployctl.main(["deploy", "--env", "staging", "--commit", host.commit, *apply]) == exit
+    assert events[events.index("POST") :] == ["POST", 2, "POST", 2, "POST"][: 2 * len(answers) - 1]
+    err = capsys.readouterr().err
+    for attempt, answer in enumerate(printed, 1):
+        assert f"POST {url} answered {answer}, attempt {attempt} of 3\n" in err
+    assert err.count(f"POST {url} answered") == len(printed)
+    assert (f"deployctl: {url} answered no anonymous POST with 401: {refusal}\n" in err) == (refusal is not None)
+
+
 def test_every_aws_client_ignores_endpoints_from_the_environment_and_config(
     host: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -1324,7 +1368,7 @@ def test_deployctl_never_reads_a_parameter_with_decryption_and_takes_no_key_valu
 
 
 def test_deployctl_fits_its_line_budget_and_its_local_settings_stay_untracked() -> None:
-    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 619
+    assert len((ROOT / "deploy" / "deployctl.py").read_text().splitlines()) <= 628
     ignored = subprocess.run(["git", "check-ignore", "-q", "deploy/local.toml"], cwd=ROOT, check=False)
     assert ignored.returncode == 0
 
