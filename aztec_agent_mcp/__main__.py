@@ -73,7 +73,7 @@ def main() -> None:
     slack = Slack(token, config.channel, client(), named=identity.named, icons=config.owners_dir / ICON_MAP)
     hub = Hub(config, identity, slack) if config.wake else None
     app = create_app(config, identity, slack, hub=hub)
-    service(app, hub).run(sockets=[sock])
+    service(app, hub, slack).run(sockets=[sock])
 
 
 if __name__ == "__main__":

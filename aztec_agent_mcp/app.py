@@ -2,6 +2,7 @@
 on, `POST /mcp?wake`, open only to watch tickets that `list_work` minted."""
 
 import asyncio
+import contextlib
 import socket
 import time
 from collections import Counter
@@ -173,23 +174,31 @@ def closing(hub: Hub, receive: Receive) -> Receive:
     return receiving
 
 
-def service(app: ASGIApp, hub: Hub | None) -> "Server":
+def service(app: ASGIApp, hub: Hub | None, slack: Slack) -> "Server":
     """The server as production runs it: a stop waits at most `STOP_SECONDS` for open requests, then cancels them."""
     config = uvicorn.Config(
         app, proxy_headers=False, access_log=False, workers=1, timeout_graceful_shutdown=STOP_SECONDS
     )
-    return Server(config, hub)
+    return Server(config, hub, slack)
 
 
 class Server(uvicorn.Server):
-    """uvicorn waits for every open connection before it stops; this ends the open waits first, so they never delay
-    a stop, while in-flight MCP calls drain as before."""
+    """A stop ends the open waits first, so they never hold it up; in-flight MCP calls then get the configured grace
+    (`STOP_SECONDS` in production) before uvicorn cancels them; last, the Slack count line of the minute the stop cuts
+    short is written. A forced exit, a SIGINT during the stop, skips the drain, so a call still running then may go
+    uncounted."""
 
-    def __init__(self, config: uvicorn.Config, hub: Hub | None) -> None:
+    def __init__(self, config: uvicorn.Config, hub: Hub | None, slack: Slack) -> None:
         super().__init__(config)
         self._hub = hub
+        self._slack = slack
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
-        if self._hub is not None:
-            await self._hub.close()
-        await super().shutdown(sockets)
+        try:
+            if self._hub is not None:
+                await self._hub.close()
+            await super().shutdown(sockets)
+        finally:
+            # A closed stderr raises ValueError, a broken one OSError: neither may replace the stop's own error.
+            with contextlib.suppress(OSError, ValueError):
+                self._slack.write_counts()
