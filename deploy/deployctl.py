@@ -425,8 +425,17 @@ def send(cfg: dict[str, Any], env: str, action: str, script: str, probing: bool)
     ok = invocation["Status"] == "Success" and result.get("result") in ("ok", "deployed", "unchanged")
     if action == "status" and ok:
         (CACHE / f"{cfg['instance']}-{env}.json").write_text(json.dumps(host_state(cfg, env, result)) + "\n")
-    if ok and action == "deploy" and (probe := httpx.post(URLS[env], json={}, timeout=15).status_code) != 401:
-        raise Refused(f"{URLS[env]} answered an anonymous POST with {probe}, not 401")
+    answers = [] if ok and action == "deploy" else ["401"]  # only a deploy that succeeded is probed
+    while answers[-1:] != ["401"] and len(answers) < 3:
+        if answers:
+            print(f"POST {URLS[env]} answered {answers[-1]}, attempt {len(answers)} of 3", file=sys.stderr)
+            time.sleep(2)
+        try:  # bodyless: Caddy sends it upstream in one write, which the app's 401 before any body cannot cut short
+            answers.append(str(httpx.post(URLS[env], timeout=15).status_code))
+        except httpx.HTTPError as error:
+            answers.append(f"no answer ({code(error)})")
+    if answers[-1] != "401":
+        raise Refused(f"{URLS[env]} answered no anonymous POST with 401: {', '.join(answers)}")
     return 0 if ok else 1
 
 
