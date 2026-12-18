@@ -184,7 +184,7 @@ def service(app: ASGIApp, hub: Hub | None, slack: Slack) -> "Server":
 class Server(uvicorn.Server):
     """A stop ends the open waits first, so they never hold it up; in-flight MCP calls then get the configured grace
     (`STOP_SECONDS` in production) before uvicorn cancels them; last, the Slack count line of the minute the stop cuts
-    short is written. A forced exit, a second SIGINT, skips the drain, so a call still running then may go uncounted."""
+    short is written. A forced exit, a SIGINT during the stop, skips the drain, so a call still running then may go uncounted."""
 
     def __init__(self, config: uvicorn.Config, hub: Hub | None, slack: Slack) -> None:
         super().__init__(config)
