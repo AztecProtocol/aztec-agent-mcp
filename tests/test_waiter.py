@@ -606,6 +606,8 @@ async def test_rate_limits_restarts_and_failures_are_retried_after_their_delay_a
         response(503, retry_after="0"),
         response(503, retry_after="99999"),
         response(503),
+        response(429),
+        response(503, retry_after="1.5"),
         response(502),
         hang_up,
         answer([ts]),
@@ -617,20 +619,25 @@ async def test_rate_limits_restarts_and_failures_are_retried_after_their_delay_a
         )
         assert await run.done() == (0, [f"news {ts}", "exit 0 news"])
     gaps = [later - earlier for (earlier, _), (later, _) in itertools.pairwise(got)]
-    # Retry-After, capped, plus jitter, on a 429 and on a 503, whose delay without a valid one is the stopping delay;
-    # then a backoff that grows.
-    expected = [0.5 + 0.2, 0 + 0.2, 0.5 + 0.2, 1.0 + 0.2, 0.05, 0.1]
+    # Retry-After, capped, plus jitter, on a 429 and on a 503; without a valid one, the cap after a 429 and the stopping
+    # delay after a 503; then a backoff that grows.
+    expected = [0.5 + 0.2, 0 + 0.2, 0.5 + 0.2, 1.0 + 0.2, 0.5 + 0.2, 1.0 + 0.2, 0.05, 0.1]
     assert all(want <= gap < want + 0.5 for gap, want in zip(gaps, expected, strict=True)), gaps
     # At most sixteen tickets go out; the rest stay on the agent's slow timer.
     assert {len(json.loads(body)["tickets"]) for _, body in got} == {16}
 
 
-@pytest.mark.parametrize(("answered", "status", "spread"), [(True, 403, 0.3), (False, 403, 1.5), (True, 401, 1.5)])
+# A restart answers 503 while the server stops, then 403; a 429 alone does not earn the short spread.
+@pytest.mark.parametrize(
+    ("before", "status", "spread"),
+    [((200,), 403, 0.3), ((200, 503), 403, 0.3), ((), 403, 1.5), ((429,), 403, 1.5), ((200,), 401, 1.5)],
+)
 async def test_a_403_after_an_answer_waits_out_the_restart_spread_and_every_other_refusal_the_longer_one(
-    machine: Machine, answered: bool, status: int, spread: float
+    machine: Machine, before: tuple[int, ...], status: int, spread: float
 ) -> None:
     log = machine.root / "wake.log"
-    async with scripted(*[answer([])] * answered, response(status)) as (url, _):
+    replies = [answer([]) if code == 200 else response(code) for code in before]
+    async with scripted(*replies, response(status)) as (url, _):
         args = ["--log", str(log)]
         run = await machine.spawn(
             url, [TICKET], args=args, RESTART_SPREAD_SECONDS=0.3, REFUSED_SPREAD_SECONDS=1.5, fraction=1.0
