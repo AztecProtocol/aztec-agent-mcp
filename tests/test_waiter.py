@@ -607,21 +607,28 @@ async def test_rate_limits_restarts_and_failures_are_retried_after_their_delay_a
         response(503, retry_after="99999"),
         response(503),
         response(429),
-        response(503, retry_after="1.5"),
+        response(503, retry_after="0.1"),
         response(502),
         hang_up,
         answer([ts]),
     ]
     async with scripted(*replies) as (url, got):
         tickets = [forged(f"17967460{n:02}.000001") for n in range(1, 18)]
+        # The stopping delay lands a whole tolerance past the cap's window, and no outage can end the run early.
         run = await machine.spawn(
-            url, tickets, RETRY_AFTER_MAX_SECONDS=0.5, STOPPING_SECONDS=1.0, JITTER_SECONDS=0.2, fraction=1.0
+            url,
+            tickets,
+            RETRY_AFTER_MAX_SECONDS=0.2,
+            STOPPING_SECONDS=1.2,
+            JITTER_SECONDS=0.2,
+            OUTAGE_SECONDS=30.0,
+            fraction=1.0,
         )
         assert await run.done() == (0, [f"news {ts}", "exit 0 news"])
     gaps = [later - earlier for (earlier, _), (later, _) in itertools.pairwise(got)]
     # Retry-After, capped, plus jitter, on a 429 and on a 503; without a valid one, the cap after a 429 and the stopping
     # delay after a 503; then a backoff that grows.
-    expected = [0.5 + 0.2, 0 + 0.2, 0.5 + 0.2, 1.0 + 0.2, 0.5 + 0.2, 1.0 + 0.2, 0.05, 0.1]
+    expected = [0.2 + 0.2, 0 + 0.2, 0.2 + 0.2, 1.2 + 0.2, 0.2 + 0.2, 1.2 + 0.2, 0.05, 0.1]
     assert all(want <= gap < want + 0.5 for gap, want in zip(gaps, expected, strict=True)), gaps
     # At most sixteen tickets go out; the rest stay on the agent's slow timer.
     assert {len(json.loads(body)["tickets"]) for _, body in got} == {16}
