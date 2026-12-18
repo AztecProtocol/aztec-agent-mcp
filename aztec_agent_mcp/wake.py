@@ -8,6 +8,7 @@ is kept per head (`Board`), so the reads do not grow with the waits.
 
 import asyncio
 import json
+import math
 import sys
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -306,6 +307,11 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return dict(pairs)
 
 
+def whole(seconds: float) -> str:
+    """A `Retry-After` value: whole seconds, rounded up and never negative, since the waiter reads digits only."""
+    return str(max(0, math.ceil(seconds)))
+
+
 def respond(status: int, content: Mapping[str, Any], **headers: str) -> JSONResponse:
     names = {key.replace("_", "-").title(): value for key, value in headers.items()}
     return JSONResponse(content, status, {"Cache-Control": "no-store", **names})
@@ -365,7 +371,7 @@ class Hub:
             elif self._closing:
                 response = self._ended(503)
             elif self._full(tickets[0].label):
-                response = respond(429, {"error": "busy"}, retry_after=str(self._n["hold_seconds"]))
+                response = respond(429, {"error": "busy"}, retry_after=whole(self._n["hold_seconds"]))
             else:
                 answer = await self._hold(tickets, receive)
                 if answer is None:
@@ -378,7 +384,7 @@ class Hub:
                     response = respond(200, {"news": answer[0], "gone": answer[1]})
         except Unavailable:
             # A refusal would end the waiter for good; a 503 sends it back after a pause.
-            response = respond(503, {"error": "unavailable"}, retry_after=str(self._n["stopping_retry_seconds"]))
+            response = respond(503, {"error": "unavailable"}, retry_after=whole(self._n["stopping_retry_seconds"]))
         return await response(scope, receive, send)
 
     def _verified(self, raw: list[str]) -> tuple[Ticket, ...] | None:
@@ -391,7 +397,7 @@ class Hub:
 
     def _ended(self, status: int) -> JSONResponse:
         if status == 503:
-            return respond(503, {"error": "stopping"}, retry_after=str(self._n["stopping_retry_seconds"]))
+            return respond(503, {"error": "stopping"}, retry_after=whole(self._n["stopping_retry_seconds"]))
         return respond(status, {"error": "timeout" if status == 408 else "body"})
 
     def _full(self, label: str) -> bool:
@@ -421,7 +427,7 @@ class Hub:
         if self._closing:
             return self._ended(503)
         if self._readers >= self._n["body_readers"]:
-            return respond(429, {"error": "busy"}, retry_after=str(self._n["body_seconds"]))
+            return respond(429, {"error": "busy"}, retry_after=whole(self._n["body_seconds"]))
         return None
 
     async def _unless_closed[T](self, step: Awaitable[T]) -> T | None:

@@ -269,7 +269,7 @@ async def run(fake: FakeSlack, run_dir: Path) -> str:
 
         sock = socket.create_server(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-        server = Server(uvicorn.Config(loopback_host_shim(app, port), log_level="warning"), hub)
+        server = Server(uvicorn.Config(loopback_host_shim(app, port), log_level="warning"), hub, slack)
         serving = asyncio.ensure_future(server.serve(sockets=[sock]))
         opened: list[Exchange] = []
         try:
