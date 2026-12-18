@@ -318,7 +318,8 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
         if kit not in (state["kit"], args.reviewed_kit):  # its own relctl.py renders the list: run once it is read
             return setup, f"{notes}not listed until --reviewed-kit {kit}, since that runs its relctl.py here\n"
         return setup, notes + installs(kit_module(parts), env, repo, kit, state["caddyfile"])
-    return probe(top, max(len("\n".join(script).encode()) + 1 for script in (setup, deploy))), ""
+    longest = (setup_lines(top, env, built, expect, repo, env == "staging"), deploy_lines(top, env, built, bound, True))
+    return probe(top, max(len("\n".join(script).encode()) + 1 for script in longest)), ""  # flags only add bytes
 
 
 def installed(state: dict[str, Any]) -> dict[str, dict[str, bytes]]:

@@ -592,9 +592,6 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
     ]
     status, _, _ = dry_run(capsys, "status", "--env", "production")
     probe, _, _ = dry_run(capsys, "size-probe", "--env", "staging", "--commit", host.commit)
-    record_state(host, {"kit": None, "kit_commit": None, "commit": None})
-    setup, _, _ = dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit)
-    assert len(probe) > max(len(setup), len(deployed))
     assert status.splitlines()[3:] == [
         "id caddy || true; ss -Hltn | head -n 32; sha256sum /etc/caddy/Caddyfile || true",
         """awk '$1=="nameserver"{print "nameserver",$2}' /etc/resolv.conf || echo 'resolver: unavailable'""",
@@ -646,20 +643,21 @@ def test_stop_runs_the_recorded_kit_bound_to_kit_and_current_and_never_on_produc
     assert len(host.ssm.sent) == 1
 
 
-def test_size_probe_without_bytes_sends_one_script_as_long_as_the_larger_real_script(
+def test_size_probe_without_bytes_sends_one_script_as_long_as_the_longest_real_one(
     host: SimpleNamespace, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record_state(host, {"kit": deployctl.build(host.commit)[2], "kit_commit": host.commit, "commit": None})
-    frames = [dry_run(capsys, action, "--env", "staging", "--commit", host.commit)[0] for action in ("setup", "deploy")]
-    probe, notes, _ = dry_run(capsys, "size-probe", "--env", "staging", "--commit", host.commit)
+    at = ["--env", "staging", "--commit", host.commit]
+    frames = [dry_run(capsys, *argv)[0] for argv in (["setup", *at, "--keep-caddy"], ["deploy", *at, "--restart"])]
+    probe, notes, _ = dry_run(capsys, "size-probe", *at)
     size, lines = max(len(frame.encode()) for frame in frames), probe.splitlines()
     assert (len(probe.encode()), notes, lines[:3]) == (size, "", frames[0].splitlines()[:3])
     assert lines[5:] == ["FILLER-END", """echo 'RESULT {"result":"ok"}'"""]
-    # Sent wherever the real scripts fit, so a cap at the larger one's size passes it; only --bytes goes past the cap.
+    # Sent wherever the real scripts fit, so a cap at the longest one's size passes it; only --bytes goes past the cap.
     monkeypatch.setattr(deployctl, "MAX_SCRIPT", size)
-    assert deployctl.main(["size-probe", "--env", "staging", "--commit", host.commit]) == 0
+    assert deployctl.main(["size-probe", *at]) == 0
     monkeypatch.setattr(deployctl, "MAX_SCRIPT", size - 1)
-    assert deployctl.main(["size-probe", "--env", "staging", "--commit", host.commit]) == 2
+    assert deployctl.main(["size-probe", *at]) == 2
 
 
 def test_size_probe_bytes_sends_exactly_that_many_bytes_which_the_host_checks_arrived_whole(
