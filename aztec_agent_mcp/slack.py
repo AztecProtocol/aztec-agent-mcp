@@ -280,7 +280,7 @@ class Slack:
         return data
 
     def write_counts(self) -> None:
-        """The count line of the minute in progress, written at a stop once no call can start."""
+        """The count line of the minute in progress, written now: a stop calls it after its drain."""
         self._tally.flush()
 
     async def history(self, **params: Any) -> dict[str, Any]:
