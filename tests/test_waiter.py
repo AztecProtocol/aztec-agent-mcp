@@ -19,6 +19,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +58,7 @@ PINNED = {
     "ANSWER_MAX_BYTES": 4096,
     "REQUEST_SECONDS": 35.0,
     "REFUSED_SPREAD_SECONDS": 600.0,
+    "RESTART_SPREAD_SECONDS": 180.0,
     "RENEW_MARGIN_SECONDS": 60.0,
     "RENEW_SPREAD_SECONDS": 600.0,
     "OUTAGE_SECONDS": 600.0,
@@ -75,7 +77,9 @@ FAST = {
     "BACKOFF_MAX_SECONDS": 0.2,
     "JITTER_SECONDS": 0.05,
     "STOPPING_SECONDS": 0.1,
+    "RETRY_AFTER_MAX_SECONDS": 0.5,
     "REFUSED_SPREAD_SECONDS": 0.3,
+    "RESTART_SPREAD_SECONDS": 0.3,
     "OUTAGE_SECONDS": 5.0,
     "QUEUE_SECONDS": 5.0,
 }
@@ -531,7 +535,10 @@ async def test_a_refused_waiter_lets_go_before_its_spread_then_exits_4_and_queue
     mine = head(fake, "alice")
     async with live(fake, config, wake=cause != "wake off") as running:
         tickets = await watch(running) if running.hub is not None else [forged(mine)]
-        run = await machine.spawn(running.url, tickets, codex=True, REFUSED_SPREAD_SECONDS=0.5, fraction=1.0)
+        # A rotation after the first hold ends is a 403 after a 200: either spread leaves the same window.
+        run = await machine.spawn(
+            running.url, tickets, codex=True, REFUSED_SPREAD_SECONDS=0.5, RESTART_SPREAD_SECONDS=0.5, fraction=1.0
+        )
         if running.hub is not None:
             await until(lambda: waits(running) == 1)
             (running.server.keys_dir / "alice").write_text("0" * 64 + "\n")
@@ -596,21 +603,45 @@ async def test_rate_limits_restarts_and_failures_are_retried_after_their_delay_a
     ts = "1796746001.000001"
     replies: list[Reply] = [
         response(429, retry_after="99999"),
-        response(503, retry_after="1"),
+        response(503, retry_after="0"),
+        response(503, retry_after="99999"),
+        response(503),
         response(502),
         hang_up,
         answer([ts]),
     ]
     async with scripted(*replies) as (url, got):
         tickets = [forged(f"17967460{n:02}.000001") for n in range(1, 18)]
-        run = await machine.spawn(url, tickets, RETRY_AFTER_MAX_SECONDS=0.5, JITTER_SECONDS=0.2, fraction=1.0)
+        run = await machine.spawn(
+            url, tickets, RETRY_AFTER_MAX_SECONDS=0.5, STOPPING_SECONDS=1.0, JITTER_SECONDS=0.2, fraction=1.0
+        )
         assert await run.done() == (0, [f"news {ts}", "exit 0 news"])
     gaps = [later - earlier for (earlier, _), (later, _) in itertools.pairwise(got)]
-    # Retry-After capped, plus jitter; the restart delay plus jitter; then a backoff that grows.
-    expected = [0.5 + 0.2, 0.1 + 0.2, 0.05, 0.1]
+    # Retry-After, capped, plus jitter, on a 429 and on a 503, whose delay without a valid one is the stopping delay;
+    # then a backoff that grows.
+    expected = [0.5 + 0.2, 0 + 0.2, 0.5 + 0.2, 1.0 + 0.2, 0.05, 0.1]
     assert all(want <= gap < want + 0.5 for gap, want in zip(gaps, expected, strict=True)), gaps
     # At most sixteen tickets go out; the rest stay on the agent's slow timer.
     assert {len(json.loads(body)["tickets"]) for _, body in got} == {16}
+
+
+@pytest.mark.parametrize(("answered", "status", "spread"), [(True, 403, 0.3), (False, 403, 1.5), (True, 401, 1.5)])
+async def test_a_403_after_an_answer_waits_out_the_restart_spread_and_every_other_refusal_the_longer_one(
+    machine: Machine, answered: bool, status: int, spread: float
+) -> None:
+    log = machine.root / "wake.log"
+    async with scripted(*[answer([])] * answered, response(status)) as (url, _):
+        args = ["--log", str(log)]
+        run = await machine.spawn(
+            url, [TICKET], args=args, RESTART_SPREAD_SECONDS=0.3, REFUSED_SPREAD_SECONDS=1.5, fraction=1.0
+        )
+        assert await run.done() == (4, ["exit 4 refused"])
+    at = {
+        event: datetime.fromisoformat(when)
+        for when, event in (line.split(" ", 1) for line in log.read_text().splitlines())
+    }
+    waited = (at["exit 4"] - at[f"status {status}"]).total_seconds()
+    assert spread <= waited < spread + 1.0, waited
 
 
 SILENT: dict[str, Reply] = {
