@@ -51,11 +51,11 @@ def loopback_host_shim(app: ASGIApp, port: int) -> ASGIApp:
     return shim
 
 
-async def serve(sock: socket.socket, app: ASGIApp, parent_pid: int | None) -> None:
+async def serve(sock: socket.socket, app: ASGIApp, slack: Slack, parent_pid: int | None) -> None:
     config = uvicorn.Config(
         app, proxy_headers=False, access_log=False, log_level="warning", timeout_graceful_shutdown=1
     )
-    server = Server(config, None)
+    server = Server(config, None, slack)
 
     # uvicorn re-raises a captured SIGTERM or SIGINT once shut down; these handlers absorb it so the
     # process can report its own status, and they also stop a server that has not started yet.
@@ -114,7 +114,7 @@ def main() -> int:
             app = create_app(config, identity, slack, clock=fake.now)
             if args.fd is None:
                 app = loopback_host_shim(app, sock.getsockname()[1])
-            asyncio.run(serve(sock, app, args.parent_pid))
+            asyncio.run(serve(sock, app, slack, args.parent_pid))
     finally:
         if run_dir is not None:
             shutil.rmtree(run_dir)

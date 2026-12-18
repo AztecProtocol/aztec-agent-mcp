@@ -25,7 +25,7 @@ from aztec_agent_mcp.config import Config
 from aztec_agent_mcp.keys import issue
 from aztec_agent_mcp.slack import ICON_MAP, Slack, SlackError, identify
 from aztec_agent_mcp.tickets import Ticket
-from aztec_agent_mcp.wake import WAKE, Hub, Wait
+from aztec_agent_mcp.wake import WAKE, Hub, Wait, whole
 from dev.fake_slack import FakeSlack
 from tests.conftest import CHANNEL, ORIGIN, TOKEN, Server, serving
 from tests.support import HOSTILE, NOT_ONE_LINE, OWNERS, head, ours, update, work, write_owners
@@ -741,10 +741,14 @@ async def test_a_poller_that_died_is_started_again(woken: Server, fake: FakeSlac
     assert [(await held).json() for held in (first, second)] == [{"news": [mine], "gone": []}] * 2
 
 
+def test_retry_after_is_whole_seconds_rounded_up_and_never_negative() -> None:
+    assert [whole(seconds) for seconds in (-1.5, 0, 0.2, 5, 59.5)] == ["0", "0", "1", "5", "60"]
+
+
 async def test_stalled_bodies_take_their_own_pool_and_end_when_the_hub_closes(woken: Server) -> None:
     hub = hub_of(woken)
     stalled = [Exchange(b'{"tick', stall=True) for _ in range(int(WAKE["body_readers"]))]
-    hub._n = {**hub._n, "body_seconds": 60}
+    hub._n = {**hub._n, "body_seconds": 59.5}  # its Retry-After is whole seconds, rounded up
     tasks = [asyncio.ensure_future(hub.serve(scope(content_length="40"), each.receive, each.send)) for each in stalled]
     await until(lambda: hub._readers == WAKE["body_readers"])
     one_more = Exchange(b"{}")
@@ -788,7 +792,7 @@ async def test_a_stop_answers_open_waits_at_once_and_lets_mcp_calls_finish(
         slack = Slack(TOKEN, CHANNEL, upstream, named=identity.named, icons=config.owners_dir / ICON_MAP)
         hub = Hub(config, identity, slack)
         app = create_app(config, identity, slack, hub=hub)
-        server = Uvicorn(uvicorn.Config(app, log_level="warning"), hub)
+        server = Uvicorn(uvicorn.Config(app, log_level="warning"), hub, slack)
         running = asyncio.ensure_future(server.serve(sockets=[sock]))
         transport = httpx.AsyncHTTPTransport(uds=str(short_dir / "mcp.sock"))
         headers = {"Authorization": f"Bearer {key}", "Accept": "application/json, text/event-stream"}
