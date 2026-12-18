@@ -15,7 +15,9 @@ Exit codes:
   1  error: bad arguments, tickets, lock directory or log, or an answer it will not trust
   2  every card is gone
   3  another waiter of this session already watches every card
-  4  refused: a ticket the server no longer takes, or wake turned off; after a random wait of up to 10 minutes
+  4  refused: a ticket the server no longer takes, or wake turned off; after a random wait of up to 10 minutes, or
+     of up to 3 minutes for a 403 after the server had answered this waiter, as a restart's new ticket key gives: after
+     a restart a session that was being answered arms again within about three minutes, and others within ten
   5  outage: no answer for 10 minutes
   6  renew: the earliest ticket expires within 1 to 11 minutes
 With --codex-thread (the session's own Codex thread id) it lets go of its cards and runs `codex queue` before 0, 4, 5
@@ -54,6 +56,9 @@ ANSWER_MAX_BYTES = 4096
 REQUEST_SECONDS = 35.0
 REQUEST_GAP_SECONDS = 1.0
 REFUSED_SPREAD_SECONDS = 600.0
+# A 403 after a 200 is most likely a restart. Its re-mints come at sessions x history pages over this spread, beside the
+# server's own 12 history reads a minute, against Slack's budget of about 50 a minute.
+RESTART_SPREAD_SECONDS = 180.0
 RENEW_MARGIN_SECONDS = 60.0
 RENEW_SPREAD_SECONDS = 600.0
 # The server's ticket lifetime: renewal comes no later than this after start, whatever expiry a ticket claims.
@@ -239,8 +244,8 @@ def read_answer(response: http.client.HTTPResponse) -> bytes:
     return data
 
 
-def seconds(value: str | None, ceiling: float) -> float:
-    return min(float(value), ceiling) if value is not None and value.isascii() and value.isdigit() else ceiling
+def seconds(value: str | None, ceiling: float, missing: float) -> float:
+    return min(float(value), ceiling) if value is not None and value.isascii() and value.isdigit() else missing
 
 
 class Log:
@@ -388,6 +393,7 @@ class Waiter:
         self.answered = time.monotonic()
         started = float("-inf")
         failures = 0
+        served = False
         while True:
             if self.end <= time.time():
                 return 6
@@ -407,7 +413,7 @@ class Waiter:
             self.log("status", status if status in STATUSES else f"{status // 100}xx")
             if status == 200:
                 news, gone = answer(data, {card.head for card in self.cards})
-                self.answered, failures = time.monotonic(), 0
+                self.answered, failures, served = time.monotonic(), 0, True
                 self.log("answer", len(news), len(gone))
                 for card in self.cards:
                     if card.head in news:
@@ -421,14 +427,16 @@ class Waiter:
                 if not self.cards:
                     return 2
             elif status in (401, 403):
-                return self.refused()
+                return self.refused(RESTART_SPREAD_SECONDS if status == 403 and served else REFUSED_SPREAD_SECONDS)
             elif status == 429:
                 # A server holding its caps is up: this counts as an answer, so the waiter retries until renewal.
                 self.answered, failures = time.monotonic(), 0
-                self.pause(seconds(retry_after, RETRY_AFTER_MAX_SECONDS) + uniform(0, JITTER_SECONDS))
+                self.pause(
+                    seconds(retry_after, RETRY_AFTER_MAX_SECONDS, RETRY_AFTER_MAX_SECONDS) + uniform(0, JITTER_SECONDS)
+                )
             elif status == 503:
                 # Stopping, or unable to check a ticket now: nothing but 503s for the outage limit is an outage.
-                self.pause(STOPPING_SECONDS + uniform(0, JITTER_SECONDS))
+                self.pause(seconds(retry_after, RETRY_AFTER_MAX_SECONDS, STOPPING_SECONDS) + uniform(0, JITTER_SECONDS))
             elif status == 408 or 500 <= status < 600:
                 self.pause(uniform(BACKOFF_MIN_SECONDS, self.backoff(failures)))
                 failures += 1
@@ -478,11 +486,11 @@ class Waiter:
             if connection is not None:
                 connection.close()
 
-    def refused(self) -> int:
+    def refused(self, spread: float) -> int:
         """Let go, wait out a random spread, then exit 3 if a waiter of this session took every card meanwhile."""
         held = list(self.cards)
         self.release(held)
-        time.sleep(uniform(0, REFUSED_SPREAD_SECONDS))
+        time.sleep(uniform(0, spread))
         for card in held:
             fd = lock(self.directory, self.name(card))
             if fd is not None:
