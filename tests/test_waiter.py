@@ -297,7 +297,7 @@ async def live(
         with listener.dup() if listener is not None else socket.create_server(("127.0.0.1", 0)) as sock:
             port = sock.getsockname()[1]
             shimmed = serve.loopback_host_shim(app, port)
-            server = Uvicorn(uvicorn.Config(shimmed, log_level="warning", timeout_graceful_shutdown=1), hub)
+            server = Uvicorn(uvicorn.Config(shimmed, log_level="warning", timeout_graceful_shutdown=1), hub, slack)
             serving = asyncio.ensure_future(server.serve(sockets=[sock]))
             try:
                 await until(lambda: server.started)

@@ -178,7 +178,8 @@ async def identify(token: str, client: httpx.AsyncClient) -> Identity:
 class Tally:
     """Slack calls, counted as they start, and rate-limit answers, as they arrive, by method. Once a minute in which
     either happened, one line to stderr: per method that minute's calls, its rate-limit answers and the most calls any
-    60 s ending in it started. Counts only."""
+    60 s ending in it started. Counts only. A restart's minute gets a line from each process, and the new process's
+    rolling peak starts empty."""
 
     def __init__(self, monotonic: Callable[[], float], wall: Callable[[], float]) -> None:
         self._monotonic = monotonic
@@ -205,7 +206,7 @@ class Tally:
         """The current minute's counts for `method`, writing the last minute's line first when it has ended."""
         minute = int(self._wall() // 60)
         if minute != self._minute:
-            self._flush()
+            self.flush()
             self._minute = minute
             self._arm(minute)
         return self._counts.setdefault(method, [0, 0, 0])
@@ -219,9 +220,10 @@ class Tally:
         if self._minute is not None and int(self._wall() // 60) <= self._minute:
             self._arm(self._minute)
         else:
-            self._flush()
+            self.flush()
 
-    def _flush(self) -> None:
+    def flush(self) -> None:
+        """Writes the minute in progress now: its timer dies with the process, so a stop must ask."""
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
@@ -276,6 +278,10 @@ class Slack:
         if method in WRITES and any("metadata" in warning for warning in warnings):
             raise SlackError(f"Slack saved the post without its metadata ({', '.join(filter(None, warnings))}).")
         return data
+
+    def write_counts(self) -> None:
+        """The count line of the minute in progress, written at a stop once no call can start."""
+        self._tally.flush()
 
     async def history(self, **params: Any) -> dict[str, Any]:
         return await self._call("conversations.history", params)

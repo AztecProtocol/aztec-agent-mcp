@@ -302,7 +302,7 @@ async def test_an_answer_before_the_body_ends_the_connection_the_client_still_se
     async with httpx.AsyncClient(transport=fake.transport) as upstream:
         identity = await identify(TOKEN, upstream)
         slack = Slack(TOKEN, CHANNEL, upstream, named=identity.named, icons=config.owners_dir / ICON_MAP)
-        server = service(create_app(config, identity, slack), None)
+        server = service(create_app(config, identity, slack), None, slack)
         running = asyncio.ensure_future(server.serve(sockets=[unix_listener(short_dir / "mcp.sock")]))
         writer: asyncio.StreamWriter | None = None
         try:
@@ -343,7 +343,7 @@ async def test_a_stop_ends_in_its_bound_while_a_call_still_waits_on_slack(
     async with httpx.AsyncClient(transport=httpx.MockTransport(gated)) as upstream:
         identity = await identify(TOKEN, upstream)
         slack = Slack(TOKEN, CHANNEL, upstream, named=identity.named, icons=config.owners_dir / ICON_MAP)
-        server = service(create_app(config, identity, slack), None)
+        server = service(create_app(config, identity, slack), None, slack)
         running = asyncio.ensure_future(server.serve(sockets=[unix_listener(short_dir / "mcp.sock")]))
         transport = httpx.AsyncHTTPTransport(uds=str(short_dir / "mcp.sock"))
         async with httpx.AsyncClient(transport=transport, base_url=ORIGIN.replace("https://", "http://")) as http:
@@ -362,6 +362,31 @@ async def test_a_stop_ends_in_its_bound_while_a_call_still_waits_on_slack(
                 server.should_exit = True
                 await running
                 await asyncio.gather(reading, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_a_stop_writes_the_count_line_of_the_minute_it_cuts_short(
+    anyio_backend: str, fake: FakeSlack, config: Config, short_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    minute = 29_945_766  # 2026-12-08T16:06Z; the clock stays mid-minute, so only the stop can end it
+    key = issue(config.keys_dir, "alice")
+    write_owners(config.owners_dir, OWNERS)
+    async with httpx.AsyncClient(transport=fake.transport) as upstream:
+        identity = await identify(TOKEN, upstream)
+        icons = config.owners_dir / ICON_MAP
+        slack = Slack(TOKEN, CHANNEL, upstream, named=identity.named, icons=icons, wall=lambda: minute * 60 + 30.0)
+        server = service(create_app(config, identity, slack), None, slack)
+        running = asyncio.ensure_future(server.serve(sockets=[unix_listener(short_dir / "mcp.sock")]))
+        transport = httpx.AsyncHTTPTransport(uds=str(short_dir / "mcp.sock"))
+        async with httpx.AsyncClient(transport=transport, base_url=ORIGIN.replace("https://", "http://")) as http:
+            call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+            call["params"] = {"name": "read_messages", "arguments": {}}
+            headers = {"Authorization": f"Bearer {key}", "Accept": "application/json, text/event-stream"}
+            assert (await http.post("/mcp", json=call, headers=headers)).status_code == 200
+        server.should_exit = True
+        await running
+    lines = [line for line in capsys.readouterr().err.splitlines() if line.startswith("slack-calls ")]
+    assert lines == ["slack-calls 2026-12-08T16:06Z conversations.history=1/0/1"]
 
 
 WORKSPACE_URL = "https://example.slack.com/"

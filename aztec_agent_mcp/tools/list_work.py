@@ -47,7 +47,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         if ctx.minter is None:
             return {"heads": items, "truncated": not complete}
         newest = ctx.clock() - WAKE["head_days"] * DAY
-        # Only heads within the hub's sweep.
+        # Only heads the hub reads: no older than WAKE["head_days"], on its first WAKE["history_pages"] pages.
         cursors = {
             head.ts: str(head.message.get("latest_reply") or head.ts)
             for head in heads
