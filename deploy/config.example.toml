@@ -5,3 +5,4 @@ public_origin = "https://mcp.example.org"
 keys_dir = "/etc/aztec-agent-mcp/keys"
 owners_dir = "/etc/aztec-agent-mcp/owners"
 send_message = false
+# wake = true                    # serves the wait, POST /mcp?wake, as both deployed environments do

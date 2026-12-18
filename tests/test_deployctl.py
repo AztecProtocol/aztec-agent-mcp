@@ -592,9 +592,6 @@ def test_deploy_and_teardown_carry_the_recorded_host_state(
     ]
     status, _, _ = dry_run(capsys, "status", "--env", "production")
     probe, _, _ = dry_run(capsys, "size-probe", "--env", "staging", "--commit", host.commit)
-    record_state(host, {"kit": None, "kit_commit": None, "commit": None})
-    setup, _, _ = dry_run(capsys, "setup", "--env", "staging", "--commit", host.commit)
-    assert len(probe) > max(len(setup), len(deployed))
     assert status.splitlines()[3:] == [
         "id caddy || true; ss -Hltn | head -n 32; sha256sum /etc/caddy/Caddyfile || true",
         """awk '$1=="nameserver"{print "nameserver",$2}' /etc/resolv.conf || echo 'resolver: unavailable'""",
@@ -646,17 +643,50 @@ def test_stop_runs_the_recorded_kit_bound_to_kit_and_current_and_never_on_produc
     assert len(host.ssm.sent) == 1
 
 
-def test_size_probe_without_bytes_sends_filler_as_long_as_the_larger_real_script(
-    host: SimpleNamespace, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("env", "flags", "small_release"),
+    [("staging", ["--keep-caddy"], False), ("staging", ["--keep-caddy"], True), ("production", [], True)],
+)
+def test_size_probe_without_bytes_is_as_long_as_the_longest_script_any_host_state_gives(
+    host: SimpleNamespace,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    env: str,
+    flags: list[str],
+    small_release: bool,
 ) -> None:
-    record_state(host, {"kit": deployctl.build(host.commit)[2], "kit_commit": host.commit, "commit": None})
-    frames = [dry_run(capsys, action, "--env", "staging", "--commit", host.commit)[0] for action in ("setup", "deploy")]
-    probe, notes, _ = dry_run(capsys, "size-probe", "--env", "staging", "--commit", host.commit)
-    filler = "A" * max(len(frame.encode()) for frame in frames)
-    ending = [": <<'PAYLOAD'", filler, "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""]
-    assert (probe, notes) == ("\n".join([*frames[0].splitlines()[:3], *ending]) + "\n", "")
-    monkeypatch.setattr(deployctl, "MAX_SCRIPT", len(probe.encode()) - 1)  # only --bytes goes past the cap
-    assert deployctl.main(["size-probe", "--env", "staging", "--commit", host.commit]) == 2
+    write_local(deployctl.ROOT, production=REPO)
+    real = deployctl.build
+
+    def build(commit: str) -> tuple[str, dict[str, dict[str, bytes]], str]:
+        rev, parts, kit = real(commit)
+        return rev, {**parts, "deploy": {"x": b""}}, kit  # a release so small that setup is the longer script
+
+    if small_release:
+        monkeypatch.setattr(deployctl, "build", build)
+    kit, at = deployctl.build(host.commit)[2], ["--env", env, "--commit", host.commit]
+    record_state(host, {"kit": kit, "kit_commit": host.commit, "commit": host.commit}, env)
+    real_scripts = [
+        dry_run(capsys, "setup", *at, *flags)[0],
+        dry_run(capsys, "deploy", *at, "--restart")[0],
+    ]
+    size = max(len(script.encode()) for script in real_scripts)
+    assert size == len(real_scripts[not small_release].encode())
+    # A fresh environment records no kit or commit; the probe still measures them at their full length.
+    record_state(host, {"kit": None, "kit_commit": None, "commit": None}, env)
+    probe, notes, _ = dry_run(capsys, "size-probe", *at)
+    lines = probe.splitlines()
+    assert (len(probe.encode()), notes, lines[:3], lines[5:]) == (
+        size,
+        "",
+        real_scripts[0].splitlines()[:3],
+        ["FILLER-END", """echo 'RESULT {"result":"ok"}'"""],
+    )
+    # Over the cap it is refused as any script is, never with --bytes' range, even past PROBE_MAX.
+    monkeypatch.setattr(deployctl, "MAX_SCRIPT", size - 1)
+    monkeypatch.setattr(deployctl, "PROBE_MAX", size - 1)
+    assert deployctl.main(["size-probe", *at]) == 2
+    assert capsys.readouterr().err == f"deployctl: the script is {size} bytes, over the {size - 1}-byte cap\n"
 
 
 def test_size_probe_bytes_sends_exactly_that_many_bytes_which_the_host_checks_arrived_whole(

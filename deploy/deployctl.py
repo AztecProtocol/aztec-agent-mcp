@@ -45,10 +45,7 @@ KIT = ("kit_extract.py", "relctl.py", "sync_keys.py", "verify.py")
 # changing its member makes the mirror withhold this label's key and delete its digest, and commissioning stops.
 COMMISSION = "commission"
 OPT, PROBE_MAX = "/opt/aztec-agent-mcp-host", 128 * 1024
-# The most UTF-8 bytes one script may have as send() passes it: Run Command limits the script, not the payload in it.
-# On staging on 16 December 2026, Run Command accepted size-probe --bytes scripts of 38,400, 53,248, 61,440 and 65,536
-# bytes, each answering ok, and nothing larger was tried, so the cap keeps 4 KiB under 65,536, the largest pass and the
-# 64 KB AWS documents for a document, and no script rests on where the actual limit lies.
+# Run Command limits a script's UTF-8 bytes, not its payload's: 4 KiB under the largest measured to pass (README).
 MAX_SCRIPT = 60 * 1024
 LONGEST_REPO = f"{'a' * 39}/{'a' * 100}"  # the longest owner/name REPO matches
 # The fetched main itself: a local branch or a fetched tag named origin/main would take precedence over it.
@@ -284,6 +281,13 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
         return [*top, *(line.replace("UNITS", units).replace("STEM", u) for line in STATUS), *ask], ""
     if args.bytes is not None:
         return probe(top, args.bytes), ""
+    if args.action == "size-probe":  # no host state: C's own kit and commit are as long as any it records
+        commit, _, kit = built = build(args.commit)
+        full, repo = ["--lock-fd", "9", "--expect-kit", kit], cfg["repo"].get(env, LONGEST_REPO)
+        flagged = [setup_lines(top, env, built, full, repo, env == "staging")]  # the flags only add bytes
+        flagged += [deploy_lines(top, env, built, [*full, "--expect-current", commit], True)]
+        longest = max(("\n".join(lines) + "\n" for lines in flagged), key=lambda script: len(script.encode()))
+        return probe(top, len(capped(longest, False).encode())), ""
     state = host_state(cfg, env)
     expect = ["--lock-fd", "9", "--expect-kit", state["kit"] or "none"]
     bound = [*expect, "--expect-current", state["commit"] or "none"]
@@ -297,31 +301,27 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
             return plain, ""
         return plain, facts + flip(kit_module(installed(state)), env, release=False)
     commit, parts, kit = built = build(args.commit)
-    if args.action != "setup":
-        deploy = deploy_lines(top, env, built, bound, args.restart)
     if args.action == "deploy":
         if kit != state["kit"]:
             raise Refused(f"{env} runs kit {state['kit']}, {commit[:12]} carries kit {kit}: run setup first")
         since = [f"{state['commit']}..{commit}"] if state["commit"] else ["-1", commit]
         notes = facts + "commits since the running one:\n" + run("git", "log", "--oneline", *since).decode()
         adopts = env == "production" and state["fragment"] != "unix" and not args.apply  # or resumes a half-done one
+        deploy = deploy_lines(top, env, built, bound, args.restart)
         return deploy, notes + (flip(kit_module(parts), env, release=True) if adopts else "")
-    if (repo := cfg["repo"].get(env, LONGEST_REPO if args.action == "size-probe" else None)) is None:
+    if (repo := cfg["repo"].get(env)) is None:
         raise Refused(f"local.toml has no [repo] {env}")
     setup = setup_lines(top, env, built, expect, repo, args.keep_caddy)
-    if args.action == "setup":
-        if args.apply:
-            return setup, ""
-        if args.reviewed_kit not in (None, kit):
-            raise Refused(f"--reviewed-kit names another kit than {kit}, which {commit[:12]} carries")
-        diff = kit_diff(installed(state)["setup"] if state["kit_commit"] else {}, parts["setup"])
-        notes = f"kit {kit}; root code changed since the installed kit:\n{diff}files setup installs:\n"
-        notes += "--keep-caddy: writes none of Caddy's files below; refuses if the host's differ\n" * args.keep_caddy
-        if kit not in (state["kit"], args.reviewed_kit):  # its own relctl.py renders the list: run once it is read
-            return setup, f"{notes}not listed until --reviewed-kit {kit}, since that runs its relctl.py here\n"
-        return setup, notes + installs(kit_module(parts), env, repo, kit, state["caddyfile"])
-    largest = max(len("\n".join(frame).encode()) for frame in (setup, deploy)) + 1
-    return [*top, ": <<'PAYLOAD'", "A" * largest, "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""], ""
+    if args.apply:
+        return setup, ""
+    if args.reviewed_kit not in (None, kit):
+        raise Refused(f"--reviewed-kit names another kit than {kit}, which {commit[:12]} carries")
+    diff = kit_diff(installed(state)["setup"] if state["kit_commit"] else {}, parts["setup"])
+    notes = f"kit {kit}; root code changed since the installed kit:\n{diff}files setup installs:\n"
+    notes += "--keep-caddy: writes none of Caddy's files below; refuses if the host's differ\n" * args.keep_caddy
+    if kit not in (state["kit"], args.reviewed_kit):  # its own relctl.py renders the list: run once it is read
+        return setup, f"{notes}not listed until --reviewed-kit {kit}, since that runs its relctl.py here\n"
+    return setup, notes + installs(kit_module(parts), env, repo, kit, state["caddyfile"])
 
 
 def installed(state: dict[str, Any]) -> dict[str, dict[str, bytes]]:
