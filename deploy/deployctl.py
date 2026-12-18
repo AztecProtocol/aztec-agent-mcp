@@ -45,10 +45,8 @@ KIT = ("kit_extract.py", "relctl.py", "sync_keys.py", "verify.py")
 # changing its member makes the mirror withhold this label's key and delete its digest, and commissioning stops.
 COMMISSION = "commission"
 OPT, PROBE_MAX = "/opt/aztec-agent-mcp-host", 128 * 1024
-# The most UTF-8 bytes one script may have as send() passes it: Run Command limits the script, not the payload in it.
-# On staging on 16 December 2026, Run Command accepted size-probe --bytes scripts of 38,400, 53,248, 61,440 and 65,536
-# bytes, each answering ok, and nothing larger was tried, so the cap keeps 4 KiB under 65,536, the largest pass and the
-# 64 KB AWS documents for a document, and no script rests on where the actual limit lies.
+# The most UTF-8 bytes one script may have as send() passes it: Run Command limits the script, not its payload, and the
+# cap keeps 4 KiB under the largest size measured to pass (deploy/README.md gives the measurements).
 MAX_SCRIPT = 60 * 1024
 LONGEST_REPO = f"{'a' * 39}/{'a' * 100}"  # the longest owner/name REPO matches
 # The fetched main itself: a local branch or a fetched tag named origin/main would take precedence over it.
@@ -320,8 +318,7 @@ def render(cfg: dict[str, Any], args: argparse.Namespace) -> tuple[list[str], st
         if kit not in (state["kit"], args.reviewed_kit):  # its own relctl.py renders the list: run once it is read
             return setup, f"{notes}not listed until --reviewed-kit {kit}, since that runs its relctl.py here\n"
         return setup, notes + installs(kit_module(parts), env, repo, kit, state["caddyfile"])
-    largest = max(len("\n".join(frame).encode()) for frame in (setup, deploy)) + 1
-    return [*top, ": <<'PAYLOAD'", "A" * largest, "PAYLOAD", """echo 'RESULT {"result":"ok"}'"""], ""
+    return probe(top, max(len("\n".join(script).encode()) + 1 for script in (setup, deploy))), ""
 
 
 def installed(state: dict[str, Any]) -> dict[str, dict[str, bytes]]:
