@@ -430,7 +430,7 @@ def send(cfg: dict[str, Any], env: str, action: str, script: str, probing: bool)
         if answers:
             print(f"POST {URLS[env]} answered {answers[-1]}, attempt {len(answers)} of 3", file=sys.stderr)
             time.sleep(2)
-        try:  # bodyless: Caddy sends it upstream in one write, which the app's 401 before any body cannot cut short
+        try:  # bodyless: Caddy then has no body to write after the headers, the write the app's early 401 can break
             answers.append(str(httpx.post(URLS[env], timeout=15).status_code))
         except httpx.HTTPError as error:
             answers.append(f"no answer ({code(error)})")
