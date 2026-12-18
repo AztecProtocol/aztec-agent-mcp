@@ -920,3 +920,36 @@ async def test_its_numbers_and_a_cohorts_renewals_between_660_and_60_s_before_th
     waiter = "w.Waiter(['--url', 'https://mcp.invalid/mcp?wake', '--session', 's'])"
     code = f"print(json.dumps({waiter}.context.keylog_filename))"
     assert await snippet(code, isolated=False, env=env) is None
+
+
+# The retry delays as the waiter computes them, exactly, on its interpreter: the timed runs above see them only within
+# their windows, with every draw at its maximum.
+
+
+async def test_a_retry_after_counts_as_sent_up_to_its_cap_and_anything_but_ascii_digits_as_missing() -> None:
+    # Rules out the cap for every positive value, and a digit that is not ASCII reaching float().
+    values = [None, "1", "60", "99999", "0.1", "\u00b2"]
+    code = f"print(json.dumps([w.seconds(value, 60.0, 5.0) for value in {values!a}]))"
+    assert await snippet(code) == [5.0, 1.0, 60.0, 60.0, 5.0, 5.0]
+
+
+async def test_the_backoff_doubles_from_its_floor_until_its_cap() -> None:
+    # Rules out a backoff that does not grow, whatever constant it stays at.
+    code = "print(json.dumps([w.Waiter.backoff(failures) for failures in range(7)]))"
+    assert await snippet(code) == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0]
+
+
+async def test_a_rate_limit_or_a_stop_waits_its_retry_after_plus_a_drawn_jitter() -> None:
+    # Every draw lands a quarter into its range, which rules out a jitter always at its maximum, or twice the draw.
+    code = (
+        "w.REQUEST_GAP_SECONDS = 0\n"
+        "w.uniform = lambda low, high: low + (high - low) * 0.25\n"
+        "waiter = w.Waiter(['--url', 'https://mcp.invalid/mcp?wake', '--session', 's'])\n"
+        "waiter.end, replies, pauses = float('inf'), iter([(429, '1', b''), (503, '2', b'')]), []\n"
+        "waiter.post, waiter.pause = lambda budget: next(replies), pauses.append\n"
+        "try:\n"
+        "    waiter.wait()\n"
+        "except StopIteration:\n"
+        "    print(json.dumps(pauses))\n"
+    )
+    assert await snippet(code) == [1 + 1.25, 2 + 1.25]
