@@ -3,9 +3,11 @@
 import asyncio
 import contextlib
 import dataclasses
+import io
 import json
 import os
 import socket
+import sys
 import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -25,6 +27,7 @@ from aztec_agent_mcp.fields import Branch, Number, Title
 from aztec_agent_mcp.keys import authenticated_label, digest, issue
 from aztec_agent_mcp.owners import owner
 from aztec_agent_mcp.slack import ICON_MAP, ICONS, Slack, assigned_icons, icon, identify
+from aztec_agent_mcp.wake import Hub
 from dev.fake_slack import FakeSlack, guard_sockets
 from tests.conftest import CHANNEL, ORIGIN, TOKEN
 from tests.support import NOT_ONE_LINE, OWNERS, REACH, write_owners
@@ -378,15 +381,49 @@ async def test_a_stop_writes_the_count_line_of_the_minute_it_cuts_short(
         server = service(create_app(config, identity, slack), None, slack)
         running = asyncio.ensure_future(server.serve(sockets=[unix_listener(short_dir / "mcp.sock")]))
         transport = httpx.AsyncHTTPTransport(uds=str(short_dir / "mcp.sock"))
-        async with httpx.AsyncClient(transport=transport, base_url=ORIGIN.replace("https://", "http://")) as http:
-            call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
-            call["params"] = {"name": "read_messages", "arguments": {}}
-            headers = {"Authorization": f"Bearer {key}", "Accept": "application/json, text/event-stream"}
-            assert (await http.post("/mcp", json=call, headers=headers)).status_code == 200
-        server.should_exit = True
-        await running
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url=ORIGIN.replace("https://", "http://")) as http:
+                call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+                call["params"] = {"name": "read_messages", "arguments": {}}
+                headers = {"Authorization": f"Bearer {key}", "Accept": "application/json, text/event-stream"}
+                assert (await http.post("/mcp", json=call, headers=headers)).status_code == 200
+        finally:
+            server.should_exit = True
+            await running
     lines = [line for line in capsys.readouterr().err.splitlines() if line.startswith("slack-calls ")]
     assert lines == ["slack-calls 2026-12-08T16:06Z conversations.history=1/0/1"]
+
+
+@pytest.mark.anyio
+async def test_a_stop_that_fails_still_writes_the_count_line_and_keeps_its_own_error(
+    anyio_backend: str,
+    fake: FakeSlack,
+    config: Config,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    woken = dataclasses.replace(config, wake=True)
+    async with httpx.AsyncClient(transport=fake.transport) as upstream:
+        identity = await identify(TOKEN, upstream)
+        icons = config.owners_dir / ICON_MAP
+        slack = Slack(TOKEN, CHANNEL, upstream, named=identity.named, icons=icons, wall=lambda: 29_945_766 * 60 + 30.0)
+        hub = Hub(woken, identity, slack)
+        server = service(create_app(woken, identity, slack, hub=hub), hub, slack)
+
+        async def failing() -> None:
+            raise RuntimeError("the hub did not close")
+
+        monkeypatch.setattr(hub, "close", failing)
+        await slack.history(limit=1)
+        with pytest.raises(RuntimeError, match="the hub did not close"):
+            await server.shutdown()
+        assert capsys.readouterr().err == "slack-calls 2026-12-08T16:06Z conversations.history=1/0/1\n"
+        # When the line cannot be written either, the stop's own error is still the one raised.
+        await slack.history(limit=1)
+        monkeypatch.setattr(sys, "stderr", closed := io.StringIO())
+        closed.close()
+        with pytest.raises(RuntimeError, match="the hub did not close"):
+            await server.shutdown()
 
 
 WORKSPACE_URL = "https://example.slack.com/"

@@ -308,8 +308,8 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def whole(seconds: float) -> str:
-    """A `Retry-After` value: whole seconds, rounded up, since the waiter reads digits only."""
-    return str(math.ceil(seconds))
+    """A `Retry-After` value: whole seconds, rounded up and never negative, since the waiter reads digits only."""
+    return str(max(0, math.ceil(seconds)))
 
 
 def respond(status: int, content: Mapping[str, Any], **headers: str) -> JSONResponse:

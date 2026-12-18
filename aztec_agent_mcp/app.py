@@ -2,6 +2,7 @@
 on, `POST /mcp?wake`, open only to watch tickets that `list_work` minted."""
 
 import asyncio
+import contextlib
 import socket
 import time
 from collections import Counter
@@ -193,7 +194,11 @@ class Server(uvicorn.Server):
         self._slack = slack
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
-        if self._hub is not None:
-            await self._hub.close()
-        await super().shutdown(sockets)
-        self._slack.write_counts()
+        try:
+            if self._hub is not None:
+                await self._hub.close()
+            await super().shutdown(sockets)
+        finally:
+            # A closed stderr raises ValueError, a broken one OSError: neither may replace the stop's own error.
+            with contextlib.suppress(OSError, ValueError):
+                self._slack.write_counts()
