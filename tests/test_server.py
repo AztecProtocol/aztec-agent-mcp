@@ -326,7 +326,9 @@ async def test_invalid_arguments_never_reach_slack(
 
 
 @pytest.mark.parametrize(
-    "cursor", ["not-a-cursor", *(base64.b64encode(f"offset:{n}".encode()).decode() for n in ("²", "9" * 5000))]
+    "cursor",
+    # Sixteen digits, but not ASCII ones; then too many.
+    ["not-a-cursor", *(base64.b64encode(f"next_ts:{n}".encode()).decode() for n in ("\u0663" * 16, "9" * 5000))],
 )
 async def test_an_unreadable_cursor_is_slacks_invalid_cursor(server: Server, cursor: str) -> None:
     assert await server.error("alice", "read_messages", cursor=cursor) == "Slack rejected the request (invalid_cursor)."

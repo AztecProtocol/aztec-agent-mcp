@@ -928,13 +928,13 @@ class FakeSlack:
             rows = [m for m in rows if _ts(m) > oldest]
         rows = sorted(rows, key=_ts, reverse=not forward)
         if cursor := params.get("cursor"):
-            try:
-                prefix, _, digits = base64.b64decode(cursor, validate=True).decode().partition(":")
-                if prefix != "next_ts" or not (digits.isascii() and digits.isdigit()):
-                    raise ValueError(cursor)
+            try:  # a ts in microseconds: ten digits of seconds, six of fraction
+                named = re.fullmatch(r"next_ts:([0-9]{16})", base64.b64decode(cursor, validate=True).decode())
             except ValueError:
-                raise _Rejected("invalid_cursor") from None
-            start = decimal.Decimal(digits).scaleb(-6)
+                named = None
+            if named is None:
+                raise _Rejected("invalid_cursor")
+            start = decimal.Decimal(named[1]).scaleb(-6)
             rows = [m for m in rows if (_ts(m) >= start if forward else _ts(m) <= start)]
         limit = int(params.get("limit", default_limit))
         page, rest = rows[:limit], rows[limit:]
