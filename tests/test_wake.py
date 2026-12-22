@@ -272,12 +272,30 @@ async def test_sweeps_rotate_back_to_a_head_on_page_three_and_restart_at_page_on
         await hub.cycle()
         assert answer(later) is None
     pages = virtual.params("conversations.history")
-    assert [("cursor" in page, page["oldest"]) for page in pages] == [
-        (False, str(Decimal(deep) - 1)),
-        (True, str(Decimal(deep) - 1)),
-        (True, str(Decimal(deep) - 1)),
-        (False, str(Decimal(deep) - 1)),
-    ]
+    assert ["cursor" in page for page in pages] == [False, True, True, False]
+    assert all("oldest" not in page for page in pages)
+
+
+@pytest.mark.parametrize(("posts", "reached"), [(200, True), (400, True), (650, False)])
+async def test_an_old_card_watched_too_never_makes_a_new_one_gone(
+    fake: FakeSlack, config: Config, posts: int, reached: bool
+) -> None:
+    old, bobs = head(fake, "alice"), head(fake, "bob")
+    chatter(fake, posts)
+    new = head(fake, "alice")
+    async with polling(fake, config) as (hub, _):
+        both = hub.admit((ticket(fake, old), ticket(fake, new)))
+        others = hub.admit((ticket(fake, bobs, "bob"),))
+        alone = hub.admit((ticket(fake, new),))
+        await cycles(hub, 3)
+        assert answer(alone) is None
+        assert (answer(both), answer(others)) == ((None, None) if reached else (([], [old]), ([], [bobs])))
+        person(fake, new)
+        person(fake, bobs, "UALICE1")
+        await cycles(hub, 3)
+        assert answer(alone) == ([new], [])
+        if reached:
+            assert (answer(both), answer(others)) == (([new], []), ([bobs], []))
 
 
 async def test_a_head_not_yet_reached_is_not_gone_and_one_pushed_past_page_three_is(
@@ -291,6 +309,9 @@ async def test_a_head_not_yet_reached_is_not_gone_and_one_pushed_past_page_three
         assert answer(wait) is None
         chatter(fake, 200)
         await hub.cycle()
+        # A cursor holds its place, so this sweep still finds the head; the next one starts 200 posts further up.
+        assert answer(wait) is None and hub.board.entries[deep].seen
+        await cycles(hub, 3)
         assert answer(wait) == ([], [deep])
 
 
@@ -311,24 +332,29 @@ async def test_a_failed_page_resolves_nothing_and_restarts_the_sweep(fake: FakeS
     assert ["cursor" in page for page in virtual.params("conversations.history")] == [False, True, False, True, False]
 
 
-async def test_a_head_a_deletion_shifts_between_pages_is_left_unresolved(fake: FakeSlack, config: Config) -> None:
-    older = head(fake, "alice")
+@pytest.mark.parametrize("empty", [False, True])
+async def test_a_head_missing_between_two_pages_is_left_unresolved(
+    fake: FakeSlack, config: Config, monkeypatch: pytest.MonkeyPatch, empty: bool
+) -> None:
     chatter(fake, 10)
-    shifted = head(fake, "alice")
+    missing = head(fake, "alice")
     chatter(fake, 200)
+    history = fake._handlers["conversations.history"]
+
+    def lagging(params: dict[str, Any]) -> dict[str, Any]:
+        data = history(params)
+        if "cursor" in params:  # page 2, which the head starts, comes without it, or with nothing at all
+            data["messages"] = [] if empty else [m for m in data["messages"] if m["ts"] != missing]
+        return data
+
     async with polling(fake, config) as (hub, _):
-        alone = hub.admit((ticket(fake, shifted),))
-        await hub.cycle()
-        delete(fake, next(ts for ts, m in reversed(fake.messages.items()) if m["text"] == "chatter 199"))
-        await hub.cycle()
-        assert answer(alone) is None and hub.board.sweep is None
-        both = hub.admit((ticket(fake, older), ticket(fake, shifted, cursor=shifted)))
-        await hub.cycle()
-        delete(fake, next(ts for ts, m in reversed(fake.messages.items()) if m["text"] == "chatter 198"))
-        await hub.cycle()
-        assert answer(alone) is None and answer(both) is None
-        await hub.cycle()
-        assert hub.board.entries[shifted].seen and answer(alone) is None
+        wait = hub.admit((ticket(fake, missing),))
+        monkeypatch.setitem(fake._handlers, "conversations.history", lagging)
+        await cycles(hub, 2)
+        assert answer(wait) is None and hub.board.sweep is None and not hub.board.entries[missing].seen
+        monkeypatch.setitem(fake._handlers, "conversations.history", history)
+        await cycles(hub, 2)
+        assert answer(wait) is None and hub.board.entries[missing].seen
 
 
 async def test_a_head_older_than_a_sweep_it_joined_late_is_not_judged_by_it(fake: FakeSlack, config: Config) -> None:
@@ -943,11 +969,7 @@ async def test_a_sweep_ends_once_no_head_it_was_for_is_watched(fake: FakeSlack, 
         hub.waits.clear()
         hub.admit((ticket(fake, near),))
         await hub.cycle()
-    pages = virtual.params("conversations.history")
-    assert [("cursor" in page, page["oldest"]) for page in pages] == [
-        (False, str(Decimal(deep) - 1)),
-        (False, str(Decimal(near) - 1)),
-    ]
+    assert ["cursor" in page for page in virtual.params("conversations.history")] == [False, False]
 
 
 async def test_a_sweep_ends_with_its_last_wait_though_the_poller_sleeps_on(fake: FakeSlack, config: Config) -> None:

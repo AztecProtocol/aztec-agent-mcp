@@ -307,8 +307,8 @@ class Slack:
     async def scan(
         self, method: str, pages: int, stop: Callable[[dict[str, Any]], bool] | None = None, **params: Any
     ) -> Scan:
-        """History or a thread, oldest bound by `params`, read page by page until Slack has no more, a message
-        satisfies `stop`, or `pages` pages were read."""
+        """History or a thread, read page by page until Slack has no more, a message satisfies `stop`, or `pages` pages
+        were read. The pages run from the newest messages back or, with `oldest` in `params`, from it forward."""
         messages: list[dict[str, Any]] = []
         page_of: list[int] = []
         cursor: str | None = None

@@ -70,7 +70,7 @@ async def test_the_read_cap_ends_the_scan_and_says_so(server: Server, fake: Fake
     assert answer == {"heads": [], "truncated": True}
     pages = [call.params for call in fake.calls]
     assert len(pages) == 5 and all(page["limit"] == "200" for page in pages)
-    assert pages[0]["oldest"] == f"{fake.now() - 14 * DAY:.6f}"
+    assert all("oldest" not in page for page in pages)
 
 
 async def test_more_without_a_cursor_is_a_truncated_list(server: Server, fake: FakeSlack) -> None:
@@ -184,6 +184,28 @@ async def test_tickets_go_only_to_heads_on_the_first_three_pages_slack_returned(
         (False, heads[1]),
         (False, heads[0]),
     ]
+
+
+async def test_past_one_page_heads_stay_newest_first_and_the_cap_drops_the_oldest(
+    fake: FakeSlack, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    heads = []
+    for after in (250, 250, 150, 0):
+        heads.append(head(fake, "alice"))
+        for n in range(after):
+            fake.add(f"chatter {n}")
+    oldest, older, newer, newest = heads
+
+    async def shown(server: Server) -> tuple[list[tuple[str, bool]], bool]:
+        answer = await server.call("alice", "list_work")
+        return [(item["ts"], "watch" in item) for item in answer["heads"]], answer["truncated"]
+
+    async with waking(fake, config, monkeypatch) as server:
+        # On pages 1, 1, 3 and 4 from the newest: the wake's sweep reads three.
+        assert await shown(server) == ([(newest, True), (newer, True), (older, True), (oldest, False)], False)
+        for n in range(350):
+            fake.add(f"more chatter {n}")
+        assert await shown(server) == ([(newest, True), (newer, True), (older, False)], True)
 
 
 @pytest.mark.parametrize("rotate", [True, False])

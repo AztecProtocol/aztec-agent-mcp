@@ -253,7 +253,22 @@ async def test_history_pages_newest_first(server: Server, fake: FakeSlack) -> No
     }
 
 
-async def test_people_keeps_only_peoples_posts_and_pages_on_to_older_ones(server: Server, fake: FakeSlack) -> None:
+async def test_next_cursor_leads_to_older_replies_or_with_after_ts_to_newer_ones(
+    server: Server, fake: FakeSlack
+) -> None:
+    replies = [str(fake.add(f"reply {n}", thread_ts=THREAD)["ts"]) for n in range(5)]
+    for bound, first, second in (
+        ({}, replies[3:], replies[1:3]),
+        ({"after_ts": replies[0]}, replies[1:3], replies[3:]),
+    ):
+        page = await server.call("bob", "read_messages", thread_ts=THREAD, limit=2, **bound)
+        assert [m["ts"] for m in page["messages"]] == [THREAD, *first]
+        cursor = page["next_cursor"]
+        page = await server.call("bob", "read_messages", thread_ts=THREAD, limit=2, cursor=cursor, **bound)
+        assert [m["ts"] for m in page["messages"] if m["ts"] != THREAD] == second
+
+
+async def test_people_keeps_only_peoples_posts_and_pages_on_past_an_empty_page(server: Server, fake: FakeSlack) -> None:
     older = str(fake.add("an older question", user="UBOB1")["ts"])
     head(fake, "alice")
     ours(fake, {"event_type": "xcomms_message", "event_payload": {"v": 1, "label": "alice"}}, "[alice] hi")
@@ -266,7 +281,7 @@ async def test_people_keeps_only_peoples_posts_and_pages_on_to_older_ones(server
     assert [m["ts"] for m in page["messages"]] == [newer, older] and page["next_cursor"] is None
     assert page["messages"][0]["thread_ts"] == older  # a reply also sent to the channel is a person's post there too
     first = await server.call("bob", "read_messages", people=True, after_ts=THREAD, limit=3)
-    assert first["messages"] == [page["messages"][0]] and first["next_cursor"] is not None
+    assert first["messages"] == [page["messages"][1]] and first["next_cursor"] is not None
     middle = await server.call(
         "bob", "read_messages", people=True, after_ts=THREAD, limit=3, cursor=first["next_cursor"]
     )
@@ -274,7 +289,7 @@ async def test_people_keeps_only_peoples_posts_and_pages_on_to_older_ones(server
     last = await server.call(
         "bob", "read_messages", people=True, after_ts=THREAD, limit=3, cursor=middle["next_cursor"]
     )
-    assert last["messages"] == [page["messages"][1]] and last["next_cursor"] is None
+    assert last["messages"] == [page["messages"][0]] and last["next_cursor"] is None
     assert {call.method for call in fake.calls} == {"conversations.history"}
 
 

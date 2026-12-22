@@ -44,16 +44,20 @@ async def test_a_closed_head_loads_as_closed(context: ToolContext, fake: FakeSla
 async def test_scanning_reads_the_window_and_says_whether_it_saw_all_of_it(
     context: ToolContext, fake: FakeSlack
 ) -> None:
-    ours(fake, work("dave"), ts=f"{EPOCH - 20 * DAY}.000000")
+    for n in range(400):
+        ours(fake, work("dave"), ts=f"{EPOCH - 20 * DAY}.{n:06d}")
     older = head(fake, "alice")
-    fake.fail_next("conversations.history", cursorless=True)
-    assert not (await scan_heads(context, days=14, pages=5))[1]
     for n in range(210):
         fake.add(f"chatter {n}")
     newer = [head(fake, label) for label in ("bob", "carol")]
     heads, complete = await scan_heads(context, days=14, pages=5)
     assert [(h.ts, h.page) for h in heads] == [(newer[1], 0), (newer[0], 0), (older, 1)] and complete
-    assert not (await scan_heads(context, days=14, pages=1))[1]
+    # The page that reaches the window's start is the last one read.
+    assert len(fake.calls) == 2
+    fake.fail_next("conversations.history", cursorless=True)
+    for pages in (5, 1):  # a missing cursor, then the page cap, ends the read inside the window
+        heads, complete = await scan_heads(context, days=14, pages=pages)
+        assert [h.ts for h in heads] == newer[::-1] and not complete
     fake.calls.clear()
     found, complete = await scan_heads(context, days=14, pages=5, stop=lambda h: h.work.label == "bob")
     assert [h.work.label for h in found] == ["carol", "bob"] and not complete and len(fake.calls) == 1

@@ -35,20 +35,28 @@ https://docs.slack.dev/reference/block-kit/blocks/rich-text-block/
 https://docs.slack.dev/apis/web-api/pagination/
 https://docs.slack.dev/apis/web-api/rate-limits/
 
-Choices the docs leave open, not checked against real Slack: history lists newest first and leaves thread replies
-out; replies starts with the parent, which counts toward `limit` and is dropped by `oldest` like any reply, and a
-reply's ts reads its whole thread; posting to an unknown `thread_ts` fails with `thread_not_found`, and posting to a
-reply's ts joins that reply's thread; metadata comes back exactly as sent, and a write answered with a metadata
-warning is stored without it; cursors are opaque offsets. A post that names its sender reads back with
-`subtype: bot_message`, `username` and `icons: {"emoji": ...}` beside `bot_id`, and without `user`: chat.postMessage's
-example shows the subtype, the username and no user, and is the only shape the docs give; the icons shape, and that
-an edit keeps the name and icon, are guesses. Without `chat:write.customize`, Slack is reported to accept the
-two fields and ignore them, without an error, and the fake stores such a post unnamed; the fence refuses sending
-them at all from a token without the scope, and requires them on every post from a token with it. A named post's
-icon is one of the fake's own `ICONS`, the one its own reading of the host's icon map (`icon_map`, the text a test
-wrote there) gives the post's label: the label's own entry, else a digest pick among the icons nobody holds.
+Choices the docs leave open, not checked against real Slack: history leaves thread replies out; every page of a thread
+repeats the parent, `limit=1` included; a page starts at its cursor's row whatever was posted or deleted since, or at
+the row after it when that one is gone; a cursor sent without the `oldest` it came with, or with one it came without,
+pages the way the new request says; a reply's ts reads its whole thread; posting to an unknown `thread_ts` fails with
+`thread_not_found`, and posting to a reply's ts joins that reply's thread; metadata comes back exactly as sent, and a
+write answered with a metadata warning is stored without it. How either method pages with `latest` was not observed, and
+`POLICY` refuses it. A post that names its sender reads back with `subtype: bot_message`, `username` and `icons:
+{"emoji": ...}` beside `bot_id`, and without `user`: chat.postMessage's example shows the subtype, the username and no
+user, and is the only shape the docs give; the icons shape, and that an edit keeps the name and icon, are guesses.
+Without `chat:write.customize`, Slack is reported to accept the two fields and ignore them, without an error, and the
+fake stores such a post unnamed; the fence refuses sending them at all from a token without the scope, and requires them
+on every post from a token with it. A named post's icon is one of the fake's own `ICONS`, the one its own reading of the
+host's icon map (`icon_map`, the text a test wrote there) gives the post's label: the label's own entry, else a digest
+pick among the icons nobody holds.
 
-Observed on Slack: a post's `text` comes back with emoji characters as shortcodes (U+1F501, U+270B and U+1F449 as
+Observed on Slack: `oldest` turns the paging round. Without it, page 1 holds the newest posts of the channel, or
+replies of the thread, and `next_cursor` leads to older ones; with it, and no `latest`, page 1 holds the ones closest to
+`oldest` and `next_cursor` leads to newer ones. Inside a page history lists newest first and replies oldest first either
+way. A thread's page 1 starts with the parent, on top of `limit` and even when it is older than `oldest`. A cursor
+decodes to `next_ts:` and the microseconds of the next page's first row, not to an offset.
+
+Also observed: a post's `text` comes back with emoji characters as shortcodes (U+1F501, U+270B and U+1F449 as
 `:repeat:`, `:hand:` and `:point_right:`). The fake rewrites only those three, so any other emoji a caller writes reads
 back from Slack as a shortcode but from the fake as the character.
 
@@ -908,33 +916,34 @@ class FakeSlack:
         return self.messages[message.get("thread_ts", message["ts"])]
 
     @staticmethod
-    def _after(messages: list[dict[str, Any]], params: dict[str, Any]) -> list[dict[str, Any]]:
-        if "oldest" not in params:
-            return messages
-        try:
-            oldest = decimal.Decimal(params["oldest"])
-        except decimal.InvalidOperation:
-            raise _Rejected("invalid_ts_oldest") from None
-        return [m for m in messages if _ts(m) > oldest]
-
-    @staticmethod
-    def _page(messages: list[dict[str, Any]], params: dict[str, Any], default_limit: int) -> dict[str, Any]:
-        start = 0
+    def _page(rows: list[dict[str, Any]], params: dict[str, Any], default_limit: int) -> dict[str, Any]:
+        """The newest `limit` of `rows`, and a cursor to older ones; with `oldest`, the `limit` closest after it, and a
+        cursor to newer ones. The rows come in that order, which each method then lists its own way."""
+        forward = "oldest" in params
+        if forward:
+            try:
+                oldest = decimal.Decimal(params["oldest"])
+            except decimal.InvalidOperation:
+                raise _Rejected("invalid_ts_oldest") from None
+            rows = [m for m in rows if _ts(m) > oldest]
+        rows = sorted(rows, key=_ts, reverse=not forward)
         if cursor := params.get("cursor"):
             try:
-                prefix, _, offset = base64.b64decode(cursor, validate=True).decode().partition(":")
-                if prefix != "offset" or not (offset.isascii() and offset.isdigit()):
+                prefix, _, digits = base64.b64decode(cursor, validate=True).decode().partition(":")
+                if prefix != "next_ts" or not (digits.isascii() and digits.isdigit()):
                     raise ValueError(cursor)
-                start = int(offset)
             except ValueError:
                 raise _Rejected("invalid_cursor") from None
-        end = start + int(params.get("limit", default_limit))
-        more = end < len(messages)
+            start = decimal.Decimal(digits).scaleb(-6)
+            rows = [m for m in rows if (_ts(m) >= start if forward else _ts(m) <= start)]
+        limit = int(params.get("limit", default_limit))
+        page, rest = rows[:limit], rows[limit:]
+        follow = base64.b64encode(f"next_ts:{int(_ts(rest[0]).scaleb(6))}".encode()).decode() if rest else ""
         return {
             "ok": True,
-            "messages": [dict(m) for m in messages[start:end]],
-            "has_more": more,
-            "response_metadata": {"next_cursor": base64.b64encode(f"offset:{end}".encode()).decode() if more else ""},
+            "messages": [dict(m) for m in page],
+            "has_more": bool(rest),
+            "response_metadata": {"next_cursor": follow},
         }
 
     def _auth_test(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -952,7 +961,9 @@ class FakeSlack:
         top = [
             m for m in self.messages.values() if m.get("thread_ts", m["ts"]) == m["ts"] or m.get("subtype") == BROADCAST
         ]
-        return self._page(sorted(self._after(top, params), key=_ts, reverse=True), params, 100)
+        body = self._page(top, params, 100)
+        body["messages"].sort(key=_ts, reverse=True)
+        return body
 
     def _replies(self, params: dict[str, Any]) -> dict[str, Any]:
         message = self.messages.get(params.get("ts", ""))
@@ -960,7 +971,9 @@ class FakeSlack:
             raise _Rejected("thread_not_found")
         root = self._root(message)
         replies = [m for m in self.messages.values() if m.get("thread_ts") == root["ts"] and m is not root]
-        return self._page(self._after([root, *sorted(replies, key=_ts)], params), params, 1000)
+        body = self._page(replies, params, 1000)
+        body["messages"] = [dict(root), *sorted(body["messages"], key=_ts)]
+        return body
 
     def _post_message(self, params: dict[str, Any]) -> dict[str, Any]:
         if not params.get("text"):
