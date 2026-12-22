@@ -64,18 +64,24 @@ async def load_head(ctx: ToolContext, ts: str) -> Head:
 async def scan_heads(
     ctx: ToolContext, days: int, pages: int, stop: Callable[[Head], bool] | None = None
 ) -> tuple[list[Head], bool]:
-    """The heads posted in the last `days` days, newest first, each with its page, and whether the whole window was
-    read."""
+    """The heads posted in the last `days` days, newest first, each with its page counted from the channel's newest, as
+    the wake's sweep counts them, and whether the whole window was read."""
+    start = ctx.clock() - days * DAY
+
+    def before(message: Mapping[str, Any]) -> bool:
+        return float(message["ts"]) <= start
 
     def stop_message(message: Mapping[str, Any]) -> bool:
+        if before(message) or stop is None:
+            return before(message)
         head = as_head(message, ctx.identity)
-        return stop is not None and head is not None and stop(head)
+        return head is not None and stop(head)
 
-    oldest = f"{ctx.clock() - days * DAY:.6f}"
-    scan = await ctx.slack.scan("conversations.history", pages, stop_message if stop else None, oldest=oldest)
-    found = zip(scan.messages, scan.page_of, strict=True)
+    # The window is cut here, not by `oldest`: given one, Slack pages forward from it, and the cap drops the newest.
+    scan = await ctx.slack.scan("conversations.history", pages, stop_message)
+    found = [(message, page) for message, page in zip(scan.messages, scan.page_of, strict=True) if not before(message)]
     heads = [head for message, page in found if (head := as_head(message, ctx.identity, page)) is not None]
-    return heads, scan.complete
+    return heads, scan.complete or len(found) < len(scan.messages)
 
 
 def field(name: str, value: str | Link) -> Line:
