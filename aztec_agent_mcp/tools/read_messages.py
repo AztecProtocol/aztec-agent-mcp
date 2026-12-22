@@ -23,7 +23,8 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         cursor: str | None = None,
         limit: Limit = LIMITS["read_default"],
     ) -> dict[str, Any]:
-        """Read channel posts, newest first, or a thread by its parent ts: the parent, then replies oldest first.
+        """Read channel posts, newest first, or a thread by its parent ts: the parent, on top of
+        limit, then replies oldest first.
 
         Without after_ts you get the newest posts or replies, and next_cursor leads to older ones. With after_ts you
         get the ones closest after it, and next_cursor leads to newer ones. For more, pass next_cursor as cursor and

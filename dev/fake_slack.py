@@ -35,25 +35,26 @@ https://docs.slack.dev/reference/block-kit/blocks/rich-text-block/
 https://docs.slack.dev/apis/web-api/pagination/
 https://docs.slack.dev/apis/web-api/rate-limits/
 
-Choices the docs leave open, not checked against real Slack: history leaves thread replies out; every page of a
-thread repeats the parent, `limit=1` included; a cursor whose row was deleted starts at the row after it, and one sent
-without the `oldest` it came with, or with one it came without, pages the way the new request says; a reply's ts reads
-its whole thread; posting to an unknown `thread_ts` fails with `thread_not_found`, and posting to a reply's ts joins
-that reply's thread; metadata comes back exactly as sent, and a write answered with a metadata warning is stored
-without it. How either method pages with `latest` was not observed, and `POLICY` refuses it. A post that names its
-sender reads back with `subtype: bot_message`, `username` and `icons: {"emoji": ...}` beside `bot_id`, and without
-`user`: chat.postMessage's example shows the subtype, the username and no user, and is the only shape the docs give;
-the icons shape, and that an edit keeps the name and icon, are guesses. Without `chat:write.customize`, Slack is
-reported to accept the two fields and ignore them, without an error, and the fake stores such a post unnamed; the fence
-refuses sending them at all from a token without the scope, and requires them on every post from a token with it. A
-named post's icon is one of the fake's own `ICONS`, the one its own reading of the host's icon map (`icon_map`, the
-text a test wrote there) gives the post's label: the label's own entry, else a digest pick among the icons nobody holds.
+Choices the docs leave open, not checked against real Slack: history leaves thread replies out; every page of a thread
+repeats the parent, `limit=1` included; a page starts at its cursor's row whatever was posted or deleted since, or at
+the row after it when that one is gone; a cursor sent without the `oldest` it came with, or with one it came without,
+pages the way the new request says; a reply's ts reads its whole thread; posting to an unknown `thread_ts` fails with
+`thread_not_found`, and posting to a reply's ts joins that reply's thread; metadata comes back exactly as sent, and a
+write answered with a metadata warning is stored without it. How either method pages with `latest` was not observed, and
+`POLICY` refuses it. A post that names its sender reads back with `subtype: bot_message`, `username` and `icons:
+{"emoji": ...}` beside `bot_id`, and without `user`: chat.postMessage's example shows the subtype, the username and no
+user, and is the only shape the docs give; the icons shape, and that an edit keeps the name and icon, are guesses.
+Without `chat:write.customize`, Slack is reported to accept the two fields and ignore them, without an error, and the
+fake stores such a post unnamed; the fence refuses sending them at all from a token without the scope, and requires them
+on every post from a token with it. A named post's icon is one of the fake's own `ICONS`, the one its own reading of the
+host's icon map (`icon_map`, the text a test wrote there) gives the post's label: the label's own entry, else a digest
+pick among the icons nobody holds.
 
 Observed on Slack: `oldest` turns the paging round. Without it, page 1 holds the newest posts of the channel, or
 replies of the thread, and `next_cursor` leads to older ones; with it, and no `latest`, page 1 holds the ones closest to
 `oldest` and `next_cursor` leads to newer ones. Inside a page history lists newest first and replies oldest first either
 way. A thread's page 1 starts with the parent, on top of `limit` and even when it is older than `oldest`. A cursor
-decodes to `next_ts:` and the microseconds of the next page's first row, so a post or a deletion shifts no page.
+decodes to `next_ts:` and the microseconds of the next page's first row, not to an offset.
 
 Also observed: a post's `text` comes back with emoji characters as shortcodes (U+1F501, U+270B and U+1F449 as
 `:repeat:`, `:hand:` and `:point_right:`). The fake rewrites only those three, so any other emoji a caller writes reads
