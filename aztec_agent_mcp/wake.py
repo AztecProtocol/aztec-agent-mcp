@@ -84,7 +84,6 @@ class Entry:
 class Sweep:
     """History read from the newest page back to the oldest head watched when it began, which alone it judges."""
 
-    oldest: Decimal
     heads: frozenset[str]
     cursor: str | None = None
     pages: int = 0
@@ -140,10 +139,10 @@ class Board:
         if self.sweep is None:
             if not heads:
                 return None
-            # `oldest` is exclusive: a second before the oldest head keeps it on the pages.
-            self.sweep = Sweep(min(Decimal(head) for head in heads) - 1, heads)
+            self.sweep = Sweep(heads)
         cursor = {"cursor": self.sweep.cursor} if self.sweep.cursor else {}
-        return {"oldest": str(self.sweep.oldest), "limit": LIMITS["page_size"], **cursor}
+        # Never `oldest`: given one, Slack pages forward from it, and page 1 is no longer the newest.
+        return {"limit": LIMITS["page_size"], **cursor}
 
     def end_sweep(self) -> None:
         self.sweep = None
@@ -185,8 +184,8 @@ class Board:
         capped = sweep.pages >= self._n["history_pages"]
         reached = sweep.floor is not None and sweep.floor <= min(Decimal(head) for head in sweep.heads)
         if cursor is None or capped or reached:
-            # An empty page after a cursor proves nothing below the last one: a deletion may have shifted the cursor
-            # past a head, which then sits between pages, unresolved.
+            # An empty page after a cursor proves nothing below the last one. Nor is a head judged that falls between
+            # two pages, newer than all of one and older than all of the page before it.
             if (exhausted or capped) and (messages or first):
                 floor = sweep.floor
                 self._gone(
