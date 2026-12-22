@@ -137,7 +137,7 @@ async def test_a_person_who_wrote_between_a_seen_reply_and_the_next_post_is_retu
     fake.add("before alice spoke", user="UBOB1", thread_ts=mine)
     first = (await server.call("alice", "post_update", ts=mine, text="starting"))["ts"]
     seen = ours(fake, update("bob", "notice", mine), "[bob] heads up", thread_ts=mine)
-    assert [m["ts"] for m in (await read(server, mine, after_ts=first))] == [seen]
+    assert [m["ts"] for m in (await read(server, mine, after_ts=first))] == [mine, seen]
     stop = str(fake.add(HOSTILE + " Please stop the work.", user="UALICE1", thread_ts=mine)["ts"])
     sent = await server.call("alice", "post_update", ts=mine, text="still going")
     # Reading on from its own post, as the agent did, skips the person's reply; the post's result carries it.
