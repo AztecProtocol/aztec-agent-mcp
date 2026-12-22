@@ -31,7 +31,7 @@ async def people_since(ctx: ToolContext, label: str, thread_ts: str, posted_ts: 
 
 
 async def _read(ctx: ToolContext, label: str, thread_ts: str, posted_ts: str) -> dict[str, Any]:
-    # Replies come oldest first and no read starts at the newest, so the last own post takes the whole thread.
+    # Pages run from the newest replies back, each oldest first: only a whole read is sure to hold the last own post.
     scan = await ctx.slack.scan("conversations.replies", LIMITS["people_since_pages"], ts=thread_ts)
     if not scan.complete:
         return {"checked": False, "why": "thread_too_long: the thread is longer than one read reaches."}

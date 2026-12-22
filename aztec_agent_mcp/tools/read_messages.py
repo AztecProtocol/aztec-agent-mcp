@@ -23,7 +23,11 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         cursor: str | None = None,
         limit: Limit = LIMITS["read_default"],
     ) -> dict[str, Any]:
-        """Read recent channel posts, newest first, or a thread by its parent ts. Pass next_cursor for more.
+        """Read channel posts, newest first, or a thread by its parent ts: the parent, then replies oldest first.
+
+        Without after_ts you get the newest posts or replies, and next_cursor leads to older ones. With after_ts you
+        get the ones closest after it, and next_cursor leads to newer ones. For more, pass next_cursor as cursor and
+        keep the other arguments as they were.
 
         A reply's ts as thread_ts returns that reply alone or a page of its thread, as Slack answers: read a thread by
         its parent's ts, which a reply's `thread_ts` names.
@@ -40,7 +44,7 @@ def register(mcp: MCPServer[Any], ctx: ToolContext) -> None:
         thread replies also sent to the channel, which carry their parent's `thread_ts`. To read that thread whole,
         pass the parent's ts as thread_ts, without people or after_ts, and follow next_cursor until it is empty.
         `limit` still counts the posts read, so a page may hold fewer people's posts, even none; while
-        `next_cursor` is set, older posts remain unread, so an empty page alone never means nobody wrote."""
+        `next_cursor` is set, posts remain unread that way, so an empty page alone never means nobody wrote."""
         if people and thread_ts is not None:
             raise ToolError("people_in_thread: people filters the channel's posts, not a thread; read a thread whole.")
         view = viewer(ctx, caller(context))
